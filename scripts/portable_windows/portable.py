@@ -87,6 +87,9 @@ def main() -> int:
         if not target.exists():
             shutil.copytree(APP / 'desktop_pet_creator_kit' / 'characters' / 'akane_v1', target)
         create_once(data / 'config' / 'desktop-satellite-token', secrets.token_urlsafe(48))
+        # Desktop and backend share this instance's management credential, not
+        # the lower-privilege satellite token or an inherited developer secret.
+        env['AKANE_ADMIN_TOKEN'] = create_once(data / 'config' / 'admin-token', secrets.token_urlsafe(48)).strip()
     elif not (data / 'instance-id').is_file():
         print('No portable instance has been started here.')
         return 0

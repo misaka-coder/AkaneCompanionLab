@@ -59,6 +59,16 @@ class PackagingChecks(unittest.TestCase):
             run.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_first_start_provisions_distinct_stable_local_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(portable,'ROOT',Path(tmp)), patch.object(portable,'install'), patch('sys.argv',['portable','Start']), patch('subprocess.run') as run:
+            (Path(tmp)/'user-data/characters/akane_v1').mkdir(parents=True)
+            run.return_value.returncode = 0
+            with patch.dict('os.environ', {'AKANE_ADMIN_TOKEN':'not-the-portable-credential'}):
+                self.assertEqual(portable.main(),0)
+                first=run.call_args.kwargs['env']; self.assertGreaterEqual(len(first['AKANE_ADMIN_TOKEN']),48)
+                self.assertNotIn(first['AKANE_ADMIN_TOKEN'], ('not-the-portable-credential',first['AKANE_DESKTOP_SATELLITE_TOKEN']))
+                self.assertEqual(portable.main(),0); self.assertEqual(first['AKANE_ADMIN_TOKEN'],run.call_args.kwargs['env']['AKANE_ADMIN_TOKEN'])
+
     def test_instance_names_cannot_escape(self):
         self.assertTrue(portable.valid_id('portable-' + 'ac' * 16))
         for text in ('local-default', '../x', 'portable-' + 'ac' * 16 + '/..'):
