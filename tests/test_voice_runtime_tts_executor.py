@@ -6,14 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from companion_v01.voice_runtime import (
-    AkaneVoicePlaybackCommandExecutor,
-    AkaneVoiceTTSCommandExecutor,
+from companion_v01.voice.playback.executor import AkaneVoicePlaybackCommandExecutor
+from companion_v01.voice.tts.executor import AkaneVoiceTTSCommandExecutor
+from companion_v01.voice.storage.artifacts import (
     FileVoiceAudioArtifactPort,
     FileVoiceTextArtifactPort,
-    VoiceCommandExecutionResult,
-    VoiceCommandRouterExecutor,
 )
+from companion_v01.voice.host.contracts import VoiceCommandExecutionResult
+from companion_v01.voice.tts.commands import VoiceCommandRouterExecutor
 
 
 class _TTSClient:
@@ -82,7 +82,7 @@ def _snapshot() -> dict[str, Any]:
 
 class VoiceRuntimeTTSExecutorTests(unittest.TestCase):
     def test_bilingual_artifact_passes_spoken_text_and_style_to_contextual_client(self):
-        from companion_v01.voice_runtime.speech_artifact import encode_speech_artifact, MEDIA_TYPE
+        from companion_v01.voice.storage.speech import encode_speech_artifact, MEDIA_TYPE
         from unittest.mock import AsyncMock
         with tempfile.TemporaryDirectory() as temp_dir:
             text_artifacts, audio_artifacts = self._ports(Path(temp_dir))

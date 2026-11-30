@@ -10,10 +10,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.voice_runtime.durable_ports import FileVoiceTextArtifactPort, SqliteVoiceRuntimeJournal
-from companion_v01.voice_runtime.host import AkaneVoiceRuntimeHost, VoiceHostPortResult
-from companion_v01.voice_runtime.production_runtime.assembly import _SerializedVoiceRuntimeHost
-from companion_v01.voice_runtime.thinking_agent import AkaneThinkingAgentCommandExecutor
+from companion_v01.voice.storage.artifacts import FileVoiceTextArtifactPort
+from companion_v01.voice.storage.journal import SqliteVoiceRuntimeJournal
+from companion_v01.voice.host.runtime import AkaneVoiceRuntimeHost
+from companion_v01.voice.host.contracts import VoiceHostPortResult
+from companion_v01.voice.runtime.assembly import _SerializedVoiceRuntimeHost
+from companion_v01.voice.thinking.executor import AkaneThinkingAgentCommandExecutor
 from tests.test_voice_runtime_host import _FakeProjectionPort
 from voicecore import snapshot_to_dict
 from voicecore.testing import EventFactory

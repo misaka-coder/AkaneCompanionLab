@@ -17,8 +17,8 @@ from companion_v01.paged_reading import (
     parse_paged_cursor,
     slice_page,
 )
-from companion_v01.tool_handlers.core import ToolFollowupEnvelope
-from companion_v01.tool_orchestration_engine import shape_tool_followup
+from companion_v01.tools.contracts import ToolFollowupEnvelope
+from companion_v01.tools.results.feedback import shape_tool_followup
 
 
 class ShapeToolFollowupContractTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class ShapeToolFollowupContractTests(unittest.TestCase):
         content = "头\n" + "\n".join(f"第{i}行" + "字" * 40 for i in range(1500))
         self.assertGreater(len(content), 8000)
         envelope = ToolFollowupEnvelope(content=content, producer_bounded=True, complete=True)
-        self.assertEqual(shape_tool_followup(envelope, tool_type="read_workspace"), content)
+        self.assertEqual(shape_tool_followup(envelope, tool_type="read_material_files"), content)
 
     def test_producer_bounded_incomplete_with_continuation_passes_unchanged(self) -> None:
         content = "头\n" + "\n".join(f"第{i}行" + "字" * 40 for i in range(1500))
@@ -34,13 +34,13 @@ class ShapeToolFollowupContractTests(unittest.TestCase):
             content=content,
             producer_bounded=True,
             complete=False,
-            continuation={"type": "read_workspace", "cursor": "p1.ws.abc.0:100"},
+            continuation={"type": "read_material_files", "cursor": "p1.ws.abc.0:100"},
         )
-        self.assertEqual(shape_tool_followup(envelope, tool_type="read_workspace"), content)
+        self.assertEqual(shape_tool_followup(envelope, tool_type="read_material_files"), content)
 
     def test_producer_bounded_incomplete_without_continuation_is_marked_incomplete(self) -> None:
         envelope = ToolFollowupEnvelope(content="半页内容", producer_bounded=True, complete=False, continuation=None)
-        shaped = shape_tool_followup(envelope, tool_type="read_workspace")
+        shaped = shape_tool_followup(envelope, tool_type="read_material_files")
         self.assertIn("没有提供可执行 continuation", shaped)
         self.assertNotIn("已截断", shaped)
 
@@ -49,18 +49,19 @@ class ShapeToolFollowupContractTests(unittest.TestCase):
             content="完整页",
             producer_bounded=True,
             complete=True,
-            continuation={"type": "read_workspace", "cursor": "p1.ws.abc.0:100"},
+            continuation={"type": "read_material_files", "cursor": "p1.ws.abc.0:100"},
         )
-        self.assertEqual(shape_tool_followup(envelope, tool_type="read_workspace"), "完整页")
+        self.assertEqual(shape_tool_followup(envelope, tool_type="read_material_files"), "完整页")
 
     def test_plain_oversize_internal_result_is_not_globally_truncated(self) -> None:
         content = "行\n" + "\n".join(f"第{i}行" + "长" * 40 for i in range(2000))
-        shaped = shape_tool_followup(content, tool_type="list_workspace")
+        shaped = shape_tool_followup(content, tool_type="list_material_directory")
         self.assertEqual(shaped, content)
         self.assertNotIn("已截断", shaped)
 
     def test_empty_success_has_stable_placeholder(self) -> None:
         shaped = shape_tool_followup("", tool_type="send_file")
+        self.assertNotIn("执行成功", shaped)
         self.assertTrue(shaped.strip())
         self.assertIn("send_file", shaped)
 
@@ -70,6 +71,19 @@ class ShapeToolFollowupContractTests(unittest.TestCase):
 
 
 class SlicePageTests(unittest.TestCase):
+    def test_optional_byte_budget_preserves_unicode_lines_and_crlf(self) -> None:
+        text = "头🌸\r\n" + "中🌸" * 700 + "\r\n" + "尾\n" * 40
+        position = 0
+        pages = []
+        while position < len(text):
+            page, next_position, _ = slice_page(text, start=position, budget_chars=5000, budget_lines=10, budget_bytes=513)
+            self.assertLessEqual(len(page.encode("utf-8")), 513)
+            self.assertGreater(next_position, position)
+            self.assertFalse(page.endswith("\r"))
+            pages.append(page)
+            position = next_position
+        self.assertEqual("".join(pages), text)
+
     def _build_text(self, chars_per_line: int = 30, line_count: int = 4000) -> str:
         return "".join(f"第{i:05d}行-" + "字" * chars_per_line + "\n" for i in range(line_count))
 
@@ -119,6 +133,31 @@ class SlicePageTests(unittest.TestCase):
         page, _next, _total = slice_page(text, start=0, budget_chars=50_000, budget_lines=1_000)
         self.assertLessEqual(len(page.splitlines()), 1_000)
 
+    def test_line_budget_applies_when_all_remaining_chars_fit(self) -> None:
+        text = "x\n" * 3000
+        page, next_offset, total = slice_page(text, budget_chars=50_000, budget_lines=1000)
+        self.assertEqual(page, "x\n" * 1000)
+        self.assertEqual(next_offset, 2000)
+        self.assertEqual(total, len(text))
+
+    def test_short_complete_line_is_not_discarded_for_page_fill_ratio(self) -> None:
+        text = "A" * 99 + "\n" + "B" * 1400 + "\n"
+        page, next_offset, _ = slice_page(text, budget_chars=1000, budget_lines=20)
+        self.assertEqual(page, text[:100])
+        self.assertEqual(next_offset, 100)
+        remaining, end, _ = slice_page(text, start=next_offset, budget_chars=1000, budget_lines=20)
+        self.assertGreater(end, next_offset)
+        self.assertEqual(page + remaining + text[end:], text)
+
+    def test_long_line_fragment_does_not_separate_crlf(self) -> None:
+        text = "x" * 999 + "\r\n" + "end"
+        page, next_offset, _ = slice_page(text, budget_chars=1000, budget_lines=20)
+        self.assertEqual(next_offset, 999)
+        self.assertEqual(page, "x" * 999)
+        remaining, end, _ = slice_page(text, start=next_offset, budget_chars=1000, budget_lines=20)
+        self.assertEqual(page + remaining, text)
+        self.assertEqual(end, len(text))
+
     def test_empty_and_exhausted_inputs(self) -> None:
         self.assertEqual(slice_page("", start=0), ("", 0, 0))
         page, next_offset, total = slice_page("abc", start=3)
@@ -127,7 +166,7 @@ class SlicePageTests(unittest.TestCase):
 
 class PagedCursorTests(unittest.TestCase):
     def test_roundtrip_with_file_offset_payload(self) -> None:
-        binding = cursor_binding("read_workspace", "p1\x1fs1", "workspace:/Inbox/a.md", "sha:abc")
+        binding = cursor_binding("read_material_files", "p1\x1fs1", "workspace:/Inbox/a.md", "sha:abc")
         cursor = make_paged_cursor(tool="ws", binding=binding, payload=file_offset_payload(file_index=2, offset=12345))
         self.assertTrue(cursor.startswith(f"{CURSOR_VERSION}.ws."))
         payload = parse_paged_cursor(cursor, tool="ws", binding=binding)
@@ -140,13 +179,13 @@ class PagedCursorTests(unittest.TestCase):
         self.assertIsNone(parse_paged_cursor(cursor, tool="we", binding=binding))
 
     def test_owner_or_fingerprint_change_is_rejected(self) -> None:
-        binding = cursor_binding("read_workspace", "p1\x1fs1", "workspace:/a.md", "fp1")
+        binding = cursor_binding("read_material_files", "p1\x1fs1", "workspace:/a.md", "fp1")
         cursor = make_paged_cursor(tool="ws", binding=binding, payload=offset_payload(offset=10))
         self.assertIsNone(
-            parse_paged_cursor(cursor, tool="ws", binding=cursor_binding("read_workspace", "p1\x1fs2", "workspace:/a.md", "fp1"))
+            parse_paged_cursor(cursor, tool="ws", binding=cursor_binding("read_material_files", "p1\x1fs2", "workspace:/a.md", "fp1"))
         )
         self.assertIsNone(
-            parse_paged_cursor(cursor, tool="ws", binding=cursor_binding("read_workspace", "p1\x1fs1", "workspace:/a.md", "fp2"))
+            parse_paged_cursor(cursor, tool="ws", binding=cursor_binding("read_material_files", "p1\x1fs1", "workspace:/a.md", "fp2"))
         )
 
     def test_garbage_and_tampered_cursors_are_rejected(self) -> None:
@@ -165,16 +204,16 @@ class PagedCursorTests(unittest.TestCase):
 
 
 class PageFeedbackTextTests(unittest.TestCase):
-    def test_progress_lines_tell_model_answer_ok_and_show_continuation(self) -> None:
+    def test_progress_lines_report_unread_content_and_show_continuation(self) -> None:
         lines = page_progress_lines(
             shown_lines=2000,
             shown_chars=50_000,
             total_chars=100_000,
-            next_call_hint='read_workspace(cursor="p1.ws.abc.0:50000")',
+            next_call_hint='read_material_files(cursor="p1.ws.abc.0:50000")',
         )
         joined = "\n".join(lines)
-        self.assertIn("可以直接回答", joined)
-        self.assertIn("read_workspace(cursor=", joined)
+        self.assertIn("剩余尚未展示", joined)
+        self.assertIn("read_material_files(cursor=", joined)
         self.assertIn("100000", joined)
 
     def test_complete_lines_report_full_coverage(self) -> None:
@@ -182,9 +221,10 @@ class PageFeedbackTextTests(unittest.TestCase):
         self.assertIn("已完整读取", joined)
 
     def test_failure_feedback_never_claims_unread_content(self) -> None:
-        joined = page_failure_feedback(status="stale_cursor", tool="read_workspace", detail="file changed")
+        joined = page_failure_feedback(status="stale_cursor", tool="read_material_files", detail="file changed")
         self.assertIn("stale_cursor", joined)
-        self.assertIn("不要声称已经读到未返回的后续内容", joined)
+        self.assertIn("未返回部分尚未读取", joined)
+        self.assertIn("此前观察", joined)
         self.assertNotIn("localhost", joined)
 
 

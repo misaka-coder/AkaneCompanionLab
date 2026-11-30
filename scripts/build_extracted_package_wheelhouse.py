@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -95,7 +96,7 @@ def _assert_source_manifest(spec: PackageSpec, source_root: Path, *, local_runti
         }:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore").lower().replace("\\\\", "\\")
-        if any(root in text for root in ("f:/akane", "f:\\akane", "f:/cache", "f:\\cache")):
+        if re.search(r"(?i)\b[a-z]:[/\\]+(?:akane|cache)(?:[/\\]|\b)", text):
             raise RuntimeError(f"{spec.name}:source_contains_machine_path:{path.relative_to(package_root)}")
         if "examples" in path.relative_to(package_root).parts and "sys.path.insert" in text:
             raise RuntimeError(f"{spec.name}:example_injects_source_path:{path.relative_to(package_root)}")
@@ -122,7 +123,7 @@ def _assert_wheel_metadata(spec: PackageSpec, wheel: Path, source_root: Path) ->
             if Path(member).suffix.lower() not in RELEASE_TEXT_SUFFIXES:
                 continue
             text = archive.read(member).decode("utf-8", errors="ignore").lower().replace("\\\\", "\\")
-            if any(root in text for root in ("f:/akane", "f:\\akane", "f:/cache", "f:\\cache")):
+            if re.search(r"(?i)\b[a-z]:[/\\]+(?:akane|cache)(?:[/\\]|\b)", text):
                 raise RuntimeError(f"{spec.name}:wheel_contains_machine_path:{member}")
 
     normalized = metadata.replace("\\", "/").lower()

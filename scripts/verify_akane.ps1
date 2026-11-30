@@ -314,10 +314,10 @@ function Get-AkaneVerificationStages {
             )) `
             -TimeoutSeconds 300))
         $stages.Add((New-AkaneStage `
-            -Name "desktop-control-center" `
-            -Description "Control center verification and Vite build" `
+            -Name "desktop-workbench" `
+            -Description "Her Desk TypeScript check, Vitest suite, and Vite build" `
             -Command (Add-AkaneCommandArguments -Command $Context.Npm -Arguments @(
-                "--prefix", "desktop_pet_next", "run", "verify:control-center"
+                "--prefix", "desktop_pet_next", "run", "verify:workbench"
             )) `
             -TimeoutSeconds 600))
         $stages.Add((New-AkaneStage `

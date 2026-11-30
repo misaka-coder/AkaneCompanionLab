@@ -7,8 +7,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.session_inbox import SessionInboxStore
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.inbox.service import SessionInboxStore
 from tests.test_bot_runtime import _runtime
 from tests import test_session_inbox as inbox_fixtures
 
@@ -123,6 +123,84 @@ class SessionQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
             self.assertEqual((await queue.close(timeout=2))["status"], "stopped")
         self.assertEqual(self.store.pending_count("p\0s"), 1)
+
+    async def test_cancelled_enqueue_waiter_still_schedules_success_and_duplicate(self):
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                started, release = threading.Event(), threading.Event()
+                handled = asyncio.Event()
+                calls = []
+                original = self.store.enqueue
+                fields = self.fields(f"cancel-{duplicate}")
+                if duplicate:
+                    original(**fields)
+
+                def delayed(**kwargs):
+                    started.set()
+                    release.wait(3)
+                    return original(**kwargs)
+
+                async def handler(_key, items):
+                    await queue.begin_processing(items)
+                    calls.extend(item.source_event_id for item in items)
+                    handled.set()
+
+                queue = DurableSessionWorkQueue(self.store, handler)
+                try:
+                    with patch.object(self.store, "enqueue", delayed):
+                        waiter = asyncio.create_task(queue.enqueue(**fields))
+                        self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                        waiter.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await waiter
+                        self.assertFalse(queue.is_idle_for_restart())
+                        release.set()
+                        await asyncio.wait_for(handled.wait(), 2)
+                    self.assertEqual((await queue.close(timeout=2))["status"], "stopped")
+                    self.assertEqual(calls, [fields["source_event_id"]])
+                    self.assertEqual(self.store.get(original(**fields)["item_id"]).status, "committed")
+                finally:
+                    release.set()
+                    await queue.close(timeout=2)
+
+    async def test_cancelled_enqueue_keeps_no_schedule_and_failure_semantics(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                started, release = threading.Event(), threading.Event()
+                original = self.store.enqueue
+                fields = self.fields(f"no-schedule-{fail}")
+                calls = []
+
+                def delayed(**kwargs):
+                    started.set()
+                    release.wait(3)
+                    if fail:
+                        raise ValueError("invalid_admission")
+                    return original(**kwargs)
+
+                async def handler(*_args):
+                    calls.append("unexpected")
+
+                queue = DurableSessionWorkQueue(self.store, handler)
+                with patch.object(self.store, "enqueue", delayed):
+                    waiter = asyncio.create_task(queue.enqueue(schedule=False, **fields))
+                    self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+                    release.set()
+                    async with asyncio.timeout(2):
+                        while queue._store_tasks:
+                            await asyncio.sleep(0.01)
+                self.assertEqual(calls, [])
+                self.assertEqual(queue._workers, {})
+                self.assertEqual((await queue.close(timeout=2))["status"], "stopped")
+                self.assertEqual(self.store.pending_count("p\0s"), 1)
+
+        with patch.object(self.store, "enqueue", side_effect=ValueError("invalid_admission")):
+            queue = DurableSessionWorkQueue(self.store)
+            with self.assertRaisesRegex(ValueError, "invalid_admission"):
+                await queue.enqueue(**self.fields("bad"))
+            self.assertEqual((await queue.close(timeout=2))["status"], "stopped")
 
     async def test_runtime_does_not_close_dependencies_until_queue_drains(self):
         runtime, plugins, engine, followups = _runtime()

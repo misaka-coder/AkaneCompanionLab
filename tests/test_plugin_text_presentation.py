@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from companion_v01.plugin_text_presentation import (
+from companion_v01.plugins.results.text import (
     apply_plugin_text_presentation_policy,
     strip_leading_addresses,
 )

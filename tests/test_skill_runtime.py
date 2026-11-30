@@ -5,19 +5,51 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySelection, CapabilitySnapshot
-from companion_v01.client_protocol import ClientMode
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySelection, CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import ExecutionRunOwner
-from companion_v01.execution_specs import EXEC_STATUS_COMPLETED
-from companion_v01.skill_runtime import SkillRegistry
-from companion_v01.skill_specs import LOAD_SKILL_TOOL_SPEC, MANAGE_SKILL_TOOL_SPEC
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.skills import LoadSkillToolHandler, ManageSkillToolHandler
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.execution.contracts import EXEC_STATUS_COMPLETED
+from companion_v01.skills.registry import SkillRegistry
+from companion_v01.skills.roots import resolve_skill_roots
+from companion_v01.tools.definitions.skills import LOAD_SKILL_TOOL_SPEC, MANAGE_SKILL_TOOL_SPEC
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.skills import LoadSkillToolHandler, ManageSkillToolHandler
+
+
+class SkillRootResolutionTests(unittest.TestCase):
+    def test_defaults_keep_the_repository_skill_and_data_roots_after_module_move(self) -> None:
+        repository = Path(__file__).resolve().parents[1]
+        self.assertEqual(
+            resolve_skill_roots(SimpleNamespace()),
+            (
+                repository / "skills",
+                repository / "users_data" / "skills",
+                repository / "users_data" / "execution_workspace",
+            ),
+        )
+
+    def test_explicit_bot_data_and_execution_roots_keep_their_own_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope = Path(directory)
+            self.assertEqual(
+                resolve_skill_roots(SimpleNamespace(
+                    BASE_DIR=scope / "installation",
+                    DATA_ROOT=scope / "bot-data",
+                    EXECUTION_WORKSPACE_ROOT=str(scope / "execution"),
+                )),
+                (
+                    scope / "installation" / "skills",
+                    scope / "bot-data" / "skills",
+                    scope / "execution",
+                ),
+            )
 
 
 def _write_skill(
@@ -86,14 +118,14 @@ class SkillRuntimeTests(unittest.TestCase):
             self.bundled,
             "coding",
             "Coding workflow.",
-            "Use exec_run.",
-            required_tools=("workspace_write", "exec_run"),
+            "Use run_command.",
+            required_tools=("write_file", "run_command"),
         )
         _write_skill(self.bundled, "notes", "Notes workflow.", "Write notes.")
 
-        missing = self.registry.prompt_catalog(available_tool_names={"load_skill", "workspace_write"})
+        missing = self.registry.prompt_catalog(available_tool_names={"load_skill", "write_file"})
         available = self.registry.prompt_catalog(
-            available_tool_names={"load_skill", "workspace_write", "exec_run"}
+            available_tool_names={"load_skill", "write_file", "run_command"}
         )
 
         self.assertNotIn("coding：", missing)
@@ -107,12 +139,12 @@ class SkillRuntimeTests(unittest.TestCase):
             "demo",
             "Stable routing.",
             "body",
-            required_tools=("exec_run", "exec_run"),
+            required_tools=("run_command", "run_command"),
         )
         first = self.registry.snapshot()
-        self.assertEqual(first.by_name()["demo"].required_tools, ("exec_run",))
+        self.assertEqual(first.by_name()["demo"].required_tools, ("run_command",))
         (skill_dir / "SKILL.md").write_text(
-            "---\nname: demo\ndescription: Stable routing.\nmetadata:\n  required_tools:\n    - workspace_write\n---\n\nbody\n",
+            "---\nname: demo\ndescription: Stable routing.\nmetadata:\n  required_tools:\n    - write_file\n---\n\nbody\n",
             encoding="utf-8",
         )
         second = self.registry.snapshot()
@@ -121,7 +153,7 @@ class SkillRuntimeTests(unittest.TestCase):
     def test_invalid_required_tools_metadata_is_rejected(self) -> None:
         for index, metadata in enumerate(
             (
-                "metadata:\n  required_tools: exec_run",
+                "metadata:\n  required_tools: run_command",
                 "metadata:\n  required_tools:\n    - 123",
                 "metadata:\n  required_tools:\n    - Bad Tool",
                 "metadata: not-an-object",
@@ -204,7 +236,7 @@ class SkillRuntimeTests(unittest.TestCase):
             self.managed,
             "demo",
             "Demo workflow.",
-            "Read references/detail.md only when needed.",
+            "Follow the workflow; consult relevant resources as needed.",
             resource="references/detail.md",
         )
         main = self.registry.load("demo")
@@ -213,6 +245,7 @@ class SkillRuntimeTests(unittest.TestCase):
         self.assertEqual(main.status, "loaded")
         self.assertEqual(main.execution_cwd, "alias:skills")
         self.assertIn("references/detail.md", main.files)
+        self.assertNotIn("references/detail.md", main.content)
         self.assertEqual(resource.content, "resource for demo\n")
         self.assertEqual(escaped.reason, "skill_resource_path_invalid")
 
@@ -277,13 +310,31 @@ class SkillRuntimeTests(unittest.TestCase):
             call={"type": "load_skill", "name": "demo"},
             context=ToolExecutionContext("master", "session", 1, {}),
         )
-        self.assertIn("follow these exact steps", result.followup_context)
         self.assertTrue(result.followup_envelope.producer_bounded)
-        self.assertIn("alias:skills", result.followup_context)
-        self.assertIn("可由主人管理的 managed Skill", result.followup_context)
-        self.assertNotIn(str(self.root), result.followup_context)
+        self.assertNotIn("follow these exact steps", result.followup_context)
+        self.assertEqual(len(result.tool_instruction_documents), 1)
+        bundle = result.tool_instruction_documents[0]
+        self.assertEqual(bundle["kind"], "capability_bundle")
+        self.assertIn("follow these exact steps", bundle["content"])
+        self.assertIn("execution_cwd: alias:skills\n", bundle["content"])
+        self.assertIn("execution_path: demo/SKILL.md\n", bundle["content"])
+        self.assertNotIn(str(self.root), bundle["content"])
+        self.assertEqual(bundle["members"][0]["id"], "demo")
 
-    def test_engine_prompt_keeps_catalog_when_native_tool_is_excluded_from_legacy_prompt(self) -> None:
+    def test_legacy_skill_load_rejects_missing_required_tools_without_partial_manual(self) -> None:
+        _write_skill(self.managed, "demo", "Demo workflow.", "manual must not leak on rejection",
+            required_tools=["run_command"])
+        handler = LoadSkillToolHandler(registry=self.registry)
+        for resource in (None, "SKILL.md", "./SKILL.md", r".\SKILL.md", " skill.md "):
+            call = {"type": "load_skill", "name": "demo"}
+            if resource:
+                call["resource"] = resource
+            result = handler.execute(call=call, context=ToolExecutionContext("master", "session", 1, {}))
+            self.assertEqual(result.tool_instruction_documents, [])
+            self.assertIn("capability_not_available", result.followup_context)
+            self.assertNotIn("manual must not leak", result.followup_context)
+
+    def test_engine_prompt_keeps_skill_catalog_without_per_tool_instructions(self) -> None:
         _write_skill(self.managed, "demo", "Use for a model-visible workflow.", "follow the workflow")
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         engine.skill_registry = self.registry
@@ -297,7 +348,6 @@ class SkillRuntimeTests(unittest.TestCase):
 
         prompt = engine._build_tool_prompt_context(
             allow_tool_call=True,
-            exclude_tool_types={"load_skill"},
             capability_selection=selection,
             include_capability_status=False,
         )
@@ -316,9 +366,10 @@ class SkillRuntimeTests(unittest.TestCase):
             now_ts=1,
             visual_payload={},
             client_mode="qq_text",
-            request_context={"qq_delivery_context": {"user_id": str(user_id), "is_group": True}},
+            request_context={"qq_delivery_context": {"user_id": str(user_id), "is_group": True},
+                "actor_stable_id": f"qq:{user_id}"},
         )
-        with mock.patch("companion_v01.tool_handlers.skills.config.MASTER_QQ", "123"):
+        with mock.patch('config.MASTER_QQ', "123"):
             denied = handler.execute(
                 call={"type": "manage_skill", "action": "validate", "draft_path": "skill_drafts/demo"},
                 context=qq_context("456"),
@@ -343,9 +394,11 @@ class SkillRuntimeTests(unittest.TestCase):
             MANAGE_SKILL_TOOL_SPEC.input_schema["properties"]["action"]["enum"],
             ["validate", "publish"],
         )
-        manage_instruction = ManageSkillToolHandler(registry=self.registry).build_prompt_instruction()
-        self.assertIn("cwd=alias:skills", manage_instruction)
-        self.assertIn("精确的相对 Skill 目录", manage_instruction)
+        manage_spec = ManageSkillToolHandler(registry=self.registry).tool_spec()
+        self.assertIn("skill_drafts/<name>", manage_spec.description)
+        self.assertIn("no delete action", manage_spec.description)
+        self.assertIn("execution_cwd", LOAD_SKILL_TOOL_SPEC.description)
+        self.assertIn("execution_path", LOAD_SKILL_TOOL_SPEC.description)
         registry = CapabilityRegistry()
         desktop = registry.select(CapabilitySnapshot(client_mode=ClientMode.DESKTOP_PET, execution_enabled=True))
         qq = registry.select(

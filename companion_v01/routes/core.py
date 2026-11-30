@@ -6,13 +6,9 @@ from typing import Any, Callable
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
-from ..desktop_pet_contract import (
-    DESKTOP_PET_DEFAULT_EMOTION,
-    DESKTOP_PET_DEFAULT_OUTFIT,
-    build_desktop_pet_diagnostics_payload,
-    build_desktop_pet_health_payload,
-    decorate_resource_manifest_for_desktop_pet,
-)
+from companion_v01.channels.desktop.contracts import DESKTOP_PET_DEFAULT_EMOTION, DESKTOP_PET_DEFAULT_OUTFIT
+from companion_v01.channels.desktop.views.status import build_desktop_pet_diagnostics_payload, build_desktop_pet_health_payload
+from companion_v01.channels.desktop.views.resources import decorate_resource_manifest_for_desktop_pet
 
 
 ResolveIdentity = Callable[[Request], tuple[str, str]]

@@ -303,6 +303,8 @@ Recommended next hardening tasks:
    - character companion: add `charpack-core + promptpack-core + speech`;
    - image workflow app: add `capcore-adapter-comfyui`;
    - MCP-heavy agent: add `capcore-adapter-mcp` and host approval UX.
-5. For reusable desktop-pet runtime work, follow
-   `docs/petdesk_runtime_architecture_v0.md`; do not copy Akane's current
-   broad frontend files as a framework.
+5. For the 2026-07-02 reusable desktop-pet proposal, see the
+   [design history](archive/petdesk_runtime_design_20260702/petdesk_runtime_architecture_v0.md).
+   It is not a current rewrite instruction; current implementation and checks
+   belong to the [Next map](../desktop_pet_next/README.md), with the external
+   runtime compatibility bridge owned by [Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk).

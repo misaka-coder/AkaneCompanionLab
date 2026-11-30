@@ -9,12 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from companion_v01.local_capabilities import storage
-from companion_v01.local_capability_config import (
-    save_workflow_file,
-    write_capability_config,
-    write_host_mcp_server_configs,
-)
+from companion_v01.capabilities.configuration import storage
+from companion_v01.capabilities.configuration.workflows import save_workflow_file
+from companion_v01.capabilities.configuration.storage import write_capability_config
+from companion_v01.capabilities.configuration.mcp import write_host_mcp_server_configs
 
 
 class LocalCapabilityStorageTests(unittest.TestCase):

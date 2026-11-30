@@ -1,5 +1,7 @@
 # Petdesk Akane Starter M36
 
+> 历史启动器实施记录（2026-07-06 M36，含M48后继补记）：真实测试直接读取本路径，故原位完整留存，不为迁址修改测试或制造副本。原6键、仅Dev及health失败fallback不是当前完整启动策略；当前脚本还支持8键、Release与默认startup-only预检，失败可在开窗前退出。兼容脚本仍在，但不替代Next公共启动器；现行owner与验证边界见[材料与Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)和[桌宠地图](../desktop_pet_next/README.md)。M37只确认基本启动/拖拽，不把本稿整份手工清单都视为已验。
+
 Status: implemented; focused validation and manual starter acceptance passed.
 Date: 2026-07-06
 

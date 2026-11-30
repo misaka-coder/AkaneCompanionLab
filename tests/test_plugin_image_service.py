@@ -80,37 +80,37 @@ class ImageServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(method["output_schema"]["properties"]["output_count"]["type"], "integer")
                 self.assertEqual(calls, [], "Preparation and health cannot perform provider business work")
                 self.assertEqual(connection_owners, [])
-                with harness.engine.plugin_capability_source.turn_scope():
-                    pending = asyncio.create_task(harness.invoke(prompt="old provider image"))
-                    self.assertTrue(await asyncio.to_thread(waiting.wait, 10))
-                    harness.selections.save(harness.selections.load(), service_bindings=({**binding, "plugin_id": ALTERNATE},))
-                    self.assertTrue((await harness.service.restart())["ok"])
-                    # A service grant is checked against the selected implementation.
-                    # The old tool's approval cannot silently authorize another provider.
-                    denied = await harness.invoke(prompt="new provider image", send_to_user=True)
-                    self.assertEqual(denied.capability_result.status, "approval_required", denied)
-                    event, = [item for item in denied.stream_events if item["type"] == "capability_approval_required"]
-                    self.assertEqual(event["capabilityId"], ALTERNATE_METHOD)
-                    request_id = event["requestId"]
-                    self.assertFalse(harness.approvals.get_request(profile_user_id="owner", session_id="other",
-                                                                  request_id=request_id)["ok"])
-                    self.assertTrue(harness.approvals.decide_request(profile_user_id="owner", request_id=request_id,
-                                                                    payload={"decision": "approved"})["ok"])
-                    self.assertEqual(len(calls), 1)
-                    fresh = await harness.invoke(prompt="new provider image", send_to_user=True)
-                    self.assertFalse(fresh.capability_result.is_error, fresh)
-                    ready, = [item for item in fresh.stream_events if item["type"] == "generated_file_ready"]
-                    self.assertTrue(ready["send_to_user"])
-                    fresh_image = Path(harness.resolve(ready["generated_file"]["generated_handle"])["absolute_path"]).read_bytes()
-                    self.assertEqual(fresh_image, red)
-                    self.assertEqual(fresh.capability_result.content["managed_artifacts"][0]["created_by_tool"], ALTERNATE_METHOD)
-                    self.assertEqual(json.loads(calls[1][2])["model"], "fixture-model-alternate")
-                    release.set()
-                    old = await asyncio.wait_for(pending, 10)
-                    old_images = image_acceptance.ImageInstallationTests.images(self, harness, old, 1)
-                    self.assertEqual(old_images[0][1], blue)
-                    self.assertEqual(old.capability_result.content["managed_artifacts"][0]["created_by_tool"], SERVICE_CAPABILITY_ID)
-                    self.assertEqual(json.loads(calls[0][2])["model"], "fixture-model")
+                pending = asyncio.create_task(harness.invoke(prompt="old provider image"))
+                self.assertTrue(await asyncio.to_thread(waiting.wait, 10))
+                harness.selections.save(harness.selections.load(), service_bindings=({**binding, "plugin_id": ALTERNATE},))
+                self.assertEqual((await harness.service.restart())["status"], "busy")
+                release.set()
+                old = await asyncio.wait_for(pending, 10)
+                old_images = image_acceptance.ImageInstallationTests.images(self, harness, old, 1)
+                self.assertEqual(old_images[0][1], blue)
+                self.assertEqual(old.capability_result.content["managed_artifacts"][0]["created_by_tool"], SERVICE_CAPABILITY_ID)
+                self.assertEqual(json.loads(calls[0][2])["model"], "fixture-model")
+                self.assertTrue((await harness.service.restart())["ok"])
+                # A service grant is checked against the selected implementation.
+                # The old tool's approval cannot silently authorize another provider.
+                denied = await harness.invoke(prompt="new provider image", send_to_user=True)
+                self.assertEqual(denied.capability_result.status, "approval_required", denied)
+                event, = [item for item in denied.stream_events if item["type"] == "capability_approval_required"]
+                self.assertEqual(event["capabilityId"], ALTERNATE_METHOD)
+                request_id = event["requestId"]
+                self.assertFalse(harness.approvals.get_request(profile_user_id="owner", session_id="other",
+                                                              request_id=request_id)["ok"])
+                self.assertTrue(harness.approvals.decide_request(profile_user_id="owner", request_id=request_id,
+                                                                payload={"decision": "approved"})["ok"])
+                self.assertEqual(len(calls), 1)
+                fresh = await harness.invoke(prompt="new provider image", send_to_user=True)
+                self.assertFalse(fresh.capability_result.is_error, fresh)
+                ready, = [item for item in fresh.stream_events if item["type"] == "generated_file_ready"]
+                self.assertTrue(ready["send_to_user"])
+                fresh_image = Path(harness.resolve(ready["generated_file"]["generated_handle"])["absolute_path"]).read_bytes()
+                self.assertEqual(fresh_image, red)
+                self.assertEqual(fresh.capability_result.content["managed_artifacts"][0]["created_by_tool"], ALTERNATE_METHOD)
+                self.assertEqual(json.loads(calls[1][2])["model"], "fixture-model-alternate")
                 await harness.runtime._active.drain_retired()
                 self.assertEqual(connection_owners, [PLUGIN_ID, ALTERNATE])
                 rows = harness.files.store.list_generated_files(profile_user_id="owner", session_id="session", limit=100)

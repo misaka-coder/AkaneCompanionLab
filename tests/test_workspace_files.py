@@ -7,21 +7,22 @@ from pathlib import Path
 from unittest.mock import patch
 
 import config
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.attachment_ingest import AttachmentIngestService
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
-from companion_v01.client_protocol import ClientMode
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.ingest.service import AttachmentIngestService
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine import AkaneMemoryEngine
 from tests.generated_artifact_fixtures import register_text_artifact
-from companion_v01.generated_files import GeneratedFileService
+from companion_v01.materials.generated.service import GeneratedFileService
 from companion_v01.store import MemoryStore
-from companion_v01.tool_runtime import (
+from companion_v01.tools.handlers.workspace import (
     ListWorkspaceToolHandler,
     ReadWorkspaceToolHandler,
     RegisterWorkspaceItemsToolHandler,
-    ToolExecutionContext,
 )
-from companion_v01.workspace_files import WorkspaceFileService
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.materials.workspace.service import WorkspaceFileService
 
 
 class WorkspaceFileServiceTests(unittest.TestCase):
@@ -112,6 +113,40 @@ class WorkspaceFileServiceTests(unittest.TestCase):
         self.assertFalse(inventory["has_image_file"])
         self.assertEqual(inventory["files_scanned"], 2)
 
+    def test_inventory_resolves_parents_not_each_ordinary_file(self) -> None:
+        for index in range(100):
+            (self.root / 'Inbox' / f'{index}.txt').write_text('fixture', encoding='utf-8')
+        original = Path.resolve
+        resolved_paths = []
+
+        def track(path, *args, **kwargs):
+            resolved_paths.append(path)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'resolve', track):
+            result = self.service.capability_inventory()
+        self.assertEqual(result['files_scanned'], 100)
+        self.assertLess(len(resolved_paths), 10)
+
+    def test_inventory_rejects_outside_junction(self) -> None:
+        import os
+        import subprocess
+        if os.name != 'nt':
+            self.skipTest('Windows junction test')
+        outside = self.base_dir / 'outside-dir'
+        outside.mkdir()
+        (outside / 'outside.png').write_bytes(b'fixture')
+        junction = self.root / 'Inbox' / 'junction'
+        created = subprocess.run(['cmd.exe', '/c', 'mklink', '/J', str(junction), str(outside)], capture_output=True)
+        if created.returncode:
+            self.skipTest('junction creation unavailable')
+        try:
+            result = self.service.capability_inventory()
+            self.assertFalse(result['has_image_file'])
+            self.assertEqual(result['files_scanned'], 0)
+        finally:
+            junction.rmdir()
+
     def test_prompt_context_always_exposes_workspace_overview_and_recent_files(self) -> None:
         note = self.root / "Inbox" / "note.md"
         note.write_text("recent", encoding="utf-8")
@@ -122,7 +157,7 @@ class WorkspaceFileServiceTests(unittest.TestCase):
         )
 
         self.assertIn("workspace:/（位于用户设置中配置的 Akane Workspace 文件夹）", context)
-        self.assertIn("先主动调用 list_workspace", context)
+        self.assertIn("先主动调用 list_material_directory", context)
         self.assertIn("workspace:/Inbox/note.md", context)
         self.assertIn("修改时间", context)
         self.assertNotIn(str(self.root), context)
@@ -386,7 +421,9 @@ class WorkspaceFileServiceTests(unittest.TestCase):
             self.assertTrue((self.root / folder_name).is_dir())
         output_path = generated_service.absolute_path(generated)
         self.assertTrue(output_path.is_relative_to(self.root / "Outputs"))
-        self.assertEqual(output_path.parent, self.root / "Outputs" / "1970-01-01")
+        # 5ae2238f reserves an isolated destination directory per artifact
+        # under the date folder, so the visible output sits one level deeper.
+        self.assertTrue(output_path.is_relative_to(self.root / "Outputs" / "1970-01-01"))
         self.assertNotIn("desktop", output_path.relative_to(self.root / "Outputs").parts)
         self.assertEqual(output_path.read_text(encoding="utf-8"), "# visible output")
         self.assertFalse(any(path.name.startswith("_") for path in (self.root / "Outputs").iterdir()))
@@ -558,9 +595,9 @@ class WorkspaceToolHandlerTests(unittest.TestCase):
         read_handler = ReadWorkspaceToolHandler(workspace_service=self.service)
 
         list_call = list_handler.normalize_call(
-            {"type": "list_workspace", "paths": ["workspace:/Inbox", "workspace:/Outputs"]}
+            {"type": "list_material_directory", "paths": ["workspace:/Inbox", "workspace:/Outputs"]}
         )
-        read_call = read_handler.normalize_call({"type": "read_workspace", "targets": ["workspace:/Inbox/note.md"]})
+        read_call = read_handler.normalize_call({"type": "read_material_files", "targets": ["workspace:/Inbox/note.md"]})
         self.assertIsNotNone(list_call)
         self.assertIsNotNone(read_call)
         list_result = list_handler.execute(call=list_call or {}, context=self.context)
@@ -593,7 +630,7 @@ class WorkspaceToolHandlerTests(unittest.TestCase):
         )
         call = handler.normalize_call(
             {
-                "type": "register_workspace_items",
+                "type": "register_material_files",
                 "targets": ["workspace:/Project", "C:/outside"],
                 "recursive": True,
             }
@@ -614,7 +651,7 @@ class WorkspaceToolHandlerTests(unittest.TestCase):
         desktop = registry.select(CapabilitySnapshot(client_mode=ClientMode.DESKTOP_PET))
         qq = registry.select(CapabilitySnapshot(client_mode=ClientMode.QQ_TEXT))
 
-        for tool_name in ("list_workspace", "read_workspace", "register_workspace_items"):
+        for tool_name in ("list_material_directory", "read_material_files", "register_material_files"):
             self.assertIn(tool_name, desktop.tool_names)
             self.assertNotIn(tool_name, qq.tool_names)
         self.assertIn("desktop_file_workspace", desktop.module_names)
@@ -660,6 +697,15 @@ class WorkspaceEngineWiringTests(unittest.TestCase):
             self.assertIn(engine.base_dir / "attachment_inbox_files", inbox.legacy_base_dirs)
             self.assertIn(engine.base_dir / "generated_files", generated.legacy_base_dirs)
             self.assertEqual(generated.work_dir, engine.base_dir / "generated_work")
+            self.assertIs(ingest.attachment_service, inbox)
+            self.assertIs(generated.attachment_service, inbox)
+            transport = ingest._onebot_transport
+            for getter, service in ((engine._get_workspace_file_service, workspace),
+                                    (engine._get_attachment_inbox_service, inbox),
+                                    (engine._get_attachment_ingest_service, ingest),
+                                    (engine._get_generated_file_service, generated)):
+                self.assertIs(getter(), service)
+            self.assertIs(engine._get_attachment_ingest_service()._onebot_transport, transport)
 
 
 if __name__ == "__main__":

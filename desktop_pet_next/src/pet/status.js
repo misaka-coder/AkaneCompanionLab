@@ -8,6 +8,7 @@ export function createStatusController({
   settings: settingsPort,
   music: musicPort,
   chat: chatPort,
+  attachments: attachmentsPort,
   character: characterPort,
   window: windowPort
 }) {
@@ -27,6 +28,17 @@ export function createStatusController({
 
   function updateActivityControls() {
     const mediaControl = musicPort.buildActiveMediaControlSnapshot();
+    const active = chatPort.isReplyActive();
+    if (els.chatSubmit) {
+      const draft = Boolean(els.chatInput.value.trim() || attachmentsPort.pendingAttachments.list().length);
+      const stop = active && !draft;
+      els.chatSubmit.dataset.mode = stop ? "stop" : "send";
+      els.chatSubmit.textContent = stop ? "■" : "↑";
+      const label = stop ? "停止当前任务" : active ? "发送插话" : "发送消息";
+      els.chatSubmit.setAttribute("aria-label", label);
+      els.chatSubmit.title = label;
+      els.chatSubmit.disabled = !stop && (!draft || Boolean(attachmentsPort.pendingAttachments.importing()));
+    }
     if (els.stopReply) {
       els.stopReply.disabled = !chatPort.isReplyActive();
     }

@@ -8,10 +8,11 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
-from companion_v01.bot_profile import BotConfig, BotQQChannelConfig
-from companion_v01.bot_runtime_components.factory import _load_runtime_settings
-from companion_v01.model_service_config import ModelServiceConfigStore, ModelServiceSettings
-from companion_v01.settings_overrides import SettingsOverrideStore, set_override
+from companion_v01.bots.profiles import BotConfig, BotQQChannelConfig
+from companion_v01.bots.assembly import _load_runtime_settings
+from companion_v01.configuration.models.storage import ModelServiceConfigStore
+from companion_v01.configuration.models.contracts import ModelServiceSettings
+from companion_v01.configuration.overrides import SettingsOverrideStore, set_override
 
 
 class BotSettingsAssemblyTests(unittest.TestCase):

@@ -8,14 +8,15 @@ import unittest
 
 from capcore import InvocationContext
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_registry import ExecutorBroker
+from companion_v01.execution.broker.service import ExecutorBroker
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.plugin_api import PluginConnectionResult
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from akane_plugin import PluginConnectionResult
+from companion_v01.tools.contracts import ToolExecutionContext
 from tests.dependency_supply_fixture import wheelhouse_for_plugins
 from tests.image_plugin_harness import ImageHarness
 from tests import test_media_convert_plugin as delivery_acceptance
@@ -45,17 +46,8 @@ class CoverInstallationTests(unittest.IsolatedAsyncioTestCase):
             handlers = harness.engine._resolve_tool_handlers(
                 client_context=client, profile_user_id="owner", session_id="session"
             )
-            prompt = AkaneMemoryEngine._build_tool_prompt_context(
-                harness.engine,
-                allow_tool_call=True,
-                client_context=client,
-                profile_user_id="owner",
-                session_id="session",
-            )
             self.assertEqual(CAPABILITY_ID in handlers, installed)
-            self.assertEqual(CAPABILITY_ID in prompt, installed)
             self.assertNotIn("cover_song", handlers)
-            self.assertNotIn("cover_song", prompt)
             specs = str(build_openai_native_tool_specs(handlers))
             self.assertEqual(CAPABILITY_ID in specs, installed)
 

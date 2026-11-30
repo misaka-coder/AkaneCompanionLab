@@ -24,6 +24,8 @@ pub(crate) fn system_media_unavailable(
         media_type: "unknown".to_string(),
         timeline_updated_at: 0,
         playback_rate: 1.0,
+        has_cover: false,
+        cover_key: String::new(),
     }
 }
 

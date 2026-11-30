@@ -7,18 +7,16 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService
-from companion_v01.petdesk_bridge import (
-    PET_DISPLAY_SCHEMA_VERSION,
-    build_petdesk_display_envelope,
-    build_petdesk_health_payload,
-    build_petdesk_resource_bundle,
-    safe_handle_segment,
-)
+from charpack_core.character_resources import DesktopPetCharacterResourceService
+from companion_v01.channels.desktop.petdesk.contracts import PET_DISPLAY_SCHEMA_VERSION, safe_handle_segment
+from companion_v01.channels.desktop.petdesk.presentation import build_petdesk_display_envelope
+from companion_v01.channels.desktop.petdesk.resources import build_petdesk_health_payload, build_petdesk_resource_bundle
+from companion_v01.host.security.deployment import AdminWriteAuth
 from companion_v01.routes.petdesk import build_petdesk_router
 
 
@@ -248,6 +246,66 @@ class PetdeskBridgeTests(unittest.TestCase):
         static_images = build_petdesk_resource_bundle(self.resources, "mika_pack").runtime_manifest["staticImages"]
         self.assertIn(display["visual"]["assetHandle"], static_images)
 
+    def _turn_client(self, calls: list[dict[str, Any]], *, admin_auth: Any = None, client_host: str = "testclient"):
+        class FakeEngine:
+            def process_turn(self, payload: dict[str, Any]) -> dict[str, Any]:
+                calls.append(payload)
+                return {"status": "ok", "speech": "ok"}
+
+        app = FastAPI()
+        app.include_router(
+            build_petdesk_router(
+                engine=FakeEngine(),
+                character_resources=self.resources,
+                admin_auth=admin_auth,
+            )
+        )
+        return TestClient(app, client=(client_host, 50000))
+
+    def _post_turn(self, client: TestClient, **kwargs: Any):
+        return client.post(
+            "/pet/turn",
+            json={"text": "hi", "metadata": {"character_pack_id": "mika_pack", "real_user_id": "master"}},
+            **kwargs,
+        )
+
+    def test_turn_rejects_lan_caller_without_running_model(self) -> None:
+        calls: list[dict[str, Any]] = []
+        client = self._turn_client(calls, client_host="192.168.1.20")
+
+        turn = self._post_turn(client)
+
+        self.assertEqual(turn.status_code, 403)
+        self.assertEqual(turn.json()["reason"], "local_request_required")
+        self.assertEqual(calls, [])
+        # Read-only resource routes stay reachable for the runtime starter.
+        self.assertEqual(client.get("/pet/health?character_pack_id=mika_pack").status_code, 200)
+
+    def test_turn_rejects_cross_site_browser_origin_on_loopback(self) -> None:
+        calls: list[dict[str, Any]] = []
+        client = self._turn_client(calls)
+
+        turn = self._post_turn(client, headers={"Origin": "https://evil.example"})
+
+        self.assertEqual(turn.status_code, 403)
+        self.assertEqual(turn.json()["reason"], "local_origin_required")
+        self.assertEqual(calls, [])
+
+    def test_turn_requires_configured_admin_token(self) -> None:
+        calls: list[dict[str, Any]] = []
+        auth = AdminWriteAuth(token="secret-token", require_token=True, allow_loopback_without_token=False)
+        client = self._turn_client(calls, admin_auth=auth)
+
+        missing = self._post_turn(client)
+        wrong = self._post_turn(client, headers={"Authorization": "Bearer nope"})
+        good = self._post_turn(client, headers={"Authorization": "Bearer secret-token"})
+
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual(good.status_code, 200)
+        self.assertIn("event: display", good.text)
+        self.assertEqual(len(calls), 1)
+
     def test_turn_stream_registers_tts_audio_for_runtime(self) -> None:
         runtime = FakeRuntimeMetrics()
 
@@ -264,9 +322,9 @@ class PetdeskBridgeTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.calls: list[str] = []
 
-            async def synthesize(self, text: str) -> bytes:
+            async def synthesize(self, text: str, **_kwargs) -> SimpleNamespace:
                 self.calls.append(text)
-                return b"fake-audio-bytes"
+                return SimpleNamespace(audio=b"fake-audio-bytes", media_type="audio/mpeg")
 
         tts = FakeTTS()
         app = FastAPI()
@@ -282,6 +340,10 @@ class PetdeskBridgeTests(unittest.TestCase):
         )
         client = TestClient(app)
 
+        # Shared TTS admission is real; the external synthesis service is isolated.
+        synthesis = self.enterContext(patch(
+            'companion_v01.voice.tts.providers.synthesize_tts_service', side_effect=tts.synthesize,
+        ))
         turn = client.post(
             "/pet/turn",
             json={
@@ -297,6 +359,11 @@ class PetdeskBridgeTests(unittest.TestCase):
 
         self.assertEqual(turn.status_code, 200)
         self.assertEqual(tts.calls, ["voice: hi"])
+        synthesis.assert_awaited_once()
+        context = synthesis.call_args.kwargs["context"]
+        self.assertEqual((context.profile_user_id, context.session_id, context.character_pack_id),
+                         ("master", "desktop", "mika_pack"))
+        self.assertTrue(synthesis.call_args.kwargs["transient"])
         manifests = _sse_payloads(turn.text, "resource_manifest")
         displays = _sse_payloads(turn.text, "display")
         self.assertGreaterEqual(len(manifests), 2)
@@ -335,7 +402,7 @@ class PetdeskBridgeTests(unittest.TestCase):
                 }
 
         class ExplodingTTS:
-            async def synthesize(self, text: str) -> bytes:
+            async def synthesize(self, text: str, **_kwargs) -> bytes:
                 raise RuntimeError(r"secret token from C:\voices\bad.wav")
 
         logs: list[dict[str, Any]] = []
@@ -355,7 +422,9 @@ class PetdeskBridgeTests(unittest.TestCase):
             )
         )
         client = TestClient(app)
-
+        synthesis = self.enterContext(patch(
+            'companion_v01.voice.tts.providers.synthesize_tts_service', side_effect=ExplodingTTS().synthesize,
+        ))
         turn = client.post(
             "/pet/turn",
             json={
@@ -372,6 +441,7 @@ class PetdeskBridgeTests(unittest.TestCase):
         displays = _sse_payloads(turn.text, "display")
         self.assertEqual(len(displays), 1)
         self.assertEqual(displays[0]["speech"], "文字仍然要显示")
+        synthesis.assert_awaited_once()
         self.assertNotIn("audio", displays[0])
         self.assertIn("event: done", turn.text)
         serialized_logs = json.dumps(logs, ensure_ascii=False).lower()

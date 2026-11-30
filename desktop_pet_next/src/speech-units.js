@@ -103,9 +103,10 @@ export class VoiceStageReplay {
 }
 
 export function voiceQueueItem(event) {
-  return { text: String(event.text || "").trim(), displayText: String(event.display_text || ""),
+  const displayText = String(event.display_text || "").trim();
+  return { text: String(event.text || "").trim(), displayText,
     voiceStyle: String(event.style || ""), speechProtocol: SPEECH_UNITS_PROTOCOL,
-    unitIndex: event.unit_index, presentationKey: event.presentation_key, reply: Boolean(event.display_text) };
+    unitIndex: event.unit_index, presentationKey: event.presentation_key, reply: Boolean(displayText) };
 }
 
 export function canMergeVoiceItems(left, right) {

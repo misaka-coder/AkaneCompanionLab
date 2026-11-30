@@ -65,6 +65,7 @@ textarea {
   bottom: var(--overlay-bottom-gap);
   z-index: 8;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: calc(10px * var(--pet-scale));
   width: min(calc(344px * var(--pet-scale)), calc(100vw - (var(--overlay-side-gap) * 2)));
@@ -73,8 +74,8 @@ textarea {
 }
 
 .pending-attachments {
-  position: absolute;
-  bottom: calc(100% + 8px);
+  position: relative;
+  flex: 1 0 100%;
   width: 100%;
   max-height: 150px;
   overflow-y: auto;
@@ -88,6 +89,11 @@ textarea {
 .pending-attachment { display: flex; gap: 6px; padding: 4px; align-items: center; font-size: 12px; }
 .pending-attachment span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pending-attachment button { border: 1px solid #d9c9b6; border-radius: 6px; padding: 4px; background: #fff; color: inherit; cursor: pointer; }
+
+.chat-submit { display: grid; flex: 0 0 var(--voice-button-size); place-items: center; width: var(--voice-button-size); height: var(--voice-button-size); border: 1px solid #b6a58f; border-radius: 50%; color: #fff; background: #76624c; font-size: 20px; cursor: pointer; }
+.chat-submit[data-mode="stop"] { background: #9b5446; font-size: 15px; }
+.chat-submit:disabled { opacity: .45; cursor: default; }
+.chat-submit:focus-visible { outline: 2px solid #9b7556; outline-offset: 2px; }
 
 .chat-form textarea {
   box-sizing: border-box;
@@ -196,27 +202,53 @@ textarea {
 }
 
 .icon-button {
+  display: grid;
+  place-items: center;
   width: 30px;
   height: 30px;
-  border: 1px solid rgb(180 200 230 / 0.44);
+  padding: 0;
+  border: 1px solid rgb(96 82 68 / 0.24);
   border-radius: 999px;
-  color: rgb(52 66 86 / 0.74);
-  background: rgb(255 255 255 / 0.52);
-  box-shadow: 0 7px 18px rgb(20 30 50 / 0.08);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  color: rgb(58 50 42 / 0.86);
+  background:
+    linear-gradient(148deg, rgb(255 253 249 / 0.80), rgb(246 240 232 / 0.70));
+  box-shadow:
+    0 4px 14px rgb(24 18 12 / 0.18),
+    0 1px 3px rgb(24 18 12 / 0.12),
+    inset 0 1px 0 rgb(255 255 255 / 0.78);
+  -webkit-backdrop-filter: blur(12px) saturate(1.08);
+  backdrop-filter: blur(12px) saturate(1.08);
+  font-size: 14px;
+  line-height: 1;
   cursor: pointer;
   pointer-events: auto;
   transition:
     transform 0.15s ease,
     background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
     box-shadow 0.15s ease;
 }
 
 .icon-button:hover {
   transform: translateY(-1px);
-  background: rgb(255 250 246 / 0.8);
-  box-shadow: 0 8px 18px rgb(20 30 50 / 0.1);
+  color: rgb(42 36 30 / 0.96);
+  border-color: rgb(168 132 79 / 0.48);
+  background:
+    linear-gradient(148deg, rgb(255 254 251 / 0.94), rgb(251 245 236 / 0.88));
+  box-shadow:
+    0 7px 18px rgb(24 18 12 / 0.22),
+    0 1px 4px rgb(24 18 12 / 0.14),
+    inset 0 1px 0 rgb(255 255 255 / 0.90);
+}
+
+.icon-button:active {
+  transform: translateY(0);
+}
+
+.icon-button:focus-visible {
+  outline: 2px solid rgb(168 132 79 / 0.72);
+  outline-offset: 2px;
 }
 
 .debug-toggle {
@@ -231,7 +263,15 @@ textarea {
   top: 12px;
   right: 12px;
   z-index: 11;
-  color: #b05050;
+  color: rgb(168 68 62 / 0.90);
+  font-size: 16px;
+}
+
+.close-button:hover {
+  color: rgb(156 50 44 / 0.98);
+  border-color: rgb(180 90 84 / 0.46);
+  background:
+    linear-gradient(148deg, rgb(255 247 246 / 0.95), rgb(252 238 236 / 0.90));
 }
 
 .debug-menu {

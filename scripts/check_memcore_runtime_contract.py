@@ -1,4 +1,4 @@
-"""Read-only deployment gate for MemCore action completion and chat authorship.
+"""Read-only deployment gate for MemCore authorship, navigation and measured compaction.
 
 Run with the exact interpreter/environment that will launch the backend.
 No model calls, credentials, databases, or user messages are used.
@@ -12,7 +12,10 @@ import json
 
 def check_runtime() -> dict:
     try:
-        from memcore import MemoryConfig, MemorySystem, PROJECTION_VERSION, TimelineEntry, build_native_memory_tool_specs
+        from memcore import (
+            ChatContextSnapshot, ContextSurface, MemoryConfig, MemorySystem, PROJECTION_VERSION,
+            TimelineEntry, build_native_memory_tool_specs,
+        )
         from memcore.projection import ProjectionAdapter, default_renderer_registry
     except ImportError:
         return {"status": "failed", "reason": "memcore_contract_import_unavailable"}
@@ -69,8 +72,19 @@ def check_runtime() -> dict:
         payload = adapter.context_surface_payload(entry, provider_profile=profile)
         if "channel: desktop" not in json.dumps(payload):
             return {"status": "failed", "reason": "user_channel_projection_required"}
+    config_params = inspect.signature(MemoryConfig).parameters
+    if not {"tool_card_input_token_trigger", "history_compaction_ratio", "compaction_request_mode"} <= config_params.keys():
+        return {"status": "failed", "reason": "measured_two_stage_compaction_required"}
+    if (not {"projection_generations", "request_background_source_groups"} <= inspect.signature(ChatContextSnapshot).parameters.keys()
+            or not {"compaction_generation", "projection_generation"} <= inspect.signature(ContextSurface).parameters.keys()
+            or not callable(getattr(MemorySystem, "capture_chat_context", None))
+            or not callable(getattr(MemorySystem, "report_chat_input_usage", None))
+            or not callable(getattr(MemorySystem, "read_chat_input_pressure", None))):
+        return {"status": "failed", "reason": "measured_request_projection_contract_required"}
+    if not {"tool_card_handoff", "tool_card_handoff_after_source_ids"} <= inspect.signature(ContextSurface).parameters.keys():
+        return {"status": "failed", "reason": "tool_card_handoff_contract_required"}
     return {"status": "ok", "projection_version": PROJECTION_VERSION, "authorship_cases_checked": 6,
-            "channel_cases_checked": 3}
+            "channel_cases_checked": 3, "measured_compaction_contract": True, "tool_card_handoff_contract": True}
 
 
 def main() -> int:

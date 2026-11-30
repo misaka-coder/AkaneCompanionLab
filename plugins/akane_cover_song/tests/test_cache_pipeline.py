@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from companion_v01.plugin_subprocess import PluginProcessRunner
+from akane_plugin.processes import PluginProcessRunner
 from plugins.akane_cover_song.src.akane_cover_song import (
     CoverCache,
     CoverMedia,

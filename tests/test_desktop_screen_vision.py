@@ -1,27 +1,28 @@
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01.client_protocol import ClientCapability, ClientMode, ClientProtocolContext
-from companion_v01.desktop_context_engine import build_turn_extra_user_context
-from companion_v01.engine_services.turn_context import (
+from companion_v01.channels.protocol import ClientCapability, ClientMode, ClientProtocolContext
+from companion_v01.prompts.context.desktop import build_turn_extra_user_context
+from companion_v01.channels.desktop.inbound.screen_frames import (
     extract_desktop_screen_frame_images,
     build_desktop_screen_frame_prompt_context,
-    build_desktop_screen_image_label,
 )
-from companion_v01.llm_runtime import ChatJSONResult
+from companion_v01.model_runtime.requests.images import build_desktop_screen_image_label
+from companion_v01.model_runtime.contracts import ChatJSONResult, ChatJSONStreamResult
 from tests import test_final_json_repair as recovery
 from tests import test_prompt_builder as prompt_tests
 from tests import test_turn_mainline_contract as mainline
 from tests import test_memcore_integration as memory_tests
-from companion_v01.engine_services import response_builder
+from companion_v01.prompts import assembly as response_builder
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.persona_config import load_persona_config
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.prompt_profiles import PromptProfileRegistry
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.characters.profiles import load_persona_config
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.prompts.profiles import PromptProfileRegistry
 
 
 DATA_URL = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2w=="
@@ -36,11 +37,19 @@ class DesktopScreenDirectVisionTests(unittest.TestCase):
         for mode, transient, expected in [(ClientMode.DESKTOP_PET, True, True),
                 (ClientMode.DESKTOP_PET, False, False), (ClientMode.SCENE_STATIC, True, False)]:
             with self.subTest(mode=mode, transient=transient), patch("config.MEMORY_BACKEND", "legacy"):
-                context = response_builder.prepare_context(engine, session_id="s1", profile_user_id="u1",
-                    user_message="观察当前画面", recent_raw=[], recent_episodic_summaries=[],
-                    recent_semantic_summaries=[], confirmed_snippets=[], now_ts=100,
-                    client_context=ClientProtocolContext(requested_mode=mode, effective_mode=mode),
-                    current_input_transient=transient)
+                context = response_builder.prepare_context(
+                    engine,
+                    request=ContextRequest(
+                        session_id="s1",
+                        profile_user_id="u1",
+                        user_message="观察当前画面",
+                        recent_raw=[],
+                        confirmed_snippets=[],
+                        now_ts=100,
+                        client_context=ClientProtocolContext(requested_mode=mode, effective_mode=mode),
+                        current_input_transient=transient,
+                    ),
+                )
                 self.assertEqual(context["allow_deliberate_silence"], expected)
                 self.assertNotIn("allow_deliberate_silence", engine.prompt_builder.kwargs)
 
@@ -91,7 +100,7 @@ class DesktopScreenDirectVisionTests(unittest.TestCase):
                 mode_prompt_override=profile.mode_prompt_override(debug_enabled=False))
             generated["allow_deliberate_silence"] = index > 0
             prefix_length = 1 + len(generated["history_turns"])
-            key = AkaneMemoryEngine._final_prompt_cache_key(generated)
+            key = AkaneMemoryEngine._generation_cache_key(generated)
             keys.append(key)
             payloads.append(runtime._build_completion_kwargs(
                 bundle=bundle, system_prompt=generated["system_prompt"],
@@ -177,7 +186,7 @@ class DesktopScreenDirectVisionTests(unittest.TestCase):
             renderer_profile=ClientMode.DESKTOP_PET.value,
         )
         self.assertEqual(build_turn_extra_user_context(
-            Engine(), {"user_id": "session", "real_user_id": "master"}, context), "")
+            {"user_id": "session", "real_user_id": "master"}, context), "")
 
     def test_proactive_silence_survives_real_stream_and_nonstream_normalizers(self):
         class Provider:
@@ -191,9 +200,8 @@ class DesktopScreenDirectVisionTests(unittest.TestCase):
             def stream_chat_json(self, **_kwargs):
                 if False:
                     yield
-                return SimpleNamespace(parsed={"speech": ""}, raw_text='{"speech":""}',
-                    error="", fallback_used=False, latest_emotion="", latest_speech="",
-                    native_preface_text="")
+                return ChatJSONStreamResult(parsed={"speech": ""}, raw_text='{"speech":""}',
+                    elapsed_ms=0.0, error="", latest_emotion="", latest_speech="")
 
         runner = recovery.FinalRecoveryTests()
         for stream in (False, True):

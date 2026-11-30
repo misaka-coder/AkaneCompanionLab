@@ -20,8 +20,8 @@ from companion_v01.channels.qq.turns.plugin_turns import QQPluginTurnAdapter
 from companion_v01.channels.qq.turns.queue import QQSessionQueue
 from companion_v01.channels.qq.turns.runner import QQTurnRunner
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.dialogue_targets import registry_for
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.conversation.targets import registry_for
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 
 LogEvent = Callable[..., None]
 
@@ -43,6 +43,7 @@ def build_qq_event_handler(
     plugin_conversation_ref_issuer: Callable[..., str] | None = None,
     plugin_turn_router: Any = None,
     thinking_mode_setter: Callable[[str], str] | None = None,
+    model_service_configuration: Any = None,
     turn_coordinator: Any = None,
     session_work_queue: Any = None,
 ) -> QQInboundEventHandler:
@@ -72,7 +73,8 @@ def build_qq_event_handler(
     # These two callbacks connect queue/attention admission to the assembled runner.
     # Construction does not invoke them; each router owns the instances they close over.
     attention_runtime = QQGroupAttentionRuntime(
-        engine=engine, config_module=config_module, qq_gateway=qq_gateway, logger=logger,
+        engine=engine, config_module=config_module, qq_gateway=qq_gateway,
+        preferences=qq_gateway._preferences, logger=logger,
         log_event=log_event, turn_coordinator=turn_coordinator, state=QQGroupAttentionState(),
         queue_has_work=lambda key: session_queue.queue.has_work(key),
         run_turn=lambda **payload: turn_runner.run(**payload), schedule_task=schedule_followup,
@@ -98,9 +100,19 @@ def build_qq_event_handler(
     )
     plugin_turn_adapter = QQPluginTurnAdapter(
         qq_gateway=qq_gateway, logger=logger, session_queue=session_queue, run_turn=turn_runner.run,
+        goal_continuation=getattr(engine, "goal_continuation", None),
     )
     if plugin_agent_event_handler_registrar is not None:
         plugin_agent_event_handler_registrar("qq", plugin_turn_adapter.submit)
+
+    # Answers to a directly addressed child belong to that conversation, not to
+    # the parent model's turn chain. The channel owns this transport.
+    senders = getattr(engine, "agent_reply_senders", None)
+    if senders is not None:
+        from companion_v01.channels.qq.delivery.agent_replies import build_qq_agent_reply_sender
+
+        senders.register("qq", build_qq_agent_reply_sender(engine=engine, qq_gateway=qq_gateway,
+                                                        config_module=config_module))
 
     command_handler = QQCommandHandler(
         engine=engine, config_module=config_module, qq_gateway=qq_gateway,
@@ -108,6 +120,7 @@ def build_qq_event_handler(
         plugin_command_broker_provider=plugin_command_broker_provider,
         plugin_conversation_ref_issuer=plugin_conversation_ref_issuer,
         thinking_mode_setter=thinking_mode_setter, schedule_followup=schedule_followup,
+        model_service_configuration=model_service_configuration,
         send_reply=_send_reply, send_replies=_send_replies,
         resume_after_decision=followups.resume_after_decision,
     )

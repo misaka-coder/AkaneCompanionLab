@@ -19,9 +19,9 @@ from tests.tts_service_benchmark import TEXT, ROOT, stats, wav_bytes
 
 async def sample(root, count):
     from tests.image_plugin_harness import ImageHarness
-    from companion_v01.plugin_connections import ModelServicePluginConnectionProvider
-    from companion_v01.tts_provider_runtime import ResolvedTTSClient
-    from companion_v01.voice_runtime.durable_ports import FileVoiceAudioArtifactPort
+    from companion_v01.plugins.host_services.connections import ModelServicePluginConnectionProvider
+    from companion_v01.voice.tts.providers import ResolvedTTSClient
+    from companion_v01.voice.storage.artifacts import FileVoiceAudioArtifactPort
 
     source = SimpleNamespace(capability_config_base_dir=root, settings=None)
     config = SimpleNamespace(WEB_OWNER_PROFILE_USER_ID="benchmark")
@@ -58,7 +58,9 @@ async def sample(root, count):
 
 async def prepare(root, endpoint, reference):
     from tests.tts_plugin_harness import tts_harness
-    from companion_v01.local_capability_config import save_provider_config, save_voice_profile_config, save_capability_approval_mode
+    from companion_v01.capabilities.configuration.providers import save_provider_config
+    from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
+    from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
     source = SimpleNamespace(capability_config_base_dir=root, settings=None)
     save_provider_config(base_dir=root, profile_user_id="benchmark", provider_id="provider.tts.gpt_sovits.local",
         payload={"enabled": True, "endpoint": endpoint})

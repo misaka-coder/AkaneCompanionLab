@@ -1,5 +1,7 @@
 # Petdesk Release Closeout M61
 
+> Scope: historical 2026-07-09 closeout of the separate Petdesk runtime release lane. Its command map and frozen maintenance boundary remain a reference for that lane, not a replacement for the main Tauri desktop client or approval to start Live2D work. Current client development starts at the [desktop map](../desktop_pet_next/README.md); this record remains at its established path for the operator guide and contract test. This documentation pass did not build, launch, stop, export or certify a runtime bundle.
+
 Status: implemented in this slice.
 Date: 2026-07-09
 

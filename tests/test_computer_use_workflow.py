@@ -6,11 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from companion_v01.computer_use.contracts import normalize_arguments, COMPUTER_USE_TOOL_SPEC
-from companion_v01.computer_use.dispatch import dispatch
-from companion_v01.computer_use.media import sanitize_device_result
-from companion_v01.computer_use.session import dispatch_control
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_handlers.core import ToolExecutionResult
+from companion_v01.execution.desktop.dispatch import dispatch
+from companion_v01.execution.desktop.media import sanitize_device_result
+from companion_v01.execution.desktop.context import dispatch_control
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.contracts import ToolExecutionResult
 
 
 class ComputerUseWorkflowTests(unittest.TestCase):
@@ -73,9 +73,9 @@ class ComputerUseWorkflowTests(unittest.TestCase):
             requires_user_decision: bool = True
             mode: str = "ask_each_time"
         ask = (ToolExecutionResult(tool_type="computer_use", followup_context="approval"), SimpleNamespace(data={}))
-        with patch("companion_v01.capcore_runtime.resolve_permission_for_profile",
+        with patch('companion_v01.capabilities.authorization.permissions.resolve_permission_for_profile',
                    side_effect=lambda request, **_: Decision(allowed=not request.required, requires_user_decision=request.required)), \
-             patch("companion_v01.tool_orchestration.permissions._satellite_ask_result", return_value=ask):
+             patch('companion_v01.tools.execution.permissions._satellite_ask_result', return_value=ask):
             result, stopped = dispatch(engine, broker=SimpleNamespace(execute=execute), spec=COMPUTER_USE_TOOL_SPEC,
                 invocation=ToolInvocation(id="batch", name="computer_use", arguments=self.plan()),
                 profile_user_id="owner", session_id="s", client_context=None, request_context={})

@@ -1,22 +1,12 @@
+"""Vision observation persistence and row conversion."""
 from __future__ import annotations
 
 import json
-import logging
-import re
-import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from .json_utils import safe_json_loads
 
 
 class VisionStoreMixin:
@@ -41,8 +31,6 @@ class VisionStoreMixin:
                 ),
             ).fetchone()
         return self._row_to_vision_observation(dict(row)) if row else None
-
-
 
     def upsert_vision_observation(
         self,
@@ -139,7 +127,7 @@ class VisionStoreMixin:
                 "status": str(status or existing["status"] or "ready").strip() or "ready",
                 "summary": str(summary or existing["summary"] or "").strip(),
                 "observation_json": json.dumps(
-                    normalized_observation or self._safe_json_loads(existing["observation_json"], fallback={}),
+                    normalized_observation or safe_json_loads(existing["observation_json"], fallback={}),
                     ensure_ascii=False,
                 ),
                 "error_message": str(error_message or "").strip(),
@@ -167,3 +155,25 @@ class VisionStoreMixin:
                 ),
             )
         return self._row_to_vision_observation(payload)
+
+    def _row_to_vision_observation(self, row: dict[str, Any]) -> dict[str, Any]:
+        payload = safe_json_loads(row.get("observation_json"), fallback={})
+        if not isinstance(payload, dict):
+            payload = {}
+        return {
+            "observation_id": str(row.get("observation_id") or ""),
+            "observation_type": str(row.get("observation_type") or ""),
+            "resource_fingerprint": str(row.get("resource_fingerprint") or ""),
+            "target_id": str(row.get("target_id") or ""),
+            "source_path": str(row.get("source_path") or ""),
+            "public_path": str(row.get("public_path") or ""),
+            "prompt_version": str(row.get("prompt_version") or "v1"),
+            "provider": str(row.get("provider") or ""),
+            "model_name": str(row.get("model_name") or ""),
+            "status": str(row.get("status") or "ready"),
+            "summary": str(row.get("summary") or ""),
+            "observation": payload,
+            "error_message": str(row.get("error_message") or ""),
+            "created_at": int(row.get("created_at", 0) or 0),
+            "updated_at": int(row.get("updated_at", row.get("created_at", 0)) or 0),
+        }

@@ -6,10 +6,11 @@ import time
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.desktop_satellite import DesktopSatelliteService, _SatelliteConnection
-from companion_v01.desktop_satellite_specs import SYSTEM_MEDIA_CONTROL_TOOL_SPEC as SPEC
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.turn_coordination import cancellation_scope
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.channels.desktop.satellite.models import _SatelliteConnection
+from companion_v01.tools.definitions.desktop import SYSTEM_MEDIA_CONTROL_TOOL_SPEC as SPEC
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.agent.controls.cancellation import cancellation_scope
 
 
 class CompletionSatelliteCancellationTests(unittest.IsolatedAsyncioTestCase):

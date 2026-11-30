@@ -21,6 +21,7 @@ from companion_v01.channels.qq.commands.parser import split_qq_command
 from companion_v01.channels.qq.constants import QQ_MUSIC_PLATFORM_TO_ONEBOT
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.delivery.emotions import _normalize_mface_payload
+from companion_v01.channels.qq.delivery.text import plain_reply_text, reply_text_segments
 
 
 class QQMessageDelivery:
@@ -54,17 +55,13 @@ class QQMessageDelivery:
         segments = frame.get("speech_segments")
         if isinstance(segments, list):
             for item in segments:
-                text = self._trim_segment_ending(str(item or ""))
+                text = self._trim_segment_ending(plain_reply_text(str(item or "")))
                 if text:
                     segment_texts.append(text)
 
         if not segment_texts:
             speech = str(frame.get("speech") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-            inferred = [self._trim_segment_ending(line) for line in speech.split("\n") if line.strip()]
-            if len(inferred) > 1:
-                segment_texts = inferred
-            elif speech:
-                segment_texts = [self._trim_segment_ending(speech)]
+            segment_texts = [self._trim_segment_ending(part) for part in reply_text_segments(speech)]
 
         if len(segment_texts) > max_segments:
             messages = [
@@ -101,7 +98,8 @@ class QQMessageDelivery:
 
     def send_generated_files(
         self, context: QQMessageContext, tool_events: list[dict[str, Any]] | None,
-        *, target_allowed: Callable | None = None,
+        *, target_allowed: Callable | None = None, prior_results: list[dict[str, Any]] | None = None,
+        delivery_observer=None,
     ) -> dict[str, Any]:
         events = [event for event in tool_events or [] if isinstance(event, dict)]
         targets: list[dict[str, Any]] = []
@@ -193,7 +191,9 @@ class QQMessageDelivery:
         # exactly the files selected by the model instead of reinterpreting the
         # user's natural-language message with another intent classifier.
         return self._send_generated_file_targets(context, targets,
-            **({"target_allowed": target_allowed} if target_allowed else {}))
+            **({"target_allowed": target_allowed} if target_allowed else {}),
+            **({"prior_results": prior_results} if prior_results else {}),
+            delivery_observer=delivery_observer)
 
     @staticmethod
     def _qq_file_delivery_target_identity(target: dict[str, Any]) -> tuple[str, str]:
@@ -212,11 +212,35 @@ class QQMessageDelivery:
         self,
         context: QQMessageContext,
         targets: list[dict[str, Any]],
-        *, target_allowed: Callable | None = None,
+        *, target_allowed: Callable | None = None, prior_results: list[dict[str, Any]] | None = None,
+        delivery_observer=None,
     ) -> dict[str, Any]:
+        from .outcomes import retryable_send, successful_send_count
+
+        prior = {self._qq_file_delivery_target_identity(item): item for item in prior_results or []}
         results: list[dict[str, Any]] = []
         for target in targets:
-            from companion_v01.turn_coordination import cancellation_scope
+            from companion_v01.agent.controls.cancellation import cancellation_scope
+
+            previous = prior.get(self._qq_file_delivery_target_identity(target), {})
+            marker = None
+
+            def previous_leaf(mode):
+                if previous.get("delivery_mode") == "both":
+                    return previous.get(mode + "_result")
+                return previous if previous.get("delivery_mode", mode) == mode else None
+
+            def attempt(previous_leaf, send):
+                nonlocal marker
+                if not retryable_send(previous_leaf):
+                    return dict(previous_leaf)
+                if delivery_observer is not None and marker is None:
+                    marker = delivery_observer.begin(target, delivery_mode=delivery_mode)
+                try:
+                    return dict(send())
+                except Exception as exc:
+                    # A raised transport call is not proof that it did not send.
+                    return {"ok": False, "status": "unknown", "reason": "file_send_" + type(exc).__name__}
 
             with cancellation_scope(lambda: not target_allowed(target)) if target_allowed else nullcontext():
                 delivery_mode = str(target.get("delivery_mode") or "file").strip().lower()
@@ -226,6 +250,8 @@ class QQMessageDelivery:
                 if target.get("unavailable"):
                     result = {"ok": False, "status": "failed", "reason": "shop_card_unavailable"}
                 elif delivery_mode in {"voice", "both"} and not is_audio:
+                    if delivery_observer is not None:
+                        marker = delivery_observer.begin(target, delivery_mode=delivery_mode)
                     result = {
                         "ok": False,
                         "status": "failed",
@@ -233,7 +259,7 @@ class QQMessageDelivery:
                         "delivery_mode": delivery_mode,
                     }
                 elif bool(target.get("is_image")):
-                    result = dict(self.gateway.send_image(
+                    result = attempt(previous, lambda: self.gateway.send_image(
                         context,
                         image_path=str(target.get("path") or ""),
                         name=str(target.get("name") or ""),
@@ -241,55 +267,85 @@ class QQMessageDelivery:
                     result["delivery_mode"] = "file"
                 elif is_audio:
                     if delivery_mode == "both":
-                        voice_result = dict(self.gateway.send_voice(
+                        # Flattened historical receipts cannot prove which side ran.
+                        if previous and previous.get("delivery_mode") not in {"file", "voice"} and not (
+                                "voice_result" in previous and "file_result" in previous):
+                            result = {**previous, "ok": False, "status": "unknown",
+                                "reason": previous.get("reason") or "legacy_both_receipt_unresolved"}
+                            result["generated_id"] = str(target.get("generated_id") or "")
+                            result["source_type"], result["source_id"] = self._qq_file_delivery_target_identity(target)
+                            if delivery_observer is not None:
+                                delivery_observer.finish(result, marker=marker, previous=previous)
+                            results.append(result)
+                            continue
+                        voice_result = attempt(previous_leaf("voice"), lambda: self.gateway.send_voice(
                             context,
                             audio_path=str(target.get("path") or ""),
                             name=str(target.get("name") or ""),
                         ))
-                        file_result = dict(self.gateway.send_file(
+                        file_result = attempt(previous_leaf("file"), lambda: self.gateway.send_file(
                             context,
                             file_path=str(target.get("path") or ""),
                             name=str(target.get("name") or ""),
                         ))
                         result = {
                             "ok": bool(voice_result.get("ok")) and bool(file_result.get("ok")),
+                            "status": "sent" if voice_result.get("ok") and file_result.get("ok") else
+                                "partial" if voice_result.get("ok") or file_result.get("ok") else
+                                "unknown" if not retryable_send(voice_result) or not retryable_send(file_result) else "failed",
                             "delivery_mode": "both",
                             "voice_result": voice_result,
                             "file_result": file_result,
                         }
                     elif delivery_mode == "file":
-                        result = dict(self.gateway.send_file(
+                        result = attempt(previous_leaf("file"), lambda: self.gateway.send_file(
                             context,
                             file_path=str(target.get("path") or ""),
                             name=str(target.get("name") or ""),
                         ))
                         result["delivery_mode"] = "file"
                     else:
-                        result = dict(self.gateway.send_voice(
+                        result = attempt(previous_leaf("voice"), lambda: self.gateway.send_voice(
                             context,
                             audio_path=str(target.get("path") or ""),
                             name=str(target.get("name") or ""),
                         ))
                         result["delivery_mode"] = "voice"
                 else:
-                    result = dict(self.gateway.send_file(
+                    result = attempt(previous, lambda: self.gateway.send_file(
                         context,
                         file_path=str(target.get("path") or ""),
                         name=str(target.get("name") or ""),
                     ))
                     result["delivery_mode"] = "file"
+                # A later explicit mode for the same audio must not erase the
+                # other mode's earlier receipt (including unknown execution).
+                if is_audio and delivery_mode in {"file", "voice"}:
+                    other = "voice" if delivery_mode == "file" else "file"
+                    old_other = previous_leaf(other)
+                    if old_other:
+                        leaves = {delivery_mode + "_result": result, other + "_result": dict(old_other)}
+                        result = {"delivery_mode": "both", **leaves,
+                            "ok": all(leaf.get("ok") for leaf in leaves.values()),
+                            "status": "sent" if all(leaf.get("ok") for leaf in leaves.values()) else
+                                "partial" if any(leaf.get("ok") for leaf in leaves.values()) else
+                                "unknown" if any(not retryable_send(leaf) for leaf in leaves.values()) else "failed"}
             result["generated_id"] = str(target.get("generated_id") or "")
-            if target.get("source_type") == "shop_confirmation":
-                result["source_type"] = "shop_confirmation"
-                result["source_id"] = str(target.get("source_id") or "")
+            result["source_type"], result["source_id"] = self._qq_file_delivery_target_identity(target)
+            if delivery_observer is not None:
+                delivery_observer.finish(result, marker=marker, previous=previous)
             results.append(result)
         all_ok = bool(results) and all(bool(result.get("ok")) for result in results)
-        any_ok = any(bool(result.get("ok")) or bool((result.get("voice_result") or {}).get("ok"))
-                     or bool((result.get("file_result") or {}).get("ok")) for result in results)
-        status = "sent" if all_ok else "partial" if any_ok else "failed"
+        any_ok = any(successful_send_count(result) for result in results)
+        unknown = any(not result.get("ok") and not retryable_send(result) for result in results)
+        status = "sent" if all_ok else "partial" if any_ok else "unknown" if unknown else "failed"
+        failures = [leaf for result in results for leaf in
+            ([result["voice_result"], result["file_result"]] if "voice_result" in result else [result])
+            if not leaf.get("ok")]
         return {
             "ok": all_ok,
             "status": status,
+            "reason": str(failures[0].get("reason") or failures[0].get("code") or "file_delivery_failed") if failures else "",
             "count": len(results),
             "results": results,
         }

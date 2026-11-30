@@ -8,8 +8,9 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from companion_v01.durable_session_queue import DurableSessionWorkQueue, RetryableSessionWorkError
-from companion_v01.session_inbox import SessionInboxStore
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.queues.contracts import RetryableSessionWorkError
+from companion_v01.conversation.inbox.service import SessionInboxStore
 
 
 def fields(event_id: str, *, group: str = "same", session: str = "session", **overrides) -> dict:

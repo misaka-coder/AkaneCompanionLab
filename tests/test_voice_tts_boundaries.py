@@ -8,17 +8,19 @@ import unittest
 from unittest.mock import patch
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.tts_service import TTSServiceError
-from companion_v01.voice_runtime.durable_ports import (
+from companion_v01.voice.tts.service import TTSServiceError
+from companion_v01.voice.storage.artifacts import (
     FileVoiceAudioArtifactPort,
     FileVoiceTextArtifactPort,
-    SqliteVoiceRuntimeJournal,
-    VoiceAudioArtifactReadResult,
 )
-from companion_v01.voice_runtime.host import AkaneVoiceRuntimeHost, VoiceHostPortResult
-from companion_v01.voice_runtime.production_runtime.assembly import _SerializedVoiceRuntimeHost
-from companion_v01.voice_runtime.production_runtime.lifecycle import _RuntimeResources
-from companion_v01.voice_runtime.tts_executor import AkaneVoiceTTSCommandExecutor, VoiceCommandRouterExecutor
+from companion_v01.voice.storage.journal import SqliteVoiceRuntimeJournal
+from companion_v01.voice.storage.contracts import VoiceAudioArtifactReadResult
+from companion_v01.voice.host.runtime import AkaneVoiceRuntimeHost
+from companion_v01.voice.host.contracts import VoiceHostPortResult
+from companion_v01.voice.runtime.assembly import _SerializedVoiceRuntimeHost
+from companion_v01.voice.runtime.lifecycle import _RuntimeResources
+from companion_v01.voice.tts.executor import AkaneVoiceTTSCommandExecutor
+from companion_v01.voice.tts.commands import VoiceCommandRouterExecutor
 from tests.test_voice_runtime_host import _FakeAudioCommandExecutor, _FakeProjectionPort
 from voicecore import snapshot_to_dict, voice_command_to_dict
 from voicecore.testing import EventFactory
@@ -207,7 +209,7 @@ class VoiceTTSBoundaryTests(unittest.TestCase):
         self.executor.close()
 
     def test_close_during_text_decode_blocks_provider_entry(self):
-        from companion_v01.voice_runtime import speech_artifact
+        from companion_v01.voice.storage import speech as speech_artifact
         self._prepare()
         self._start()
         original = speech_artifact.decode_speech_artifact

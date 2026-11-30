@@ -2,11 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from companion_v01.prompt_context_lifecycle import (
-    PromptContextContribution,
-    PromptContextLifecycle,
-    materialize_prompt_contexts,
-)
+from companion_v01.prompts.contributions import PromptContextContribution, PromptContextLifecycle, materialize_prompt_contexts
 
 
 class PromptContextLifecycleTests(unittest.TestCase):

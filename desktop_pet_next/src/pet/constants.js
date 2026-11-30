@@ -98,6 +98,12 @@ export const SCALE_PRESETS = [0.85, 1, 1.15, 1.3];
 
 export const OPACITY_PRESETS = [1, 0.85, 0.7, 0.55];
 
+// The window's opacity clamp. Declared here rather than inline in window.js so
+// the desk reads the same bounds instead of copying the numbers.
+export const OPACITY_MIN = 0.55;
+
+export const OPACITY_MAX = 1;
+
 export const WORKSPACE_REFRESH_EVENT = "akane-next-workspace-refresh";
 
 export const SHOP_STATUS_EVENT = "akane-next-shop-status";

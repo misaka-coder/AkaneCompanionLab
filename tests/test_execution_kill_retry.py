@@ -9,9 +9,10 @@ import time
 import unittest
 from pathlib import Path
 
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import ExecutionRunOwner, execute_exec_status
-from companion_v01.execution_specs import EXEC_STATUS_EXECUTION_UNKNOWN, EXEC_STATUS_RUNNING
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.execution.runs.commands import execute_exec_status
+from companion_v01.execution.contracts import EXEC_STATUS_EXECUTION_UNKNOWN, EXEC_STATUS_RUNNING
 
 
 def _sleep_command(seconds: int) -> str:

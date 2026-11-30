@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from companion_v01.llm_runtime import LLMRuntime
+from companion_v01.model_runtime.runtime import LLMRuntime
 from companion_v01.cache_usage import LOCAL_TZ, read_daily_cache_usage
 from services.llm_client import _AnthropicStream, _build_openai_style_response
 from services.gemini_native_client import _gemini_usage
@@ -72,7 +72,7 @@ class CacheUsageReportingTests(unittest.TestCase):
                 runtime._create_completion = lambda **_: stream
                 runtime.register_cache_usage_scope("chat:final:test", "a" * 64, "qq_text")
                 list(runtime._stream_chat_json(bundle=SimpleNamespace(model="test"), system_prompt="", user_prompt="",
-                     fallback={"speech": ""}, temperature=0, early_tool_call_validator=None, prompt_cache_key="chat:final:test"))
+                     fallback={"speech": ""}, temperature=0, prompt_cache_key="chat:final:test"))
                 self.assertEqual(len(records), 1)
                 self.assertEqual(records[0]["reported_input_tokens"], 0 if wrapper_usage is None else 1000)
                 self.assertEqual(records[0]["cache_read_reported"], wrapper_usage is not None)

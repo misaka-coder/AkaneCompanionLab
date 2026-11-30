@@ -196,8 +196,10 @@ class PackageIndependenceContractTests(unittest.TestCase):
             self.assertIn(f"{name}=={check_packaged_dependencies.expected_package_version(name)}", package_requirements)
 
         bootstrap = (ROOT / "scripts" / "bootstrap_akane_windows.ps1").read_text(encoding="utf-8")
-        self.assertIn("--force-reinstall --no-deps", bootstrap)
-        self.assertIn("-r $packageRequirementsPath", bootstrap)
+        self.assertIn('"scripts\\install_dependencies.py") --profile $dependencyProfile --wheelhouse $packageSource.Value', bootstrap)
+        installer = (ROOT / "scripts" / "install_dependencies.py").read_text(encoding="utf-8")
+        self.assertIn('"--force-reinstall", "--no-deps"', installer)
+        self.assertIn('"-r", str(pins_file)', installer)
 
     def test_smokes_do_not_inject_sibling_source_directories(self) -> None:
         for name in ("smoke_extracted_package_ecosystem.py", "smoke_ai_product_host_turn.py"):
@@ -205,9 +207,13 @@ class PackageIndependenceContractTests(unittest.TestCase):
             self.assertNotIn("_add_sibling_sources", source)
             self.assertNotIn("sys.path.insert", source)
 
-        manager_source = (ROOT / "companion_v01" / "memcore_integration" / "manager.py").read_text(encoding="utf-8")
-        self.assertNotIn('parent / "memcore"', manager_source)
-        self.assertNotIn("sys.path.insert", manager_source)
+        # The manager is now split by responsibility. Check the actual package
+        # boundary rather than the retired manager.py pathname.
+        for path in (ROOT / "companion_v01" / "memcore_integration").rglob("*.py"):
+            with self.subTest(path=path.relative_to(ROOT)):
+                source = path.read_text(encoding="utf-8")
+                self.assertNotIn('parent / "memcore"', source)
+                self.assertNotIn("sys.path.insert", source)
 
 
     def test_petdesk_dependencies_are_versioned_not_file_linked(self) -> None:
@@ -251,8 +257,7 @@ class PackageIndependenceContractTests(unittest.TestCase):
                     continue
                 path = Path(distribution.locate_file(relative))
                 source = path.read_text(encoding="utf-8", errors="ignore").lower().replace("\\\\", "\\")
-                for forbidden in ("f:/akane", "f:\\akane", "f:/cache", "f:\\cache"):
-                    self.assertNotIn(forbidden, source, f"{spec.distribution}/{relative}")
+                self.assertNotRegex(source, r"(?i)\b[a-z]:[/\\]+(?:akane|cache)(?:[/\\]|\b)", f"{spec.distribution}/{relative}")
 
 
 if __name__ == "__main__":

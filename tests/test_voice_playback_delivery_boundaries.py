@@ -10,12 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01.voice_runtime.durable_ports import FileVoiceAudioArtifactPort, FileVoiceTextArtifactPort
-from companion_v01.voice_runtime.host import VoiceHostPortResult
-from companion_v01.voice_runtime.playback_delivery import (
-    AkaneVoicePlaybackCommandExecutor,
-    VoicePlaybackDeliveryChannel,
+from companion_v01.voice.storage.artifacts import (
+    FileVoiceAudioArtifactPort,
+    FileVoiceTextArtifactPort,
 )
+from companion_v01.voice.host.contracts import VoiceHostPortResult
+from companion_v01.voice.playback.executor import AkaneVoicePlaybackCommandExecutor
+from companion_v01.voice.playback.channel import VoicePlaybackDeliveryChannel
 
 
 class PlaybackBoundaryTests(unittest.TestCase):
@@ -82,8 +83,8 @@ class PlaybackBoundaryTests(unittest.TestCase):
         return SimpleNamespace(accepted=True, status="accepted", reason="", retryable=False)
 
     def test_expression_survives_speech_artifact_to_real_playback_header(self):
-        from companion_v01.voice_runtime.speech_artifact import encode_speech_artifact, MEDIA_TYPE
-        from companion_v01.voice_runtime.realtime_events import speech_payload
+        from companion_v01.voice.storage.speech import encode_speech_artifact, MEDIA_TYPE
+        from companion_v01.voice.realtime.events import speech_payload
         stored = self.channel.text_artifacts.put_text(
             artifact_key="expression",
             text=encode_speech_artifact({"display_text": "有些害羞。", "text": "少し恥ずかしいです。",
@@ -99,7 +100,7 @@ class PlaybackBoundaryTests(unittest.TestCase):
         self.assertTrue(self.channel.offer(self.command, self.snapshot).ok)
 
     def test_legacy_playback_header_does_not_gain_an_empty_expression_field(self):
-        from companion_v01.voice_runtime.realtime_events import speech_payload
+        from companion_v01.voice.realtime.events import speech_payload
         self.assertNotIn("emotion", speech_payload(self.offered(), protocol_version=1))
 
     def offered(self):

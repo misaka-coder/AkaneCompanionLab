@@ -5,15 +5,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.store import MemoryStore
-from companion_v01.tool_runtime import (
+from companion_v01.tools.handlers.attachments import (
     ClearAttachmentFocusToolHandler,
     InspectAttachmentToolHandler,
     ReadAttachmentSectionToolHandler,
     RetryAttachmentToolHandler,
-    ToolExecutionContext,
 )
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 class AttachmentInboxTests(unittest.TestCase):
@@ -67,7 +67,7 @@ class AttachmentInboxTests(unittest.TestCase):
             )
             self.assertNotIn("img_001", empty["followup_context"])
 
-    def test_activity_prompt_is_complete_short_index_without_material_contents(self) -> None:
+    def test_activity_prompt_is_bounded_short_index_without_material_contents(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = MemoryStore(Path(temp_dir))
             service = AttachmentInboxService(store=store)
@@ -118,8 +118,8 @@ class AttachmentInboxTests(unittest.TestCase):
             )
 
             self.assertIn("attachment.workspace", prompt)
-            self.assertIn("handle=img_001 kind=image status=ready", prompt)
-            self.assertIn('name="早餐菜单图"', prompt)
+            self.assertNotIn("handle=img_001", prompt)
+            self.assertIn("仍有材料未展开", prompt)
             self.assertIn("handle=file_064", prompt)
             self.assertIn("handle=audio_001 kind=audio status=failed", prompt)
             self.assertIn("图片已接收，但视觉模型暂时不可用", prompt)
@@ -130,6 +130,14 @@ class AttachmentInboxTests(unittest.TestCase):
             self.assertNotIn("private/session", prompt)
             self.assertNotIn("C:\\private", prompt)
             self.assertNotIn("folder\\", prompt)
+            # A kind-specific lookup still finds an older image beyond the
+            # unfiltered recent window, without disclosing its observation.
+            images = service.build_activity_prompt_context(
+                profile_user_id="user", session_id="session", kind="image",
+            )
+            self.assertIn("handle=img_001 kind=image status=ready", images)
+            self.assertIn('name="早餐菜单图"', images)
+            self.assertNotIn("PRIVATE DETAIL", images)
 
     def test_build_native_image_inputs_reads_only_managed_session_images(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -640,7 +648,7 @@ class AttachmentInboxTests(unittest.TestCase):
             self.assertIn("正在处理", prompt)
             self.assertIn("draft.txt", prompt)
             self.assertNotIn("sync_attachment_workspace", prompt)
-            self.assertIn("load_material", prompt)
+            self.assertIn("load_images", prompt)
 
     def test_sync_workspace_focuses_arbitrary_targets_without_renumbering(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -842,16 +850,13 @@ class AttachmentInboxTests(unittest.TestCase):
             )
 
             inspect_handler = InspectAttachmentToolHandler(attachment_service=service)
-            inspect_instruction = inspect_handler.build_prompt_instruction()
-            self.assertIn("元数据和已有摘要", inspect_instruction)
-            self.assertIn("由 load_material 读取", inspect_instruction)
             inspected = inspect_handler.execute(
                 call=inspect_handler.normalize_call({"type": "inspect_attachment", "target": "晚餐"}) or {},
                 context=context,
             )
             self.assertIn("盘子里有面包和热汤", inspected.followup_context)
             self.assertIn("本次 inspect_attachment 结果不包含原图像素", inspected.followup_context)
-            self.assertIn('load_material(targets=["img_001"])', inspected.followup_context)
+            self.assertIn('load_images(targets=["img_001"])', inspected.followup_context)
             self.assertEqual(inspected.stream_events[0]["type"], "attachment_inspected")
 
             listed = inspect_handler.execute(

@@ -6,13 +6,10 @@ from unittest.mock import Mock
 
 from capcore import InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import (
-    ActivePluginGeneration,
-    PluginActiveGenerationError,
-    PluginGenerationSnapshot,
-)
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginActiveGenerationError, PluginGenerationSnapshot
+from companion_v01.plugins.runtime import PluginGenerationRuntime
 from tests.test_plugin_active_generation import FakeGeneration
 from tests.test_plugin_generation_runtime import _Builder
 
@@ -62,7 +59,7 @@ class ActiveGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
         listener = Mock()
         runtime.bind_task_revocation_listener(listener)
         await runtime.publish(_snapshot(old))
-        scope = runtime.freeze_invocation_scope()
+        old.stop = lambda: {"ok": False, "status": "failed", "reason": "still_running"}
         try:
             await runtime.publish(_snapshot(new))
             listener.reset_mock()
@@ -75,7 +72,6 @@ class ActiveGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.content, {"generation": "new"})
             self.assertEqual(new.stop_count, 0)
         finally:
-            scope.close()
             await runtime.stop()
 
     async def test_service_prepare_failure_preserves_old_call_and_grant(self):
@@ -96,6 +92,9 @@ class ActiveGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
         )
         await started.wait()
         try:
+            self.assertEqual((await runtime.publish(_snapshot(broken)))["status"], "busy")
+            release.set()
+            self.assertEqual((await call).content, {"generation": "old"})
             with self.assertRaisesRegex(RuntimeError, "service_prepare_failed"):
                 await runtime.publish(_snapshot(broken))
             self.assertTrue(binding.is_live(CAPABILITY_ID))
@@ -327,26 +326,23 @@ class ActiveGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((process.begin_count, process.end_count, process.stop_count), (1, 1, 1))
         self.assertEqual(stopped["cleanup_status"], "completed")
 
-    async def test_forked_scope_keeps_old_service_until_last_consumer_closes(self):
+    async def test_compound_service_is_busy_until_operation_exits(self):
         old, new = ServiceGeneration("old"), ServiceGeneration("new")
         runtime = ActivePluginGeneration()
         await runtime.publish(_snapshot(old))
-        parent = runtime.freeze_invocation_scope()
-        child = parent.fork()
         try:
-            switched = await runtime.publish(_snapshot(new))
-            parent.close()
-            self.assertEqual(switched["cleanup_status"], "draining")
-            self.assertEqual((old.stop_count, old.end_count), (0, 0))
-            with child.activate():
+            with runtime.service_scope():
+                busy = await runtime.publish(_snapshot(new))
+                self.assertEqual(busy["status"], "busy")
+                self.assertFalse(busy["published"])
+                self.assertEqual((old.stop_count, old.end_count), (0, 0))
                 result = await runtime.invoke(CAPABILITY_ID, {}, context=InvocationContext())
-            self.assertEqual(result.content, {"generation": "old"})
+                self.assertEqual(result.content, {"generation": "old"})
+            switched = await runtime.publish(_snapshot(new))
+            self.assertTrue(switched["ok"])
+            self.assertEqual((old.stop_count, old.end_count), (1, 1))
         finally:
-            parent.close()
-            child.close()
-            await runtime.drain_retired()
             await runtime.stop()
-        self.assertEqual((old.stop_count, old.end_count), (1, 1))
 
     async def test_outer_runtime_failed_publish_keeps_actual_previous_route(self):
         old = ServiceGeneration("old")

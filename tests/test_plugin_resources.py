@@ -15,20 +15,21 @@ from unittest.mock import patch
 
 from capcore import InvocationContext
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.plugin_api import ManagedArtifactDraft
-from companion_v01.plugin_generation import PluginGenerationProcess, PluginGenerationError
-from companion_v01.plugin_generation_callbacks import GenerationHostCallbackRouter
-from companion_v01.plugin_generation_protocol import PLUGIN_GENERATION_PROTOCOL
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_resources import (
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.generated.service import GeneratedFileService
+from akane_plugin import ManagedArtifactDraft
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.process.contracts import PluginGenerationError
+from companion_v01.plugins.callbacks.router import GenerationHostCallbackRouter
+from companion_v01.plugins.process.protocol import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.host_services.resources import (
     GeneratedFileResourceProvider,
     ResourceInvocation,
     ScopedPluginResourcePort,
     current_resource_invocation,
 )
-from companion_v01.plugin_subprocess import PluginProcessRunner
+from akane_plugin.processes import PluginProcessRunner
 from companion_v01.store import MemoryStore
 
 
@@ -47,7 +48,7 @@ def write_resource_plugin(root: Path, *, permission: bool = True) -> Path:
         import asyncio
         import hashlib
         from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION, PluginManifest, ManagedArtifactDraft, ManagedArtifactPayload,
         )
 
@@ -109,31 +110,10 @@ def write_resource_plugin(root: Path, *, permission: bool = True) -> Path:
     return site
 
 
-def services(root: Path):
-    store = MemoryStore(root / "store")
-    attachments = AttachmentInboxService(store=store, base_dir=root / "attachments")
-    service = GeneratedFileService(base_dir=root / "generated", store=store, attachment_service=attachments)
-    return store, attachments, service
-
-
-def add_attachment(root, attachments):
-    (root / "attachments").mkdir(exist_ok=True)
-    source = root / "attachments" / "source.txt"
-    source.write_bytes(b"original resource")
-    item = attachments.create_pending(
-        profile_user_id="owner",
-        session_id="session",
-        source="test",
-        kind="file",
-        origin_name="source.txt",
-        file_ext="txt",
-        mime_type="text/plain",
-        storage_relpath="source.txt",
-        file_size=source.stat().st_size,
-    )
-    return source, attachments.mark_ready(
-        profile_user_id="owner", session_id="session", attachment_id=item["attachment_id"]
-    )
+from tests.support.plugin_resources import (
+    services,
+    add_attachment,
+)
 
 
 class ResourcePortTests(unittest.IsolatedAsyncioTestCase):
@@ -185,7 +165,7 @@ class ResourcePortTests(unittest.IsolatedAsyncioTestCase):
             source, item = add_attachment(root, attachments)
             provider = GeneratedFileResourceProvider(service, work_root=root / "copies")
             scope = ResourceInvocation(PLUGIN_ID, InvocationContext("owner", "session", "web"))
-            with patch("companion_v01.plugin_resources.PluginProcessRunner", SlowParser):
+            with patch("companion_v01.plugins.host_services.resources.PluginProcessRunner", SlowParser):
                 task = asyncio.create_task(provider.open(item["attachment_id"], representation="document", invocation=scope))
                 try:
                     for _ in range(250):
@@ -207,7 +187,7 @@ class ResourcePortTests(unittest.IsolatedAsyncioTestCase):
                     await scope.aclose()
 
     async def test_document_representation_real_worker_complete_content_and_scope(self):
-        from companion_v01.document_material import read_document_material
+        from companion_v01.materials.reading.document_process import read_document_material
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -384,7 +364,7 @@ class ResourcePortTests(unittest.IsolatedAsyncioTestCase):
                     raise AssertionError("no cancellation")
                 target.write_bytes(b"late write")
 
-            with patch("companion_v01.plugin_resources.copy_file", slow_copy):
+            with patch("companion_v01.plugins.host_services.resources.copy_file", slow_copy):
                 task = asyncio.create_task(provider.open(item["attachment_id"], invocation=scope))
                 self.assertTrue(await asyncio.to_thread(started.wait, 5))
                 await scope.aclose()

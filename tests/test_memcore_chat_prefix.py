@@ -1,6 +1,7 @@
 """Real request assembly/ledger integration without APIs or production databases."""
 
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 from concurrent.futures import Future
 from copy import deepcopy
@@ -15,22 +16,45 @@ from unittest.mock import Mock, patch
 from memcore import ChatContextSnapshot, LLMRequest, TaskType
 from memcore.chat_compaction import ChatCompactionPrefix
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services.response_catalog import _overlay_ephemeral_provider_evidence
-from companion_v01.host_completion_work import HostCompletionWork
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.llm_runtime import LLMRuntime, ModelBundle, ModelExecutionTarget
+from companion_v01.prompts.context.tool_catalog import _overlay_ephemeral_provider_evidence
+from companion_v01.agent.completions.tracking import HostCompletionWork
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.contracts import ModelBundle, ModelExecutionTarget
 from companion_v01.memcore_integration.adapters import build_akane_llm_client
-from companion_v01.memcore_integration.chat_prefix import _refresh_terminal_context
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.model_runtime.memory_prefix import CapturedCompletionRequest
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.subagent_memory import SubagentMemory
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.model_runtime.calls.memory_prefix import CapturedCompletionRequest
+from companion_v01.configuration.runtime import BotSettingsView
 from services import provider_continuation as continuation
+from services.internal_stream_observation import internal_stream_event
 from services.gemini_native_client import _build_gemini_payload
 from services.llm_client import _build_anthropic_payload
 
 
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+
+class CompletionStream:
+    """Replayable normalized Chat chunks, with an explicit adapter terminal.
+
+    Native protocol tests below mock the dispatch boundary after their wire
+    adapter. Real raw-SSE completion is covered in test_memcore_stream_atomicity.
+    """
+    def __init__(self, content, *, finish_reason="stop"):
+        self.content, self.finish_reason = content, finish_reason
+
+    def __iter__(self):
+        yield NS(choices=[NS(index=0, delta=NS(content=self.content), finish_reason=None)])
+        yield NS(choices=[NS(index=0, delta=NS(content=None), finish_reason=self.finish_reason)])
+        internal_stream_event("terminal")
+
+    def close(self):
+        internal_stream_event("closed")
+
+
+def tool_card_handoff_stream():
+    return CompletionStream('{"tool_card_handoff":"Verified the tool evidence; continue the task."}')
 
 
 def runtime(protocol="openai"):
@@ -47,9 +71,7 @@ def runtime(protocol="openai"):
     llm._record_prompt_audit_if_enabled = Mock()
     llm._record_responses_request_audit_if_enabled = Mock()
     llm._create_completion = Mock(
-        return_value=NS(
-            choices=[NS(finish_reason="stop", message=NS(content='{"summary":"A completed; continue with B."}'))]
-        )
+        return_value=CompletionStream('{"memo":"A completed; continue with B."}')
     )
     return llm
 
@@ -68,6 +90,134 @@ def call(identifier="a", content="x"):
         "type": "function",
         "function": {"name": "lookup", "arguments": '{"q":"' + content + '"}'},
     }
+
+
+def send_main(test, context, payloads, *, stream=False, request_projection_state=None, **overrides):
+    """Dispatch an ordinary request with the projection actually read for this wire."""
+    observer = test.engine._build_memcore_request_observer(
+        generation_context=context, request_projection_state=request_projection_state, **test.scope,
+    )
+    arguments = {
+        "system_prompt": "stable persona", "user_prompt": payloads[0]["content"],
+        "history_turns": context["history_turns"], "post_user_turns": payloads[1:],
+        "native_tools": TOOLS, "prompt_cache_key": "fixture:key", "fallback": {},
+        "request_observer": observer, **overrides,
+    }
+    if stream:
+        events = test.llm.stream_chat_json(**arguments)
+        try:
+            while True:
+                next(events)
+        except StopIteration as stopped:
+            result = stopped.value
+    else:
+        result = test.llm.call_chat_json_result(**arguments)
+    test.assertFalse(result.error, result.error)
+    test.assertEqual(context["memcore_request_projection"]["status"], "recorded")
+    return result
+
+
+def main_completion(tokens=None):
+    usage = None if tokens is None else NS(prompt_tokens=tokens, completion_tokens=9, total_tokens=tokens + 9)
+    return NS(
+        choices=[NS(message=NS(content='{"speech":"Fixture probe."}'), finish_reason="stop")],
+        usage=usage, raw_response=NS(status="completed"),
+    )
+
+
+def measure_main(test, context, payloads, *, tokens=None, **kwargs):
+    """Send a real assembled request through the fixture dispatch; drive scheduling separately."""
+    with (
+        patch.object(test.llm, "_create_completion", return_value=main_completion(tokens)) as dispatch,
+        patch.object(test.manager, "compact_due_background") as schedule,
+    ):
+        send_main(test, context, payloads, **kwargs)
+    dispatch.assert_called_once()
+    snapshot = test.system._compaction._chat_context
+    test.assertIsNotNone(snapshot, context)
+    test.assertEqual(snapshot.reported_input_tokens, tokens or 0)
+    if tokens is None:
+        schedule.assert_not_called()
+    else:
+        schedule.assert_called_once_with(provider_profile=snapshot.provider_profile, **test.scope)
+    return snapshot
+
+
+def complete_dialogue(test, *, source_id, text, timestamp, provider_profile="openai_chat"):
+    text = text.strip()
+    result = test.manager.complete_input_turn(
+        turn_id=test.turn_id,
+        assistant_record={"source_id": source_id, "content": text, "timestamp": timestamp},
+        memory_metadata=None, provider_output_raw=text, provider_profile=provider_profile,
+        provider_projection={"role": "assistant", "content": text}, **test.scope,
+    )
+    test.assertTrue(result["ok"], result)
+    return result
+
+
+def open_dialogue(test, *, source_id, text, timestamp):
+    result = test.manager.begin_input_turn(
+        {"source_id": source_id, "content": text, "timestamp": timestamp}, **test.scope,
+    )
+    test.assertTrue(result["ok"], result)
+    test.turn_id = result["turn_id"]
+    return source_id
+
+
+def seed_closed_history(test, *, current_source_id="input", provider_profile="openai_chat"):
+    """Leave an eligible closed prefix, two recent verbatim turns, and an open probe."""
+    source = current_source_id
+    for index in range(4):
+        context, payloads = test.context(source, provider_profile=provider_profile)
+        current = {"role": "user", "content": payloads[0]["content"].strip()}
+        receipt = test.manager.record_request_projection(
+            turn_id=test.turn_id, provider_profile=provider_profile,
+            turn_messages=[{**context["memcore_projection_read"]["current_turn_messages"][0], "payload": current}],
+            history_messages=[current], **test.scope,
+        )
+        test.assertEqual(receipt["status"], "recorded", receipt)
+        complete_dialogue(
+            test, source_id=f"history-final-{index}", timestamp=101 + 2 * index,
+            text=f"Verified historical evidence {index}. " * (170 if index < 2 else 1),
+            provider_profile=provider_profile,
+        )
+        source = open_dialogue(
+            test, source_id=f"history-input-{index}", timestamp=102 + 2 * index,
+            text=f"Continue from history {index}.",
+        )
+    return source
+
+
+def measure_history_fixture(test, *, provider_profile="openai_chat", background=None, bundle=None):
+    """Seed an already measured view for tests of the maintenance adapter/lifecycle.
+
+    The real chat observer and its source/usage binding are tested separately.
+    Here a frozen provider request stands in for an already completed main send.
+    """
+    projection = test.manager.build_context_projection(provider_profile=provider_profile, **test.scope)
+    test.assertTrue(projection["ok"], projection)
+    bundle = bundle or test.llm.chat
+    messages = [{"role": "system", "content": "stable persona"}]
+    groups = [()]
+    if background:
+        messages.append({"role": "user", "content": background})
+        groups.append(())
+    for row in projection["messages"]:
+        payload = test.llm._normalize_post_user_turn_for_payload(row["payload"], bundle=bundle)
+        test.assertIsNotNone(payload, row["source_ids"])
+        messages.append(payload)
+        groups.append(tuple(row["source_ids"]))
+    captured = CapturedCompletionRequest.capture(bundle, {
+        "model": bundle.model, "messages": messages, "tools": deepcopy(TOOLS),
+        "prompt_cache_key": "fixture:key", "temperature": 0.1, "max_tokens": 1024,
+    }, context_window=test.llm.settings.llm_context_window)
+    snapshot = ChatContextSnapshot(
+        provider_profile, tuple(captured.public_messages()), tuple(groups), captured,
+        projection_generations=(projection["compaction_generation"], projection["projection_generation"]),
+    )
+    test.system.capture_chat_context(snapshot)
+    test.assertTrue(test.system.report_chat_input_usage(snapshot, test.system.config.tool_card_input_token_trigger))
+    return snapshot
 
 
 class PrefixRuntimeTests(unittest.TestCase):
@@ -94,9 +244,9 @@ class PrefixRuntimeTests(unittest.TestCase):
         llm.settings = replace(llm.settings, llm_context_window=1, llm_chat_reasoning_effort="max")
         payload["tools"].clear()
         value = llm.call_memcore_prefix_json(
-            chat_prefix=prefix(captured, end=3), contract='JSON {"summary":"..."}', fallback={}
+            chat_prefix=prefix(captured, end=3), contract='JSON {"memo":"..."}', fallback={}
         )
-        self.assertIn("summary", value)
+        self.assertIn("memo", value)
         sent = llm._create_completion.call_args.kwargs
         self.assertEqual(sent["bundle"].model, "test-model")
         self.assertEqual(sent["payload"]["messages"][:-1], original["messages"][:3])
@@ -104,9 +254,12 @@ class PrefixRuntimeTests(unittest.TestCase):
         self.assertEqual(sent["payload"]["extra_body"], original["extra_body"])
         self.assertEqual(sent["payload"]["prompt_cache_key"], original["prompt_cache_key"])
         self.assertEqual(sent["payload"]["tool_choice"], "none")
-        self.assertNotIn("stream", sent["payload"])
+        self.assertIs(sent["payload"]["stream"], True)
         self.assertEqual(captured.payload, original)
-        self.assertEqual(llm._metrics, {"memcore_prefix_calls": 1})
+        self.assertEqual(llm._metrics["memcore_prefix_calls"], 1)
+        self.assertEqual(llm._metrics["memcore_internal_requests"], 1)
+        self.assertEqual(llm._metrics["memcore_body_events"], 1)
+        self.assertTrue(all(key.startswith("memcore_") for key in llm._metrics), llm._metrics)
 
     def test_adapter_never_switches_to_dedicated_summary_route_after_prefix_failure(self):
         llm = NS(call_memcore_prefix_json=Mock(side_effect=ValueError("503")), call_memcore_json=Mock())
@@ -129,10 +282,10 @@ class PrefixRuntimeTests(unittest.TestCase):
         self.assertEqual(result.error, "503")
         llm.call_memcore_json.assert_not_called()
 
-    def test_capture_only_does_not_send_request_or_duplicate_prompt_audits(self):
+    def test_freezing_existing_request_has_no_provider_or_audit_side_effects(self):
         llm = runtime()
-        capture = llm.capture_memcore_generation_request(
-            system_prompt="stable", user_prompt="A", temperature=0.1, native_tools=TOOLS, prompt_cache_key="same-key"
+        capture = CapturedCompletionRequest.capture(
+            llm.chat, {"messages": [{"role": "user", "content": "A"}], "tools": TOOLS, "prompt_cache_key": "same-key"},
         )
         self.assertTrue(capture.payload["tools"])
         llm._create_completion.assert_not_called()
@@ -149,13 +302,13 @@ class PrefixRuntimeTests(unittest.TestCase):
         llm._create_completion.assert_not_called()
         captured = CapturedCompletionRequest.capture(llm.chat, {"messages": [{"role": "user", "content": "A"}]})
         for content, reason in (("not JSON", "invalid_json"), ('{"summary":"x"}', "truncated")):
-            llm._create_completion.return_value = NS(
-                choices=[NS(message=NS(content=content), finish_reason="length" if reason == "truncated" else "stop")]
+            llm._create_completion.return_value = CompletionStream(
+                content, finish_reason="length" if reason == "truncated" else "stop"
             )
             with self.assertRaisesRegex(ValueError, reason):
                 llm.call_memcore_prefix_json(chat_prefix=prefix(captured, start=0), contract="JSON", fallback={})
 
-    def test_signed_surviving_batch_is_replayed_after_old_batch_folds(self):
+    def test_fresh_prefix_replays_only_matching_ephemeral_native_signatures(self):
         for protocol in ("gemini", "responses", "anthropic"):
             with self.subTest(protocol=protocol):
                 llm = runtime(protocol)
@@ -199,43 +352,26 @@ class PrefixRuntimeTests(unittest.TestCase):
                     continuation.overlay(durable, {"b": carrier}),
                     result,
                 ]
-                authoritative = [{"role": "user", "content": "[working summary] A is completed."}, durable, result]
-                overlaid = _overlay_ephemeral_provider_evidence(authoritative, prepared, allow_folded_history=True)
-                payload = llm._build_completion_kwargs(
-                    bundle=llm.chat,
-                    system_prompt="stable",
-                    user_prompt="task",
-                    temperature=0.1,
-                    native_tools=TOOLS,
-                    post_user_turns=overlaid,
-                    validate_budget=False,
-                )
-                captured = CapturedCompletionRequest.capture(llm.chat, payload)
-                public = tuple(captured.public_messages())
-                groups = ((), *((f"signed-source-{i}",) for i in range(1, len(public))))
-                snapshot = ChatContextSnapshot("openai_chat", public, groups, captured)
-                projections = [
-                    NS(payload=deepcopy(message), source_ids=ids, provider_profile="openai_chat")
-                    for message, ids in zip(public[1:], groups[1:])
-                ]
-                # Terminal settlement changes the result while the signed
-                # call itself survives unchanged, then appends the final.
+                carded = deepcopy(result)
                 if protocol == "anthropic":
-                    projections[-1].payload["content"][0]["content"] = "compact_reloadable result b"
+                    carded["content"][0]["content"] = "compact_reloadable result b"
                 else:
-                    projections[-1].payload["content"] = "compact_reloadable result b"
-                projections.append(
-                    NS(
-                        payload={"role": "assistant", "content": "final verified"},
-                        source_ids=("signed-final",),
-                        provider_profile="openai_chat",
+                    carded["content"] = "compact_reloadable result b"
+                authoritative = [
+                    {"role": "user", "content": "Earlier dialogue summarized."}, durable, carded,
+                    {"role": "assistant", "content": "final verified"},
+                ]
+
+                def capture(messages):
+                    overlaid = _overlay_ephemeral_provider_evidence(messages, prepared, allow_folded_history=True)
+                    payload = llm._build_completion_kwargs(
+                        bundle=llm.chat, system_prompt="stable", user_prompt="task", temperature=0.1,
+                        native_tools=TOOLS, post_user_turns=overlaid, validate_budget=False,
                     )
-                )
-                refreshed = _refresh_terminal_context(snapshot, tuple(projections))
-                self.assertIsNotNone(refreshed)
-                terminal_prefix = refreshed.select(projections, purpose="raw")
-                self.assertIsNotNone(terminal_prefix)
-                llm.call_memcore_prefix_json(chat_prefix=terminal_prefix, contract="JSON summary", fallback={})
+                    return CapturedCompletionRequest.capture(llm.chat, payload)
+
+                captured = capture(authoritative)
+                llm.call_memcore_prefix_json(chat_prefix=prefix(captured), contract="JSON summary", fallback={})
                 sent = llm._create_completion.call_args.kwargs["payload"]
                 wire = (
                     _build_gemini_payload(sent)
@@ -249,13 +385,15 @@ class PrefixRuntimeTests(unittest.TestCase):
                 self.assertNotIn("signature-b", str(captured.public_messages()))
                 self.assertIn("final verified", str(sent))
                 self.assertIn("compact_reloadable result b", str(sent))
-                changed = deepcopy(projections)
-                signed_call = next(item for item in changed if continuation.batch(item.payload))
+                changed = deepcopy(authoritative)
+                signed_call = changed[1]
                 if protocol == "anthropic":
-                    signed_call.payload["content"][0]["input"]["q"] = "changed argument"
+                    signed_call["content"][0]["input"]["q"] = "changed argument"
                 else:
-                    signed_call.payload["tool_calls"][0]["function"]["arguments"] = '{"q":"changed argument"}'
-                self.assertIsNone(_refresh_terminal_context(snapshot, tuple(changed)))
+                    signed_call["tool_calls"][0]["function"]["arguments"] = '{"q":"changed argument"}'
+                with self.assertRaisesRegex(continuation.ProviderContinuationError, "provider_continuation_batch_changed"):
+                    capture(changed)
+                llm._create_completion.assert_called_once()
 
 
 class PrefixManagerTests(unittest.TestCase):
@@ -267,10 +405,9 @@ class PrefixManagerTests(unittest.TestCase):
         self.mode = patch("config.MEMCORE_COMPACTION_REQUEST_MODE", "chat_prefix")
         self.mode.start()
         self.addCleanup(self.mode.stop)
-        policy = patch("config.MEMCORE_OPERATION_PROJECTION_POLICY", "compact_arguments_after_terminal")
-        policy.start()
-        self.addCleanup(policy.stop)
         self.llm = runtime()
+        self.llm.settings = replace(self.llm.settings, llm_auto_compact_token_limit=0)
+        self.llm._create_completion.return_value = tool_card_handoff_stream()
         self.manager = MemcoreManager(
             backend="memcore",
             storage_path=Path(self.temp.name) / "memory.db",
@@ -283,8 +420,6 @@ class PrefixManagerTests(unittest.TestCase):
         )
         self.addCleanup(self.manager.close)
         self.assertTrue(self.manager.available, self.manager._reason)
-        self.manager._memory_config.raw_token_trigger = 999999
-        self.manager._memory_config.working_token_trigger = 1000
         self.engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         self.engine.memcore_manager, self.engine.llm = self.manager, self.llm
         self.llm.supports_request_observer = True
@@ -313,9 +448,9 @@ class PrefixManagerTests(unittest.TestCase):
         )
         self.assertTrue(result["ok"], result)
 
-    def context(self, current_source_id="input"):
+    def context(self, current_source_id="input", *, provider_profile="openai_chat"):
         surface = self.manager.build_context_surface(
-            provider_profile="openai_chat", current_source_id=current_source_id, **self.scope
+            provider_profile=provider_profile, current_source_id=current_source_id, **self.scope
         )
         self.assertTrue(surface["ok"], surface)
         metadata = surface["message_projection_metadata"]
@@ -325,7 +460,9 @@ class PrefixManagerTests(unittest.TestCase):
             "history_turns": history,
             "memcore_history_start_index": 0,
             "memcore_projection_read": {
-                "provider_profile": "openai_chat",
+                "provider_profile": surface["provider_profile"],
+                "compaction_generation": surface["compaction_generation"],
+                "projection_generation": surface["projection_generation"],
                 "current_turn_id": self.turn_id,
                 "history_message_source_ids": [meta["source_ids"] for meta in metadata[: len(history)]],
                 "current_turn_messages": [
@@ -336,73 +473,28 @@ class PrefixManagerTests(unittest.TestCase):
         return context, payloads
 
     def capture(self, context, payloads, **kwargs):
-        observer = self.engine._build_memcore_request_observer(generation_context=context, **self.scope)
-        with patch.object(
-            self.manager, "compact_due_background", return_value={"ok": True, "status": "fixture_manual"}
-        ):
-            return self.llm.capture_memcore_generation_request(
-                system_prompt="stable persona",
-                user_prompt="actual rendered task",
-                temperature=0.1,
-                native_tools=TOOLS,
-                history_turns=context["history_turns"],
-                post_user_turns=payloads[1:],
-                request_observer=observer,
-                prompt_cache_key="fixture:key",
-                **kwargs,
-            )
+        """Return the DTO from an ordinary observed fixture send with no usage."""
+        return measure_main(self, context, payloads, **kwargs).transport
 
     def terminal_summary_response(self):
-        return NS(choices=[NS(finish_reason="stop", message=NS(content='{"diary_summary":"fixture verified"}'))])
+        return CompletionStream('{"diary_summary":"fixture verified"}')
 
-    def test_open_trace_never_triggers_raw_summary_before_terminal_projection(self):
-        prior_context, prior_payloads = self.context()
-        self.capture(prior_context, prior_payloads)
-        completed = self.manager.complete_input_turn(
-            turn_id=self.turn_id,
-            assistant_record={"source_id": "prior-final", "content": "prior answer", "timestamp": 102},
-            memory_metadata=None,
-            provider_output_raw="prior answer",
-            provider_profile="openai_chat",
-            provider_projection={"role": "assistant", "content": "prior answer"},
-            **self.scope,
-        )
-        self.assertTrue(completed["ok"], completed)
-        opened = self.manager.begin_input_turn(
-            {"source_id": "active-input", "content": "develop next task", "timestamp": 103}, **self.scope
-        )
-        self.assertTrue(opened["ok"], opened)
-        self.turn_id = opened["turn_id"]
-        self.system.config.raw_token_trigger = 3000
-        self.system.config.working_token_trigger = 200000
-        context_before, _ = self.context(current_source_id="active-input")
-        generation = self.system.build_context_projection(provider_profile="openai_chat").compaction_generation
-        for identifier in ("a", "b"):
-            self.tools(identifier=identifier, body="large verified tool output " * 1000)
-            context, payloads = self.context(current_source_id="active-input")
-            self.capture(context, payloads)
-            self.assertTrue(self.engine._schedule_memcore_compaction(**self.scope)["ok"])
-            self.assertEqual(self.wait_for_compaction(), [])
-            self.assertEqual(context["history_turns"], context_before["history_turns"])
-            self.assertEqual(
-                self.system.build_context_projection(provider_profile="openai_chat").compaction_generation, generation
+    def test_missing_usage_and_final_write_cannot_admit_history_compaction(self):
+        source = seed_closed_history(self)
+        context, payloads = self.context(source)
+        snapshot = measure_main(self, context, payloads)
+        self.assertEqual(snapshot.reported_input_tokens, 0)
+        with patch.object(self.manager, "compact_due_background") as schedule:
+            completed = self.engine._complete_memcore_input_turn(
+                turn_id=self.turn_id,
+                assistant_record={"source_id": "probe-final", "content": "probe delivered", "timestamp": 112},
+                memory_metadata=None, provider_output_raw="probe delivered", **self.scope,
             )
-            self.llm._create_completion.assert_not_called()
-
-        completed = self.manager.complete_input_turn(
-            turn_id=self.turn_id,
-            assistant_record={"source_id": "active-final", "content": "task verified", "timestamp": 104},
-            memory_metadata=None,
-            provider_output_raw="task verified",
-            provider_profile="openai_chat",
-            provider_projection={"role": "assistant", "content": "task verified"},
-            **self.scope,
-        )
         self.assertTrue(completed["ok"], completed)
-        metrics = self.system.settlement_metrics()
-        self.assertGreater(metrics[-1]["full_projected_tokens"], self.system.config.raw_token_trigger)
-        self.assertLess(metrics[-1]["settled_projected_tokens"], self.system.config.raw_token_trigger)
-        self.assertTrue(self.engine._schedule_memcore_compaction(**self.scope)["ok"])
+        schedule.assert_not_called()
+        result = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
+        self.assertEqual(result["stats"]["status"], "not_due", result)
+        self.assertEqual(result["stats"]["reason"], "awaiting_chat_input_usage", result)
         self.assertEqual(self.wait_for_compaction(), [])
         self.llm._create_completion.assert_not_called()
 
@@ -421,87 +513,39 @@ class PrefixManagerTests(unittest.TestCase):
             namespace=target.namespace, limit=10, cross_conversation=False
         )
 
-    def test_immediate_terminal_schedule_forks_settled_history_and_working_note_without_recapture(self):
-        self.tools()
-        context, payloads = self.context()
-        captured = self.capture(
-            context,
-            payloads,
-            ephemeral_turns=[{"role": "user", "content": "fixture transient render evidence"}],
-            user_images=[{"url": "data:image/png;base64,fixture-terminal-image"}],
-        )
-        self.assertEqual(
-            self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)["stats"]["working_status"],
-            "committed",
-        )
-        # The next ordinary request adopts A's summary and sees the new B.
-        self.tools("b")
-        context, payloads = self.context()
-        captured = self.capture(
-            context,
-            payloads,
-            ephemeral_turns=[{"role": "user", "content": "fixture transient render evidence"}],
-            user_images=[{"url": "data:image/png;base64,fixture-terminal-image"}],
-        )
-        self.assertIn("[working summary;", str(captured.public_messages()))
-        self.llm._create_completion.reset_mock()
-        self.llm._create_completion.return_value = self.terminal_summary_response()
-        self.system.config.raw_token_trigger = 100
-        completed = self.engine._complete_memcore_input_turn(
-            turn_id=self.turn_id,
-            assistant_record={"source_id": "fixture-final", "content": "Completed fixture", "timestamp": 102},
-            memory_metadata=None,
-            provider_output_raw="Completed fixture",
-            **self.scope,
-        )
-        self.assertTrue(completed["ok"], completed)
+    def test_history_uses_frozen_prefix_route_and_marks_unmapped_background(self):
+        seed_closed_history(self)
+        measured = measure_history_fixture(self, background="fixture transient render evidence")
+        captured = measured.transport
+        original = deepcopy(captured.payload)
         self.llm.chat.model = "new-live-model"
         self.llm.settings = replace(self.llm.settings, llm_context_window=1, llm_chat_reasoning_effort="max")
-        # Use the real production scheduler; no manually refreshed snapshot.
-        scheduled = self.engine._schedule_memcore_compaction(**self.scope)
-        self.assertTrue(scheduled["ok"], scheduled)
-        self.assertTrue(self.wait_for_compaction())
-        self.assertEqual(self.llm._create_completion.call_count, 1)
+        self.llm._create_completion.return_value = self.terminal_summary_response()
+        result = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
+        self.assertEqual(result["stats"]["status"], "compacted", result)
+        self.assertEqual(result["stats"]["compaction_stage"], "history", result)
+        self.assertEqual(result["stats"]["source_turn_count"], 4, result)
+        self.llm._create_completion.assert_called_once()
         sent = self.llm._create_completion.call_args.kwargs
-        body = str(sent["payload"]["messages"])
-        self.assertIn("[working summary;", body)
-        self.assertEqual(body.count("A completed; continue with B."), 1)
-        self.assertIn("Completed fixture", body)
-        self.assertIn("compact_reloadable", body)
-        self.assertNotIn("verified output " * 800, body)
-        self.assertEqual(sent["payload"]["messages"][0], captured.payload["messages"][0])
-        for key in ("model", "tools", "prompt_cache_key", "extra_body"):
-            self.assertEqual(sent["payload"].get(key), captured.payload.get(key))
-        self.assertIn("Internal memory maintenance", body)
-        self.assertEqual(body.count("fixture transient render evidence"), 1)
-        transient_index = next(
-            i for i, message in enumerate(sent["payload"]["messages"])
-            if message.get("content") == "fixture transient render evidence"
-        )
-        instruction = sent["payload"]["messages"][-1]["content"]
-        self.assertIn(f"request messages {transient_index + 1} are background, not memory sources", instruction)
-        self.assertIn("memory_metadata 标注本次选中的历史内容", instruction)
-        self.assertIn("fixture-terminal-image", body)
-        self.assertFalse(
-            self.system.store.get_working_segments(namespace=self.system.namespace, provider_profile="openai_chat")
-        )
-        self.assertNotIn("Completed fixture", str(captured.public_messages()), "capture was mutated in place")
+        self.assertEqual(sent["bundle"].model, "test-model")
+        for key in ("model", "tools", "prompt_cache_key", "temperature"):
+            self.assertEqual(sent["payload"][key], original[key])
+        messages = sent["payload"]["messages"]
+        self.assertEqual(messages[:-1], original["messages"][:10])
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn("Internal memory maintenance", messages[-1]["content"])
+        self.assertIn("background, not memory sources", messages[-1]["content"])
+        self.assertEqual(measured.message_source_ids[1], ())
+        self.assertEqual(captured.payload, original)
+        projection = self.manager.build_context_projection(provider_profile="openai_chat", **self.scope)
+        self.assertNotIn("history-final-2", projection["source_ids"])
+        self.assertNotIn("history-final-3", projection["source_ids"])
+        self.assertIn("history-input-3", projection["source_ids"])
+        self.assertNotIn("fixture transient render evidence", str(projection))
 
-    def test_terminal_provider_wait_does_not_block_scheduler_or_new_input(self):
-        self.tools()
-        context, payloads = self.context()
-        self.capture(context, payloads)
-        completed = self.manager.complete_input_turn(
-            turn_id=self.turn_id,
-            assistant_record={"source_id": "final-nonblocking", "content": "finished", "timestamp": 102},
-            memory_metadata=None,
-            provider_output_raw="finished",
-            provider_profile="openai_chat",
-            provider_projection={"role": "assistant", "content": "finished"},
-            **self.scope,
-        )
-        self.assertTrue(completed["ok"], completed)
-        self.system.config.raw_token_trigger = 100
+    def test_history_wait_does_not_block_new_input_or_change_its_evidence(self):
+        seed_closed_history(self)
+        measure_history_fixture(self)
         entered, release = threading.Event(), threading.Event()
 
         def provider_wait(**kwargs):
@@ -512,125 +556,167 @@ class PrefixManagerTests(unittest.TestCase):
 
         self.llm._create_completion.side_effect = provider_wait
         try:
-            scheduled = self.engine._schedule_memcore_compaction(**self.scope)
-            self.assertTrue(scheduled["ok"], scheduled)
+            scheduled = self.manager.compact_due_background(provider_profile="openai_chat", **self.scope)
+            self.assertEqual(scheduled["status"], "scheduled", scheduled)
             self.assertTrue(entered.wait(2))
-            opened = self.manager.begin_input_turn(
-                {"source_id": "new-input", "content": "new request during summary", "timestamp": 103},
-                **self.scope,
-            )
-            self.assertTrue(opened["ok"], opened)
-            self.tools(
-                identifier="during-prior-summary",
-                body="new task tool result during prior summary",
-                turn_id=opened["turn_id"],
-            )
-            projection = self.manager.build_context_projection(provider_profile="openai_chat", **self.scope)
-            self.assertIn("new request during summary", str(projection))
+            open_dialogue(self, source_id="arrived-during-summary", text="new request during summary", timestamp=120)
+            self.tools("new", body="new tool evidence during prior summary")
             self.assertNotIn("new request during summary", str(self.llm._create_completion.call_args))
         finally:
             release.set()
         self.assertTrue(self.wait_for_compaction())
-        self.assertEqual(self.llm._create_completion.call_count, 1)
+        self.llm._create_completion.assert_called_once()
         projection = self.manager.build_context_projection(provider_profile="openai_chat", **self.scope)
-        self.assertIn("new task tool result during prior summary", str(projection))
+        self.assertIn("new request during summary", str(projection["payloads"]))
+        self.assertIn("new tool evidence during prior summary", str(projection["payloads"]))
 
-    def test_child_terminal_compaction_keeps_its_own_route_and_working_note(self):
-        request = NS(child_session_id="subagent_terminal_fixture", run_id="run-terminal-child")
-        child_llm = runtime("responses")
-        child_llm.settings = replace(child_llm.settings, llm_auto_compact_token_limit=0)
-        child_llm.supports_request_observer = True
-        target = ModelExecutionTarget("chat", child_llm.chat, child_llm.chat.model, "fixture")
-        memory = SubagentMemory(self.engine, request, child_llm, target)
-        memory.open("child task")
-        self.tools("child", scope=memory.scope, turn_id=memory.turn_id)
-        history = memory.current()
-        with patch.object(self.manager, "compact_due_background", return_value={"ok": True}):
-            child_llm.capture_memcore_generation_request(
-                system_prompt="child stable system",
-                user_prompt=memory.input_content,
-                temperature=0.1,
-                history_turns=memory.past,
-                post_user_turns=history,
-                native_tools=TOOLS,
-                request_observer=memory.observer(),
-            )
-        self.assertEqual(
-            self.manager.compact_due_sync(provider_profile="responses", **memory.scope)["stats"]["working_status"],
-            "committed",
-        )
-        system = self.manager._get_system(**memory.scope)
-        system.config.raw_token_trigger = 100
-        child_llm._create_completion.reset_mock()
-        child_llm._create_completion.return_value = self.terminal_summary_response()
-        memory.close(NS(status="completed", summary="child verified result", reason="", artifacts=[]))
-        self.assertTrue(self.wait_for_compaction(system))
-        self.assertEqual(child_llm._create_completion.call_count, 1)
-        self.llm._create_completion.assert_not_called()
-        body = str(child_llm._create_completion.call_args.kwargs["payload"]["messages"])
-        self.assertIn("child stable system", body)
-        self.assertIn("child verified result", body)
-        self.assertIn("[working summary;", body)
-        self.assertNotIn("fixture-key", body)
+    def _bind_child_session(self, identifier):
+        parent_llm = self.llm
+        self.scope = dict(profile_user_id=identifier, session_id=identifier, character_pack_id="")
+        self.llm = runtime("responses")
+        self.llm.settings = replace(self.llm.settings, llm_auto_compact_token_limit=0)
+        self.llm.supports_request_observer = True
+        self.engine.llm = self.llm
+        self.manager.bind_subagent_runtime(identifier, self.llm)
+        source = open_dialogue(self, source_id="child-input", text="child task", timestamp=100)
+        self.system = self.manager._get_system(**self.scope)
+        return parent_llm, source
 
-    def test_actual_current_payload_is_bound_then_cards_summary_and_b_are_read_at_next_boundary(self):
+    def test_measured_child_history_uses_its_own_frozen_route_and_namespace(self):
+        parent_llm, source = self._bind_child_session("subagent_history_fixture")
+        source = seed_closed_history(self, current_source_id=source)
+        context, payloads = self.context(source)
+        measured = measure_main(self, context, payloads, tokens=180_000)
+        self.assertEqual(measured.provider_profile, "openai_chat")
+        self.llm._create_completion.return_value = self.terminal_summary_response()
+        result = self.manager.compact_due_sync(provider_profile="responses", **self.scope)
+        self.assertEqual(result["stats"]["status"], "compacted", result)
+        self.assertEqual(result["stats"]["compaction_stage"], "history", result)
+        self.llm._create_completion.assert_called_once()
+        parent_llm._create_completion.assert_not_called()
+        frozen = self.llm._create_completion.call_args.kwargs
+        self.assertEqual(frozen["bundle"].client._akane_protocol, "responses")
+        self.assertIn("child task", str(frozen["payload"]["messages"]))
+        self.assertTrue(self.wait_for_compaction())
+        parent = self.manager.build_context_projection(provider_profile="openai_chat", **PrefixManagerTests.scope)
+        self.assertNotIn("child task", str(parent["payloads"]))
+
+    def test_real_history_layout_never_binds_same_text_host_context(self):
+        source = seed_closed_history(self)
+        context, payloads = self.context(source)
+        history = context["history_turns"]
+        expected = context["memcore_projection_read"]["history_message_source_ids"]
+        host_copy = dict(history[2])
+        # Simulate prepending host context and trimming the oldest whole turn in
+        # the hard-window guard, whose original surface source groups remain.
+        context["history_turns"] = [host_copy, *history[2:]]
+        context["memcore_history_start_index"] = 1
+        measured = measure_main(self, context, payloads, tokens=200_000)
+        self.assertEqual(measured.messages[1], measured.messages[2])
+        self.assertEqual(measured.message_source_ids[1], ())
+        self.assertEqual(list(measured.message_source_ids[2:-1]), [tuple(ids) for ids in expected[2:]])
+        self.assertEqual(measured.message_source_ids[-1], (source,))
+
+    def test_measured_wire_publishes_tool_cards_then_summarizes_only_a_fresh_closed_prefix(self):
         self.tools()
         context, payloads = self.context()
-        original_action = next(
-            item["payload"]
-            for item in self.manager.build_context_projection(provider_profile="openai_chat", **self.scope)["messages"]
-            if item["payload"].get("tool_calls")
+        measure_main(self, context, payloads)
+        # Historical dialogue can have auxiliary text on the user surface and
+        # whitespace at the end of the final provider projection.
+        final = "First turn retained its source evidence. "
+        finished = self.manager.complete_input_turn(
+            turn_id=self.turn_id, assistant_record={"source_id": "old-final", "timestamp": 102, "content": final},
+            memory_metadata=None, provider_output_raw=final, provider_profile="openai_chat",
+            provider_projection={"role": "assistant", "content": final}, **self.scope,
         )
-        self.assertIn("content", original_action)  # canonical None disappears during actual assembly
-        captured = self.capture(context, payloads)
-        self.assertEqual(self.system.config.working_token_trigger, 1000)
-        self.assertEqual(self.system._compaction._chat_context.transport, captured)
-        result = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
-        self.assertEqual(result["stats"]["working_status"], "committed", result)
-        self.assertEqual(self.llm._create_completion.call_count, 1)
-        self.tools("b", "B result")
-        context2, payloads2 = self.context()
-        self.assertIn("[working summary;", str(payloads2))
-        self.assertLess(str(payloads2).index("[working summary;"), str(payloads2).index("B result"))
-        self.capture(context2, payloads2)
-        self.assertNotIn("memcore_request_projection_failure", context2)
-        frozen = self.system.store.get_turn_projections(
-            namespace=self.system.namespace, turn_id=self.turn_id, provider_profile="openai_chat"
-        )
-        self.assertTrue(
-            ("verified output " * 800).strip() in str([m.payload for m in frozen]), "raw ledger was overwritten"
-        )
-        self.assertNotIn("[working summary;", str([m.payload for m in frozen]))
-        self.assertEqual(self.llm._create_completion.call_count, 1)
+        self.assertTrue(finished["ok"], finished)
+        source = open_dialogue(self, source_id="second", text="Continue the investigation", timestamp=103)
+        for index in range(3):
+            # Ordinary historical records without an explicit provider freeze
+            # also appear on the native surface, with user text metadata.
+            finding = f"Finding {index}"
+            receipt = self.manager.complete_input_turn(
+                turn_id=self.turn_id,
+                assistant_record={"source_id": f"later-{index}", "content": finding, "timestamp": 105 + 2 * index},
+                memory_metadata=None, provider_output_raw=finding, **self.scope,
+            )
+            self.assertTrue(receipt["ok"], receipt)
+            source = open_dialogue(self, source_id=f"probe-{index}", text=f"Request {index}", timestamp=106 + 2 * index)
+        context, payloads = self.context(source)
+        stale = measure_main(self, context, payloads, tokens=200_000)
+        self.assertIn(("old-final",), stale.message_source_ids)
+        self.assertTrue(any("text" in item for item in context["history_turns"] if item["role"] == "user"))
+        first = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
+        self.assertEqual(first["stats"]["compaction_stage"], "tool_cards", first)
+        self.assertEqual(first["stats"]["status"], "compacted", first)
+        waiting = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
+        self.assertEqual(waiting["stats"]["reason"], "awaiting_current_projection_usage", waiting)
+        self.llm._create_completion.assert_called_once()
+        context, payloads = self.context(source)
+        fresh = measure_main(self, context, payloads, tokens=180_000)
+        self.assertIn("compact_reloadable", str(fresh.messages))
+        self.assertNotEqual(stale.projection_generations, fresh.projection_generations)
+        self.llm._create_completion.return_value = self.terminal_summary_response()
+        second = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
+        self.assertEqual(second["stats"]["status"], "compacted", second)
+        self.assertEqual(second["stats"]["compaction_stage"], "history", second)
+        self.assertEqual(self.llm._create_completion.call_count, 2)
+        projection = self.manager.build_context_projection(provider_profile="openai_chat", **self.scope)
+        self.assertNotIn("later-2", projection["source_ids"])
+        self.assertIn(source, projection["source_ids"])
 
-    def test_hard_capture_does_not_consume_completion_receipts_or_change_configured_soft_limit(self):
+    def test_open_history_prefix_advances_directly_to_stage_two_on_next_measured_wire_request(self):
+        def measure(tokens):
+            context, payloads = self.context()
+            return measure_main(self, context, payloads, tokens=tokens)
+
+        def due():
+            return self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)["stats"]
+
+        def body(snapshot, call_id):
+            return next(msg["content"] for msg in snapshot.messages if msg.get("tool_call_id") == call_id)
+
+        self.tools("first")
+        before = measure(200_000)
+        self.assertNotIn("compact_reloadable", body(before, "first"))
+        first = due()
+        self.assertEqual((first["status"], first["compaction_stage"]), ("compacted", "tool_cards"), first)
+        self.assertEqual(due()["reason"], "awaiting_current_projection_usage")
+
+        original = ("second result is immutable " * 800).strip()
+        self.tools("second", original)
+        measured = measure(221_000)
+        self.assertIn("compact_reloadable", body(measured, "first"))
+        self.assertEqual(body(measured, "second"), original)
+        self.llm._create_completion.return_value = self.terminal_summary_response()
+        advanced = due()
+        self.assertEqual((advanced["status"], advanced["compaction_stage"]), ("compacted", "history"), advanced)
+        self.assertEqual(advanced["compaction_generation"], 1)
+        self.assertEqual(self.llm._create_completion.call_count, 2)
+        self.assertEqual(body(measured, "second"), original)
+
+    def test_actual_tool_batch_cards_without_changing_immutable_request_evidence(self):
         self.tools()
-        store = HostJobStore(Path(self.temp.name) / "jobs.db")
-        registry = HostCompletionWork(store, Mock())
-        owner = HostJobOwner(self.scope["profile_user_id"], self.scope["session_id"])
-        work = registry.begin(owner=owner, character_pack_id=self.scope["character_pack_id"],
-                              channel="qq_text", turn_id=self.turn_id, request_bound=True)
-        self.addCleanup(registry.close, work)
-        self.engine.host_tool_jobs = NS(completion_work=registry)
-        for has_job in (False, True):
-            with self.subTest(has_job=has_job):
-                if has_job:
-                    created = store.create(owner=owner, capability_source="tool", capability_id="lookup",
-                        payload={}, idempotency_key="running-call", argument_fingerprint="fixture",
-                        character_pack_id=self.scope["character_pack_id"], channel="qq_text", turn_id=self.turn_id,
-                        tool_call_id="running-call", completion_mode="agent", memory_mode="timeline")
-                    self.assertTrue(created["ok"], created)
-                    work.track(store.get(created["job_id"], owner=owner))
-                context, payloads = self.context()
-                with patch.object(work, "observe_request", wraps=work.observe_request) as observe:
-                    self.capture(context, payloads, working_budget_tokens=500)
-                observe.assert_not_called()
-                expected = (created["job_id"],) if has_job else ()
-                self.assertEqual(self.system._compaction._chat_context.pending_task_ids, expected)
-                self.assertEqual(work.work.pending_ids, expected)
-                self.assertFalse(work.queried)
-        self.assertEqual(self.system._compaction._chat_context.working_token_limit, 500)
-        self.assertEqual(self.system.config.working_token_trigger, 1000)
+        context, payloads = self.context()
+        first = measure_main(self, context, payloads, tokens=self.system.config.tool_card_input_token_trigger)
+        self.assertIn("tool-a:tool_result", {source for ids in first.message_source_ids for source in ids})
+        result = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
+        self.assertEqual(result["stats"]["status"], "compacted", result)
+        self.assertEqual(result["stats"]["compaction_stage"], "tool_cards", result)
+        self.llm._create_completion.assert_called_once()
+        self.tools("b", "B result")
+        context, payloads = self.context()
+        latest = measure_main(self, context, payloads)
+        messages = str(latest.transport.payload["messages"])
+        self.assertLess(messages.index("compact_reloadable"), messages.index("B result"))
+        self.assertIn("Please develop fixture", messages)
+        self.assertNotIn("[working summary;", messages)
+        stored = self.system.store.get_turn_projections(
+            namespace=self.system.namespace, turn_id=self.turn_id, provider_profile="openai_chat",
+        )
+        self.assertIn(("verified output " * 800).strip(), str([m.payload for m in stored]))
+        self.assertNotIn("compact_reloadable", str([m.payload for m in stored]))
+        self.assertTrue(any("B result" in str(m.payload) and m.projection_status.value == "request_frozen" for m in stored))
 
     def test_normal_transports_reach_provider_with_real_completion_work(self):
         self.llm.settings = replace(self.llm.settings, llm_auto_compact_token_limit=0)
@@ -642,9 +728,9 @@ class PrefixManagerTests(unittest.TestCase):
         self.addCleanup(registry.close, work)
         self.engine.host_tool_jobs = NS(completion_work=registry)
         self.engine._resolve_turn_speaker_identity = lambda *_: {"assistant_name": "fixture"}
-        self.engine._normalize_final_output = lambda *, result, **_: dict(result)
+        self.engine._normalize_model_output = lambda *, result, **_: dict(result)
         self.engine._attach_memory_annotation_truth = lambda *_, **__: None
-        self.engine._final_response_max_attempts = lambda _: 1
+        self.engine._generation_max_attempts = lambda: 1
 
         def complete(*, payload, **_):
             body = '{"speech":"fixture valid reply"}'
@@ -660,17 +746,25 @@ class PrefixManagerTests(unittest.TestCase):
                                fallback={"speech": "", "tool_call": None}, visual_defaults={},
                                debug_enabled=False, allow_tool_call=True)
                 args = {**self.scope, "user_message": "Please develop fixture", "now_ts": 100,
-                        "recent_raw": [], "recent_episodic_summaries": [], "recent_semantic_summaries": [],
+                        "recent_raw": [],
                         "confirmed_snippets": [], "request_projection_state": {"current_user_source_id": "input"}}
                 with (
-                    patch("companion_v01.engine_services.response_builder.prepare_context",
-                          autospec=True, return_value=context),
+                    patch.object(self.engine, "_prepare_generation_context",
+                                 autospec=True, return_value=context),
                     patch.object(self.manager, "compact_due_background", return_value={"ok": True}),
                 ):
                     if transport == "sync":
-                        output = self.engine._build_final_response(**args)
+                        output = self.engine._generate_model_response(
+                            inputs=ContextRequest(
+                                **args,
+                            ),
+                        )
                     else:
-                        stream = self.engine._stream_final_response(**args)
+                        stream = self.engine._stream_model_response(
+                            inputs=ContextRequest(
+                                **args,
+                            ),
+                        )
                         while True:
                             try:
                                 next(stream)
@@ -701,53 +795,29 @@ class PrefixManagerTests(unittest.TestCase):
                 timer.join()
                 self.manager._background_compactions.pop(key, None)
 
-    def test_current_media_is_kept_only_in_in_memory_wire_snapshot(self):
-        self.tools()
-        context, payloads = self.context()
-        self.capture(context, payloads, user_images=[{"url": "data:image/png;base64,fixture-image"}])
-        result = self.manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
-        self.assertEqual(result["stats"].get("working_status"), "committed", result)
-        sent = self.llm._create_completion.call_args.kwargs["payload"]
-        self.assertTrue("fixture-image" in str(sent), "internal fork lost current image")
-        self.assertNotIn(
-            "fixture-image", str(self.manager.build_context_projection(provider_profile="openai_chat", **self.scope))
-        )
+    def test_pending_task_and_media_are_bound_to_the_real_child_request(self):
+        parent_llm, source = self._bind_child_session("subagent_observed_fixture")
+        self.tools("child", body="child pending: verified evidence")
+        context, payloads = self.context(source, provider_profile="responses")
+        observe = self.engine._build_memcore_request_observer(generation_context=context, **self.scope)
 
-    def test_child_uses_same_open_turn_and_its_own_runtime_and_pending_ids(self):
-        request = NS(child_session_id="subagent_fixture", run_id="run-child")
-        child_llm = runtime("responses")
-        child_llm.settings = replace(child_llm.settings, llm_auto_compact_token_limit=0)
-        child_llm.supports_request_observer = True
-        target = ModelExecutionTarget("chat", child_llm.chat, child_llm.chat.model, "fixture")
-        memory = SubagentMemory(self.engine, request, child_llm, target)
-        memory.open("child task")
-        self.tools(
-            "child",
-            body="child-pending: queued. " + "verified output " * 800,
-            scope=memory.scope,
-            turn_id=memory.turn_id,
+        def observe_with_pending_task(request):
+            request["_pending_task_ids"] = ["fixture-task-1"]
+            return observe(request)
+
+        observe_with_pending_task.capture_compaction_context = observe.capture_compaction_context
+
+        image = "data:image/png;base64,AAAB"
+        snapshot = measure_main(
+            self, context, payloads, request_observer=observe_with_pending_task, tokens=1000,
+            user_images=[{"url": image}],
         )
-        history = memory.current()
-        before_turn = memory.turn_id
-        with patch.object(self.manager, "compact_due_background", return_value={"ok": True}):
-            child_llm.capture_memcore_generation_request(
-                system_prompt="child system",
-                user_prompt=memory.input_content,
-                temperature=0.1,
-                history_turns=memory.past,
-                post_user_turns=history,
-                native_tools=TOOLS,
-                request_observer=memory.observer(pending_task_ids=["child-pending"]),
-            )
-        result = self.manager.compact_due_sync(provider_profile="responses", **memory.scope)
-        self.assertEqual(result["stats"].get("working_status"), "committed", result)
-        memory.checkpoint_if_due(history, pending_ids=["child-pending"])
-        self.assertEqual(memory.turn_id, before_turn)
-        self.assertIn("child-pending", str(history))
-        self.assertEqual(child_llm._create_completion.call_count, 1)
-        self.llm._create_completion.assert_not_called()
-        parent = self.manager.build_context_projection(provider_profile="openai_chat", **self.scope)
-        self.assertNotIn("child-pending", str(parent))
+        self.assertEqual(snapshot.provider_profile, "openai_chat")
+        self.assertEqual(snapshot.pending_task_ids, ("fixture-task-1",))
+        self.assertIn(image, str(snapshot.transport.payload["messages"]))
+        self.assertIn("child pending: verified evidence", str(snapshot.transport.payload["messages"]))
+        self.assertNotIn(image, str(self.manager.build_context_projection(provider_profile="responses", **self.scope)))
+        parent_llm._create_completion.assert_not_called()
 
 
 class PrefixChildProtocolTests(unittest.TestCase):
@@ -772,7 +842,7 @@ class PrefixChildProtocolTests(unittest.TestCase):
         # Verify what the provider receives, rather than counting duplicated
         # text/content bookkeeping fields in the unnormalized ContextSurface.
         llm = runtime()
-        original = self.engine.llm.call_chat_json_result
+        original = self.engine.llm.call_chat_agent_result
 
         def call(**kwargs):
             kwargs["post_user_turns"] = llm._normalize_history_turns_for_payload(
@@ -780,7 +850,7 @@ class PrefixChildProtocolTests(unittest.TestCase):
             )
             return original(**kwargs)
 
-        self.engine.llm.call_chat_json_result = call
+        self.engine.llm.call_chat_agent_result = call
 
     def test_pending_tool_image_survives_context_refresh(self):
         from tests.test_subagent_engine import SubagentEngineTests
@@ -796,7 +866,7 @@ class PrefixChildProtocolTests(unittest.TestCase):
         from tests.test_subagent_continuation import SubagentContinuationTests
 
         self.normalize_scripted_requests()
-        SubagentContinuationTests.test_instruction_arriving_with_final_response_runs_at_next_boundary_once(self)
+        SubagentContinuationTests.test_instruction_arriving_with_final_response_starts_a_separate_run_once(self)
 
     def test_signed_continuation_and_instruction_survive_refresh(self):
         from tests.test_subagent_continuation import SubagentContinuationTests

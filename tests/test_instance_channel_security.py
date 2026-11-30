@@ -14,24 +14,19 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01 import settings_catalog
-from companion_v01.attachment_ingest import AttachmentIngestService
-from companion_v01.bot_profile import parse_bot_host_profile
+from companion_v01.configuration import catalog as settings_catalog
+from companion_v01.channels.qq.inbound.attachment_ingest import QQAttachmentIngestService
+from companion_v01.host.profiles import parse_bot_host_profile
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.profiles import QQChannelDeploymentProfile
-from companion_v01.deployment_security import (
+from companion_v01.host.security.deployment import (
     AdminWriteAuth,
     DeploymentSecurityError,
     QQChannelRuntimeConfig,
     resolve_instance_deployment_security,
 )
-from companion_v01.instance_profile import (
-    InstanceContext,
-    build_local_default_instance_context,
-    instance_context_from_bot_config,
-    parse_instance_manifest,
-)
+from companion_v01.instances.profiles import InstanceContext, build_local_default_instance_context, instance_context_from_bot_config, parse_instance_manifest
 from companion_v01.routes.control_center import build_control_center_router
 from companion_v01.routes.model_services import build_model_services_router
 from companion_v01.routes.plugins import build_plugins_router
@@ -211,9 +206,9 @@ class InstanceDeploymentSecurityTests(unittest.TestCase):
 
     def test_app_resolves_security_before_engine_construction(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        app_source = (root / "companion_v01" / "app.py").read_text(encoding="utf-8")
+        app_source = (root / "companion_v01" / "host" / "application.py").read_text(encoding="utf-8")
         runtime_source = (
-            root / "companion_v01" / "bot_runtime_components" / "factory.py"
+            root / "companion_v01" / "bots" / "assembly.py"
         ).read_text(encoding="utf-8")
         self.assertIn("BotRuntimeFactory(", app_source)
         self.assertNotIn("AkaneMemoryEngine(", app_source)
@@ -276,7 +271,9 @@ class ManagementWriteAuthorizationTests(unittest.TestCase):
         self.assertEqual(allowed.json()["status"], "not-available")
 
     def test_model_service_write_rejects_before_read_or_reload(self) -> None:
-        store = Mock()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        store = Mock(path=Path(temporary.name) / "model-services.json")
         engine = Mock()
         app = FastAPI()
         app.include_router(
@@ -321,7 +318,7 @@ class ManagementWriteAuthorizationTests(unittest.TestCase):
         self.assertEqual(allowed.status_code, 200)
         extension_management.snapshot.assert_called_once()
 
-    def test_memcore_admin_write_rejects_before_engine(self) -> None:
+    def test_retired_system_writes_are_not_registered(self) -> None:
         engine = Mock()
         app = FastAPI()
         app.include_router(
@@ -329,15 +326,15 @@ class ManagementWriteAuthorizationTests(unittest.TestCase):
                 engine=engine,
                 runtime_metrics=Mock(),
                 public_guard=Mock(),
-                log_event=Mock(),
-                admin_auth=self.auth,
             )
         )
 
-        response = TestClient(app).post("/admin/memcore/backfill")
-
-        self.assertEqual(response.status_code, 401)
-        self.assertEqual(response.json()["reason"], "admin_auth_required")
+        client = TestClient(app)
+        for path in ("/reset", "/admin/memcore/backfill"):
+            for headers in ({}, {"Authorization": "Bearer admin-test-token"}):
+                with self.subTest(path=path, authenticated=bool(headers)):
+                    response = client.post(path, headers=headers)
+                    self.assertEqual(response.status_code, 404)
         self.assertEqual(len(engine.method_calls), 0)
 
 
@@ -492,7 +489,7 @@ class QQIngressAndOutboundAuthorizationTests(unittest.TestCase):
                 return {"status": "ok", "retcode": 0, "data": {}}
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=Path(temp_dir),
                 store=Mock(),
                 attachment_service=Mock(),
@@ -604,7 +601,8 @@ class NamedInstanceApplicationSmokeTests(unittest.TestCase):
             environment["QQ_BRIDGE_ENABLED"] = "true"
             script = """
 from fastapi.testclient import TestClient
-from companion_v01.app import app, qq_gateway
+from companion_v01.app import app
+qq_gateway = app.state.akane_bot_runtime.qq_gateway
 assert qq_gateway is None
 with TestClient(app) as client:
     assert client.get('/health').json() == {

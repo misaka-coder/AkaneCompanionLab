@@ -1,11 +1,12 @@
+export const RUNTIME_SCOPE_FIELDS = [
+  "instanceId", "backendUrl", "boundBotId", "profileUserId", "characterPackId", "sessionId"
+];
+
 /** Rejects results captured before a connection, character or session change. */
 export function createRuntimeScope(state, isDisposed = () => false) {
   let key = "";
   let revision = 0;
-  const readKey = () => JSON.stringify([
-    state.instanceId, state.backendUrl, state.boundBotId,
-    state.profileUserId, state.characterPackId, state.sessionId
-  ]);
+  const readKey = () => JSON.stringify(RUNTIME_SCOPE_FIELDS.map(field => state[field]));
 
   function capture() {
     const current = readKey();

@@ -138,14 +138,39 @@ class PublicPackageSupplyTests(unittest.TestCase):
         self.public_root()
         self.manifest.update(runtime_dependencies_downloaded=True, profile="backend")
         self.write_manifest()
+        def fake_pip(*args):
+            if args and args[0] == "wheel":
+                wheel_dir = Path(args[args.index("--wheel-dir") + 1])
+                (wheel_dir / "akane_lyrics_syncedlyrics-0.1.3-py3-none-any.whl").write_bytes(b"fixture")
         with (mock.patch.object(installer, "ROOT", self.root),
-              mock.patch.object(installer, "_pip") as pip,
+              mock.patch.object(installer, "_pip", side_effect=fake_pip) as pip,
               mock.patch.object(installer.subprocess, "run")):
             installer.install(profile="backend", wheelhouse=self.wheels)
         calls = [c.args for c in pip.call_args_list]
         self.assertIn("--no-index", calls[0])
         self.assertIn("--no-index", calls[1])
+        self.assertEqual(calls[2][0], "wheel")
+        self.assertIn("--no-deps", calls[2])
+        self.assertIn("--no-index", calls[3])
+        self.assertIn("--no-index", calls[4])
         self.assertEqual(calls[-1], ("check",))
+
+    def test_unpublished_version_explains_matching_supply_without_installing_old_packages(self) -> None:
+        self.public_root()
+        (self.root / "requirements-packages.txt").write_text("memcore-kernel==0.1.8\n", encoding="utf-8")
+        errors = io.StringIO()
+        with (mock.patch.object(installer, "ROOT", self.root),
+              mock.patch.dict(installer.os.environ, {}, clear=True),
+              mock.patch.object(installer.sys, "argv", ["install_dependencies", "--profile", "full"]),
+              mock.patch.object(installer.sys, "stderr", errors),
+              mock.patch.object(installer, "_pip") as pip,
+              mock.patch.object(supply, "urlopen") as download):
+            self.assertEqual(installer.main(), 1)
+        self.assertIn("AKANE_DEPENDENCIES_FAILED:package_supply_public_lock_version_mismatch", errors.getvalue())
+        self.assertIn("AKANE_PACKAGE_WHEELHOUSE", errors.getvalue())
+        self.assertIn("requirements-packages.txt", errors.getvalue())
+        pip.assert_not_called()
+        download.assert_not_called()
 
 
 if __name__ == "__main__":

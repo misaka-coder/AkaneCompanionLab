@@ -11,12 +11,13 @@ from unittest.mock import AsyncMock
 
 from akane_plugin import Plugin, Result
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.bot_runtime_components.completion import _dispatch_host_job_completion
-from companion_v01.capability_registry import ExecutorBroker
+from companion_v01.agent.completions.dispatch import _dispatch_host_job_completion
+from companion_v01.execution.broker.service import ExecutorBroker
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.tool_continuation import job_followup
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.tools.results.continuation import job_followup
 from tests import test_plugin_sdk as sdk_helpers
 from tests import test_plugin_qq_inbound_turns as qq_helpers
 from tests.test_host_tool_jobs import _Engine, _context
@@ -27,7 +28,7 @@ class BackgroundResultTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_parent_stop_drains_running_public_tool_and_retains_actual_result(self):
         import threading
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
 
         for suppress in (False, True):
             with self.subTest(suppress=suppress), tempfile.TemporaryDirectory() as directory:
@@ -84,7 +85,7 @@ class BackgroundResultTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recovery_keeps_admitted_default_after_descriptor_change(self):
         from unittest.mock import patch
-        from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
+        from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
 
         with tempfile.TemporaryDirectory() as directory:
             plugin = Plugin("example.frozen")
@@ -179,7 +180,7 @@ class BackgroundResultTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_parent_stop_revokes_queued_and_late_jobs_without_cancelling_unrelated_work(self):
         import threading
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         from tests.test_host_tool_jobs import _Handler
 
         with tempfile.TemporaryDirectory() as directory:
@@ -255,8 +256,8 @@ class QQCompletionDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
 
     def artifact(self, number):
-        from companion_v01.generated_files import GeneratedFileService
-        from companion_v01.attachment_inbox import AttachmentInboxService
+        from companion_v01.materials.generated.service import GeneratedFileService
+        from companion_v01.materials.inbox.service import AttachmentInboxService
         from companion_v01.store import MemoryStore
         from tests.generated_artifact_fixtures import register_text_artifact
 
@@ -346,8 +347,9 @@ class QQCompletionDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.engine.turns), 1)
 
     async def test_disabling_then_reenabling_plugin_does_not_revive_queued_completion(self):
-        from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-        from companion_v01.instance_profile import PluginSelection
+        from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+        from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+        from companion_v01.instances.profiles import PluginSelection
         from tests.test_plugin_active_generation import FakeGeneration
 
         gate = asyncio.Event()
@@ -382,10 +384,10 @@ class QQCompletionDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 class DesktopCompletionDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_none_completion_uses_existing_desktop_frame_without_speech_and_records_rejection(self):
-        from companion_v01.durable_session_queue import DurableSessionWorkQueue
-        from companion_v01.session_inbox import SessionInboxStore
+        from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+        from companion_v01.conversation.inbox.service import SessionInboxStore
         from companion_v01.routes.think import build_think_router
-        from companion_v01.bot_runtime_components.completion import _host_job_completion_request
+        from companion_v01.conversation.job_completions import host_job_completion_request as _host_job_completion_request
         from tests.test_plugin_events import _RouteEngine
 
         with tempfile.TemporaryDirectory() as directory:

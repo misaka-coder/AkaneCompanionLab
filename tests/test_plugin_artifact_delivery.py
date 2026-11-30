@@ -14,25 +14,26 @@ from unittest.mock import patch
 
 from capcore import InvocationContext
 
-from companion_v01.bot_runtime_components.completion import _host_job_completion_request
+from companion_v01.conversation.job_completions import host_job_completion_request as _host_job_completion_request
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.delivery.artifacts import _hydrate_plugin_managed_artifact_events
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_job_runtime.contracts import _artifact_references
-from companion_v01.plugin_api import ManagedArtifactDraft
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_artifacts import GenerationArtifactOutboxSink, consume_generation_artifact
-from companion_v01.plugin_managed_artifacts import (
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.results import _artifact_references
+from akane_plugin import ManagedArtifactDraft
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.process.artifacts import GenerationArtifactOutboxSink, consume_generation_artifact
+from companion_v01.plugins.host_services.artifacts import (
     GeneratedFileManagedArtifactSink,
     ManagedArtifactError,
     normalize_managed_artifact_reference,
     validate_managed_artifact_draft,
 )
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
-from companion_v01.tool_runtime import ToolExecutionContext, ToolExecutionResult
-from tests.test_plugin_resources import services
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
+from tests.support.plugin_resources import services
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "test.audio-delivery"

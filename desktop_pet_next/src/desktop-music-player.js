@@ -129,11 +129,16 @@ export function normalizeTimelineLyricSegments(segments) {
   if (!Array.isArray(segments)) return [];
   return segments
     .map((item) => {
-      const timeSeconds = Number(item?.time_seconds ?? item?.timeSeconds);
+      const timeSeconds = Number(item?.time_seconds ?? item?.timeSeconds ?? item?.start);
       const text = String(item?.text || "").trim();
       if (!Number.isFinite(timeSeconds) || !text) return null;
+      const start = Math.max(0, timeSeconds);
+      const rawEnd = item?.endSeconds ?? item?.end_seconds ?? item?.end;
+      const parsedEnd = rawEnd === null || rawEnd === undefined || rawEnd === "" ? NaN : Number(rawEnd);
+      const endSeconds = Number.isFinite(parsedEnd) && parsedEnd >= start ? parsedEnd : null;
       return {
-        timeSeconds: Math.max(0, timeSeconds),
+        timeSeconds: start,
+        endSeconds,
         text
       };
     })

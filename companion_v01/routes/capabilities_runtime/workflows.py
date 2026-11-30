@@ -3,16 +3,16 @@ from __future__ import annotations
 import time
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
-from ...host_jobs import HostJobOwner
-from ...local_capability_config import (
-    load_capability_config,
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.capabilities.configuration.storage import load_capability_config
+from companion_v01.capabilities.configuration.workflows import (
     preflight_workflow_execution,
     save_workflow_file,
     save_workflow_config,
     validate_workflow_config,
 )
-from ...local_workflow_execution import normalize_workflow_asset_handle
-from ...local_capability_catalog import build_local_workflow_catalog
+from capcore_adapter_comfyui.execution import normalize_workflow_asset_handle
+from companion_v01.capabilities.catalog.service import build_local_workflow_catalog
 from .context import CapabilityRouteContext
 from .workflow_support import project_workflow_readiness
 from .common import _read_json_object, _resolve_identity, _observe_request, _log_best_effort

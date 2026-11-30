@@ -12,18 +12,14 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.model_service_config import (
-    ModelServiceConfigStore,
-    apply_model_service_settings,
-    public_model_service_snapshot,
-    probe_model_ids,
-    normalize_provider_model_id,
-    settings_from_mapping,
-    resolve_vision_candidate_settings,
-    test_model_service as run_model_service_test,
-    test_vision_model_service as run_vision_service_test,
-)
-from companion_v01.runtime_settings import BotSettingsView
+from companion_v01.configuration.models.storage import ModelServiceConfigStore
+from companion_v01.configuration.models.mapping import apply_model_service_settings
+from companion_v01.configuration.models.views import public_model_service_snapshot
+from companion_v01.configuration.models.probes import probe_model_ids, test_model_service as run_model_service_test, test_vision_model_service as run_vision_service_test
+from companion_v01.configuration.models.providers import normalize_provider_model_id
+from companion_v01.configuration.models.parsing import settings_from_mapping
+from companion_v01.configuration.models.candidates import resolve_vision_candidate_settings
+from companion_v01.configuration.runtime import BotSettingsView
 from companion_v01.routes.model_services import build_model_services_router
 
 
@@ -60,6 +56,25 @@ def build_config() -> SimpleNamespace:
 
 
 class ModelServiceConfigTests(unittest.TestCase):
+    def test_api_key_format_rejects_invalid_header_text_without_echoing_it(self) -> None:
+        for key, reason in (
+            ("sk-test-中文", "model_service_api_key_non_ascii"),
+            ("sk-test-\u200b", "model_service_api_key_non_ascii"),
+            ("sk-test embedded", "model_service_api_key_invalid_characters"),
+            ("sk-test\r\nembedded", "model_service_api_key_invalid_characters"),
+            ("sk-test\x00embedded", "model_service_api_key_invalid_characters"),
+            ("sk-test\x7fembedded", "model_service_api_key_invalid_characters"),
+        ):
+            with self.subTest(reason=reason, key=repr(key)):
+                with self.assertRaises(ValueError) as failure:
+                    settings_from_mapping({"providerId": "deepseek", "chatModel": "deepseek-chat", "apiKey": key})
+                self.assertEqual(str(failure.exception), reason)
+                self.assertNotIn(key, str(failure.exception))
+        settings = settings_from_mapping({"providerId": "deepseek", "chatModel": "deepseek-chat",
+                                          "apiKey": " \tsk-test_+/.:=\r\n"})
+        self.assertEqual(settings.api_key, "sk-test_+/.:=")
+        self.assertEqual(settings_from_mapping({"providerId": "ollama", "chatModel": "local"}).api_key, "")
+
     def test_chat_api_probe_inherits_actual_defaults_without_saving_or_affecting_independent_child(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = ModelServiceConfigStore(Path(directory) / "models.json")
@@ -211,7 +226,7 @@ class ModelServiceConfigTests(unittest.TestCase):
         sent = []
         client = SimpleNamespace(_akane_protocol="responses", base_url=settings.base_url,
             responses=SimpleNamespace(create=lambda **kwargs: sent.append(kwargs) or SimpleNamespace(output_text="red")))
-        with patch("companion_v01.model_service_config.build_llm_client", return_value=client):
+        with patch("companion_v01.configuration.models.probes.build_llm_client", return_value=client):
             self.assertEqual(run_vision_service_test(settings), "red")
         self.assertEqual(sent[0]["reasoning"], {"effort": "max"})
         self.assertGreater(sent[0]["max_output_tokens"], 8)
@@ -221,13 +236,37 @@ class ModelServiceConfigTests(unittest.TestCase):
         client = SimpleNamespace(_akane_protocol="openai", base_url=child.base_url,
             chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: sent.append(kwargs) or
                 SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))]))))
-        with patch("companion_v01.model_service_config.build_llm_client", return_value=client):
+        with patch("companion_v01.configuration.models.probes.build_llm_client", return_value=client):
             self.assertEqual(run_model_service_test(child), "OK")
         self.assertEqual(sent[-1]["extra_body"], {"thinking": {"type": "enabled"}, "reasoning_effort": "high"})
         client.chat.completions.create = lambda **kwargs: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=""))])
-        with patch("companion_v01.model_service_config.build_llm_client", return_value=client):
+        with patch("companion_v01.configuration.models.probes.build_llm_client", return_value=client):
             with self.assertRaisesRegex(RuntimeError, "response_empty"):
                 run_model_service_test(child)
+
+    def test_opencode_go_model_test_includes_session_header(self) -> None:
+        settings = settings_from_mapping({
+            "providerId": "openai_compatible",
+            "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+            "apiKey": "go-key",
+            "chatModel": "glm-5.3-flash",
+        })
+        sent = []
+        client = SimpleNamespace(
+            _akane_protocol="openai",
+            base_url=settings.base_url,
+            chat=SimpleNamespace(completions=SimpleNamespace(
+                create=lambda **kwargs: sent.append(kwargs) or SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))]
+                )
+            )),
+        )
+
+        with patch("companion_v01.configuration.models.probes.build_llm_client", return_value=client):
+            self.assertEqual(run_model_service_test(settings), "OK")
+
+        session_id = sent[0]["extra_headers"]["x-opencode-session"]
+        self.assertTrue(session_id.startswith("ses_"))
 
     def test_provider_model_id_preserves_gateway_routing_prefixes(self) -> None:
         self.assertEqual(
@@ -473,6 +512,80 @@ class ModelServiceConfigTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_http_error_chain_redacts_known_and_generic_keys_without_saving(self) -> None:
+        observed = []
+        unrelated_key = "unrelated-provider-fixture"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                self._reject()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self._reject()
+
+            def _reject(self):
+                key = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                observed.append(key)
+                body = json.dumps({"error": {"message":
+                    f"provider diagnostic status=401; echo {key}; x-api-key: {unrelated_key}"}}).encode()
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                store = ModelServiceConfigStore(Path(directory) / "models.json")
+                base_url = f"http://127.0.0.1:{server.server_port}/v1"
+                payload = {
+                    "providerId": "openai_compatible", "protocol": "openai", "baseUrl": base_url,
+                    "apiKey": "xy", "chatModel": "main-fixture", "timeoutSeconds": 5,
+                    "useForVision": True, "visionBaseUrl": base_url, "visionApiProtocol": "openai",
+                    "visionApiKey": "uv", "visionModel": "vision-fixture",
+                    "subagent": {"mode": "independent", "providerId": "openai_compatible",
+                        "protocol": "openai", "baseUrl": base_url, "apiKey": "pq", "model": "child-fixture"},
+                }
+                store.save(settings_from_mapping(payload))
+                before = store.path.read_bytes()
+                engine = StubEngine()
+                logs = []
+                app = FastAPI()
+                app.include_router(build_model_services_router(store=store, config_module=build_config(),
+                    engine=engine, log_event=lambda name, **fields: logs.append((name, fields))))
+                with TestClient(app) as client:
+                    for target, key in (("chat", "xy"), ("vision", "uv"), ("subagent", "pq")):
+                        for action in ("models", "test"):
+                            with self.subTest(target=target, action=action):
+                                response = client.post(f"/control-center/model-service/{action}",
+                                    json={"target": target})
+                                self.assertEqual(response.status_code, 200)
+                                result = response.json()
+                                self.assertEqual(set(result), {"ok", "status", "reason"})
+                                self.assertFalse(result["ok"])
+                                self.assertEqual(result["status"], "request_failed")
+                                self.assertIn("provider diagnostic status=401", result["reason"])
+                                self.assertIn("<redacted>", result["reason"])
+                                for secret in ("xy", "uv", "pq", unrelated_key):
+                                    self.assertNotIn(secret, result["reason"])
+                                self.assertLessEqual(len(result["reason"]), 600)
+                                self.assertEqual(observed[-1], key)
+                                self.assertEqual(store.path.read_bytes(), before)
+                self.assertEqual(engine.reload_count, 0)
+                self.assertEqual(len(observed), 6)
+                self.assertNotIn(unrelated_key, str(logs))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_route_save_probe_and_test_are_real_and_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

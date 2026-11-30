@@ -11,39 +11,39 @@ from unittest.mock import patch
 
 from capcore import CapabilityProtocolError, prepare_invocation
 
-from companion_v01.capability_adapters import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.local_capability_config import save_capability_approval_modes, save_mcp_server_config
-from companion_v01.browser_page_runtime import BrowserPageResult, ManagedBrowserPageRunner
-from companion_v01.tool_runtime import (
-    AdapterCapabilityToolHandler,
+import config
+
+from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
+from companion_v01.capabilities.configuration.mcp import save_mcp_server_config
+from companion_v01.browser.managed.models import BrowserPageResult
+from companion_v01.browser.managed.runner import ManagedBrowserPageRunner
+from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
+from companion_v01.tools.handlers.web_browser import (
     BrowserPageToolHandler,
     OpenBrowserToolHandler,
     OpenMusicSearchToolHandler,
-    RetrieveMemoryToolHandler,
-    ToolMetadata,
-    ToolExecutionContext,
     WebSearchToolHandler,
 )
+from companion_v01.tools.handlers.memory import RetrieveMemoryToolHandler
+from companion_v01.tools.contracts import ToolMetadata, ToolExecutionContext
 from companion_v01.anysearch_rest_client import AnySearchRestError
-from companion_v01.mcp_stdio_discoverer import McpStdioDiscoveryError
+from companion_v01.mcp.contracts import McpStdioDiscoveryError
 
 
 class RetrieveMemoryToolHandlerTests(unittest.TestCase):
-    def test_prompt_instruction_frames_retrieval_as_deep_memory_space(self) -> None:
+    def test_tool_spec_frames_retrieval_as_deep_memory_space(self) -> None:
         handler = RetrieveMemoryToolHandler(retrieve_fn=lambda **kwargs: None)
 
-        instruction = handler.build_prompt_instruction()
+        spec = handler.tool_spec()
+        schema_text = json.dumps(spec.input_schema, ensure_ascii=False)
 
-        self.assertIn(handler.tool_spec().description, instruction)
-        self.assertIn("entity_anchors", instruction)
-        self.assertIn("time_hint.start_at/end_at", instruction)
-        self.assertIn("within_memory_id", instruction)
-        self.assertIn("top raw-first ranked", instruction)
-        self.assertIn('{"type":"retrieve_memory"}', instruction)
-        schema = json.loads(instruction.split("业务参数完整 JSON Schema：", 1)[1])
-        self.assertIn("query", schema["required"])
-        self.assertNotIn("speech", instruction)
+        self.assertIn("entity_anchors", schema_text)
+        self.assertIn("time_hint", schema_text)
+        self.assertIn("within_memory_id", schema_text)
+        self.assertIn("top raw-first ranked", spec.description)
+        self.assertIn("query", spec.input_schema["required"])
 
     def test_normalize_call_accepts_canonical_raw_first_filters_without_hidden_limits(self) -> None:
         handler = RetrieveMemoryToolHandler(retrieve_fn=lambda **kwargs: None)
@@ -429,13 +429,11 @@ class AdapterCapabilityToolHandlerTests(unittest.TestCase):
             config_base_dir="unused",
         )
 
-        instruction = handler.build_prompt_instruction()
         metadata = handler.tool_metadata()
-
-        schema = json.loads(instruction.split("业务参数完整 JSON Schema：", 1)[1])
+        schema = handler.tool_spec().input_schema
         self.assertEqual(schema["properties"]["text"]["description"], "Text to echo")
         self.assertIn("text", schema["required"])
-        self.assertNotIn("wrong", instruction)
+        self.assertNotIn("wrong", schema["properties"])
         assert metadata.input_schema is not None
         self.assertIn("text", metadata.input_schema["properties"])
         self.assertNotIn("wrong", metadata.input_schema["properties"])
@@ -650,7 +648,7 @@ class AdapterCapabilityToolHandlerTests(unittest.TestCase):
         )
 
         with patch(
-            "companion_v01.tool_handlers.adapters.capcore_prepare_invocation",
+            'companion_v01.tools.handlers.adapters.capcore_prepare_invocation',
             wraps=prepare_invocation,
         ) as gate:
             result = handler.execute(
@@ -798,6 +796,15 @@ class AdapterCapabilityToolHandlerTests(unittest.TestCase):
 
 
 class WebSearchToolHandlerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Ambient .env must not decide which provider these AnySearch tests use.
+        provider = patch.object(config, "WEB_SEARCH_PROVIDER", "anysearch")
+        provider.start()
+        self.addCleanup(provider.stop)
+        key = patch.object(config, "DEEPSEEK_SEARCH_API_KEY", "")
+        key.start()
+        self.addCleanup(key.stop)
+
     def _context(self) -> ToolExecutionContext:
         return ToolExecutionContext(
             profile_user_id="master",
@@ -827,7 +834,7 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             handler = WebSearchToolHandler(
                 config_base_dir=temp_dir,
                 mcp_tool_caller=object(),
-                anysearch_rest_client=FakeRestClient(),
+                search_rest_client=FakeRestClient(),
                 readiness_probe_in_background=False,
             )
 
@@ -838,12 +845,12 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             self.assertEqual(status["transport"], "rest")
 
     def test_default_readiness_probe_uses_configured_web_search_timeout(self) -> None:
-        with patch("companion_v01.tool_runtime.config.WEB_SEARCH_MCP_TIMEOUT_SECONDS", 17.0):
+        with patch('config.WEB_SEARCH_MCP_TIMEOUT_SECONDS', 17.0):
             handler = WebSearchToolHandler(config_base_dir="unused")
 
         self.assertEqual(handler.mcp_tool_caller.timeout_seconds, 17.0)
         self.assertEqual(handler.readiness_mcp_tool_caller.timeout_seconds, 17.0)
-        self.assertEqual(handler.anysearch_rest_client.timeout_seconds, 17.0)
+        self.assertEqual(handler.search_rest_client.timeout_seconds, 17.0)
 
     def test_capability_status_actively_probes_anysearch_and_caches_success(self) -> None:
         class FakeCaller:
@@ -918,7 +925,7 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             handler = WebSearchToolHandler(
                 config_base_dir=temp_dir,
                 mcp_tool_caller=FailingCaller(),
-                anysearch_rest_client=rest,
+                search_rest_client=rest,
                 readiness_probe_in_background=False,
             )
 
@@ -1027,21 +1034,17 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             self.assertEqual(search_result.state_updates["web_search_status"], "ok")
             self.assertEqual(caller.calls, ["extract", "search"])
 
-    def test_prompt_instruction_searches_current_public_facts_without_explicit_search_word(self) -> None:
+    def test_tool_spec_searches_current_public_facts_without_explicit_search_word(self) -> None:
         handler = WebSearchToolHandler(config_base_dir="unused", mcp_tool_caller=object())
 
-        instruction = handler.build_prompt_instruction()
+        spec = handler.tool_spec()
+        schema = spec.input_schema
 
-        self.assertIn("current, online, volatile", instruction)
-        self.assertIn("even if the user did not explicitly say search", instruction)
-        self.assertIn("batch_search", instruction)
-        self.assertIn("time ranges", instruction)
-        self.assertIn("cross-source verification", instruction)
-        self.assertIn('{"type":"web_search"}', instruction)
-        schema = json.loads(instruction.split("业务参数完整 JSON Schema：", 1)[1])
-        self.assertIn("batch_search", schema["properties"]["action"]["enum"])
+        self.assertIn("current, changeable or needs verification", spec.description)
+        self.assertIn("batch_search", spec.description)
+        self.assertIn("Vary sources before claiming broad coverage", spec.description)
         self.assertEqual(schema["properties"]["action"]["enum"], ["search", "batch_search", "extract", "get_sub_domains"])
-        self.assertNotIn("不确定是否需要实时信息，先自然询问", instruction)
+        self.assertNotIn("不确定是否需要实时信息，先自然询问", spec.description)
 
     def test_time_range_search_followup_requests_broader_coverage(self) -> None:
         handler = WebSearchToolHandler(config_base_dir="unused", mcp_tool_caller=object())
@@ -1209,7 +1212,7 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             handler = WebSearchToolHandler(
                 config_base_dir=temp_dir,
                 mcp_tool_caller=object(),
-                anysearch_rest_client=FailingRestClient(),
+                search_rest_client=FailingRestClient(),
             )
             call = handler.normalize_call({"type": "web_search", "query": "今天的新闻"})
             self.assertIsNotNone(call)
@@ -1245,7 +1248,7 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             handler = WebSearchToolHandler(
                 config_base_dir=temp_dir,
                 mcp_tool_caller=object(),
-                anysearch_rest_client=rest,
+                search_rest_client=rest,
             )
             call = handler.normalize_call({"type": "web_search", "query": "国内财经新闻", "max_results": 3})
             assert call is not None
@@ -1301,7 +1304,7 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             handler = WebSearchToolHandler(
                 config_base_dir=temp_dir,
                 mcp_tool_caller=caller,
-                anysearch_rest_client=rest,
+                search_rest_client=rest,
                 readiness_probe_in_background=False,
             )
             call = handler.normalize_call({"type": "web_search", "query": "今天新闻", "max_results": 2})
@@ -1383,9 +1386,9 @@ class WebSearchToolHandlerTests(unittest.TestCase):
             )
 
             with (
-                patch("companion_v01.tool_runtime.config.QQ_WEB_SEARCH_PROFILE_USER_ID", ""),
+                patch('config.QQ_WEB_SEARCH_PROFILE_USER_ID', ""),
                 patch(
-                    "companion_v01.tool_runtime.config.WEB_OWNER_PROFILE_USER_ID",
+                    'config.WEB_OWNER_PROFILE_USER_ID',
                     "master",
                 ),
             ):
@@ -1408,14 +1411,14 @@ class OpenBrowserToolHandlerTests(unittest.TestCase):
             client_mode="desktop_pet",
         )
 
-    def test_prompt_instruction_distinguishes_user_visible_open_from_page_read(self) -> None:
+    def test_tool_spec_distinguishes_user_visible_open_from_page_read(self) -> None:
         handler = OpenBrowserToolHandler()
-        instruction = handler.build_prompt_instruction()
+        spec = handler.tool_spec()
 
-        self.assertEqual(handler.tool_spec().capability_id, "open_browser")
-        self.assertIn("用户明确要求", instruction)
-        self.assertIn('"required": ["url"]', instruction)
-        self.assertIn("不读取页面", instruction)
+        self.assertEqual(spec.capability_id, "open_browser")
+        self.assertIn("用户明确要求", spec.description)
+        self.assertEqual(spec.input_schema["required"], ["url"])
+        self.assertIn("不读取页面", spec.description)
 
     def test_browser_tools_expose_browser_control_metadata(self) -> None:
         open_metadata = OpenBrowserToolHandler().tool_metadata()
@@ -1474,8 +1477,12 @@ class OpenMusicSearchToolHandlerTests(unittest.TestCase):
 
     def _handler(self, *, status="succeeded", reason="", dispatch_hook=None):
         from types import SimpleNamespace
-        from companion_v01.capability_registry import OPEN_BROWSER_TOOL_SPEC
-        from companion_v01.executor_broker import BrokerExecutionResult, ExecutionReceipt, ExecutorBroker
+        from companion_v01.tools.definitions.browser import OPEN_BROWSER_TOOL_SPEC
+        from companion_v01.execution.broker.contracts import (
+            BrokerExecutionResult,
+            ExecutionReceipt,
+        )
+        from companion_v01.execution.broker.service import ExecutorBroker
 
         receipt = ExecutionReceipt(
             instance_id="music-test", tool_id="open_browser", offer_id="browser-offer",
@@ -1497,13 +1504,12 @@ class OpenMusicSearchToolHandlerTests(unittest.TestCase):
         )
         return OpenMusicSearchToolHandler(offer_source=source, executor_broker=ExecutorBroker(source)), dispatched
 
-    def test_prompt_instruction_frames_search_as_not_playback(self) -> None:
-        instruction = OpenMusicSearchToolHandler().build_prompt_instruction()
+    def test_tool_spec_frames_search_as_not_playback(self) -> None:
+        spec = OpenMusicSearchToolHandler().tool_spec()
 
-        self.assertIn("点歌", instruction)
-        self.assertIn("公开音乐平台搜索页", instruction)
-        self.assertIn("不会自动点击播放", instruction)
-        self.assertIn("不要声称歌曲已经开始播放", instruction)
+        self.assertIn("public music platform search page", spec.description)
+        self.assertIn("Does not auto-play", spec.description)
+        self.assertEqual(spec.input_schema["properties"]["platform"]["enum"][0], "qq_music")
 
     def test_normalize_call_builds_safe_song_search_request(self) -> None:
         handler = OpenMusicSearchToolHandler()
@@ -1560,9 +1566,9 @@ class OpenMusicSearchToolHandlerTests(unittest.TestCase):
         self.assertIn("尚未确认页面加载或歌曲播放", result.followup_context)
 
     def test_browser_failure_unknown_and_offline_remain_errors_in_outer_tool_result(self) -> None:
-        from companion_v01.executor_broker import ServerLocalBrokerResult
-        from companion_v01.tool_invocation import ToolInvocation
-        from companion_v01.tool_orchestration.results import server_local_broker_result
+        from companion_v01.execution.broker.contracts import ServerLocalBrokerResult
+        from companion_v01.tools.protocol.invocation import ToolInvocation
+        from companion_v01.tools.results.envelopes import server_local_broker_result
 
         for status, reason in [("failed", "os_open_failed"), ("execution_unknown", "result_timeout"),
                                ("unavailable_before_dispatch", "satellite_offline")]:
@@ -1666,7 +1672,7 @@ class BrowserPageToolHandlerTests(unittest.TestCase):
         enum_actions = list(spec.input_schema["properties"]["action"]["enum"])
         # The canonical ToolSpec (native schema authority) must expose exactly
         # the actions the handler actually accepts, and nothing else.
-        from companion_v01.personal_browser_contract import ACTIONS
+        from companion_v01.browser.personal.contracts import ACTIONS
         self.assertEqual(set(enum_actions), set(handler.ALLOWED_ACTIONS) | set(ACTIONS))
         minimal_calls = {
             "navigate": {"type": "browser_page", "action": "navigate", "url": "https://example.com"},
@@ -1694,25 +1700,22 @@ class BrowserPageToolHandlerTests(unittest.TestCase):
                 assert normalized is not None
                 self.assertEqual(normalized["action"], action)
 
-    def test_prompt_instruction_distinguishes_managed_read_from_user_visible_open(self) -> None:
-        instruction = BrowserPageToolHandler(browser_runner=object()).build_prompt_instruction()
+    def test_tool_spec_distinguishes_managed_read_from_user_visible_open(self) -> None:
+        spec = BrowserPageToolHandler(browser_runner=object()).tool_spec()
+        schema_text = json.dumps(spec.input_schema, ensure_ascii=False)
 
-        self.assertIn("可见托管浏览器窗口", instruction)
-        self.assertIn("不会接管用户手动打开的 Edge/Chrome 标签页", instruction)
-        self.assertIn('"open_for_user":true', instruction)
-        self.assertIn("使用 open_browser", instruction)
-        self.assertIn("自己读取、总结、核对页面正文", instruction)
-        self.assertIn("才使用 browser_page", instruction)
-        self.assertIn("snapshot", instruction)
-        self.assertIn("screenshot", instruction)
-        self.assertIn("send_file", instruction)
-        self.assertIn("ref", instruction)
-        self.assertIn("candidate_index", instruction)
-        self.assertIn("不要每完成一步就询问用户", instruction)
-        self.assertIn("accessibility snapshot", instruction)
-        self.assertIn("scroll", instruction)
-        self.assertIn("elements", instruction)
-        self.assertIn("不要声称已经点击或输入", instruction)
+        self.assertIn("Operate an Akane-managed browser", spec.description)
+        self.assertIn("personal Chrome", spec.description)
+        self.assertIn("Private URLs require host network scope", spec.description)
+        self.assertIn("session_source", schema_text)
+        self.assertIn("open_for_user", schema_text)
+        self.assertIn("snapshot", schema_text)
+        self.assertIn("screenshot", schema_text)
+        self.assertIn("ref", schema_text)
+        self.assertIn("candidate_index", schema_text)
+        self.assertIn("accessibility snapshot", schema_text)
+        self.assertIn("scroll", schema_text)
+        self.assertIn("elements", schema_text)
 
     def test_normalize_call_accepts_public_url_and_bounds_text_size(self) -> None:
         handler = BrowserPageToolHandler(browser_runner=object())
@@ -1819,7 +1822,7 @@ class BrowserPageToolHandlerTests(unittest.TestCase):
         self.assertIsNone(handler.normalize_call({"type": "browser_page", "action": "click", "ref": "bad-ref"}))
 
     def test_normalize_call_rejects_private_and_secret_bearing_targets(self) -> None:
-        handler = BrowserPageToolHandler(browser_runner=object())
+        handler = BrowserPageToolHandler(browser_runner=object(), allow_private_network_urls=False)
 
         for url in (
             "http://127.0.0.1:9999/health",
@@ -1854,7 +1857,6 @@ class BrowserPageToolHandlerTests(unittest.TestCase):
                 {"type": "browser_page", "action": "navigate", "url": "http://127.0.0.1:8188/?token=secret"}
             )
         )
-        self.assertIn("本机 ComfyUI", handler.build_prompt_instruction())
 
     def test_execute_returns_bounded_page_excerpt_without_streaming_body_text(self) -> None:
         class FakeRunner:
@@ -2021,7 +2023,8 @@ class BrowserPageToolHandlerTests(unittest.TestCase):
         self.assertEqual(result.stream_events[0]["actionId"], "browser_page.click")
         self.assertEqual(result.stream_events[0]["risk"], "high")
         self.assertEqual(result.state_updates["browser_control_status"], "approval_required")
-        self.assertIn("不要声称已经点击、输入或按键", result.followup_context)
+        self.assertIn("尚未执行", result.followup_context)
+        self.assertIn("能力审批", result.followup_context)
 
     def test_execute_control_action_runs_when_profile_policy_is_trusted_auto_allow(self) -> None:
         class FakeRunner:

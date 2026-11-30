@@ -10,7 +10,19 @@ function conversationTarget(input, init) {
   const prefix = scoped?.[1] || "";
   const path = scoped?.[2] || url.pathname;
   const method = String(init?.method || "GET").toUpperCase();
-  const conversation = method === "WEBSOCKET" && path === "/voice/realtime" || method === "POST" && [
+  const workbench = method === "GET" && (/^\/workbench\/(sessions|events|state|history|diff|projects|goal|questions|branches|model|skills)$/.test(path) ||
+    /^\/workbench\/memory\/(conversations|cards|card|sources)$/.test(path) ||
+    /^\/workbench\/collaboration\/(participants|rooms|p2p\/threads|p2p\/messages)$/.test(path) ||
+    /^\/workbench\/collaboration\/rooms\/[^/]+(?:\/(messages|wakes))?$/.test(path) ||
+    /^\/workbench\/collaboration\/rooms\/[^/]+\/resources\/[^/]+\/content$/.test(path) ||
+    /^\/workbench\/collaboration\/p2p\/messages\/[^/]+$/.test(path) ||
+    /^\/workbench\/(content|activity)\/\d+$/.test(path) || /^\/workbench\/resources\/[^/]+(?:\/content)?$/.test(path)) ||
+    method === "POST" && (/^\/workbench\/(bootstrap|sessions|messages|stop|continue|attachments|projects|goal|questions\/answer|branches|model|model\/options)$/.test(path) ||
+    /^\/workbench\/sessions\/[^/]+\/action$/.test(path) ||
+    /^\/workbench\/collaboration\/rooms$/.test(path) ||
+    /^\/workbench\/collaboration\/rooms\/[^/]+\/(action|members|messages|wake)$/.test(path) ||
+    /^\/workbench\/collaboration\/rooms\/[^/]+\/members\/[^/]+\/remove$/.test(path));
+  const conversation = workbench || method === "WEBSOCKET" && path === "/voice/realtime" || method === "POST" && [
     "/think", "/think_once", "/think/steer", "/think/stop", "/think/presence",
     "/desktop-pet/care/snapshot", "/desktop-pet/care/action",
     "/desktop-pet/workspace/action", "/desktop-pet/workspace/import-file",
@@ -24,6 +36,10 @@ function conversationTarget(input, init) {
 }
 
 /** Native admin transport issues a scoped credential; chat remains an ordinary streaming fetch. */
+export function isDesktopConversationRequest(input, init) {
+  return conversationTarget(input, init) !== null;
+}
+
 export function createDesktopConversationFetch({ fetch, invoke, now = Date.now }) {
   const sessions = new Map();
 

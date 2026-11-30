@@ -16,18 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import config  # noqa: E402
-from companion_v01.tool_decision_eval import (  # noqa: E402
-    DEFAULT_MEMORY_EVAL_CASES,
-    DEFAULT_READ_TIER_EVAL_CASES,
-    DEFAULT_WEB_SEARCH_EVAL_CASES,
-    LiveLLMToolDecisionResponseProvider,
-    build_dry_run_eval_engine,
-    build_dry_run_memory_eval_engine,
-    build_dry_run_web_search_eval_engine,
-    run_tool_decision_eval,
-    scripted_tool_decision_response_provider,
-    summarize_tool_decision_eval_results,
-)
+from companion_v01.tools.protocol.evaluation import DEFAULT_MEMORY_EVAL_CASES, DEFAULT_READ_TIER_EVAL_CASES, DEFAULT_WEB_SEARCH_EVAL_CASES, LiveLLMToolDecisionResponseProvider, build_dry_run_eval_engine, build_dry_run_memory_eval_engine, build_dry_run_web_search_eval_engine, run_tool_decision_eval, scripted_tool_decision_response_provider, summarize_tool_decision_eval_results
 
 from run_native_web_search_smoke import (  # noqa: E402
     default_message_for_toolset,
@@ -214,7 +203,7 @@ def run_eval_summary(*, live_llm: bool, limit: int, toolset: str = "web_search")
         cases=cases,
         engine=engine,
         response_provider=provider,
-        modes=("legacy", "native"),
+        modes=("native",),
         execute_tools=(not live_llm),
     )
     return summarize_tool_decision_eval_results(results)
@@ -224,21 +213,17 @@ def gate_eval_summary(summary: dict[str, Any]) -> dict[str, Any]:
     failures: list[str] = []
     modes = summary.get("modes") if isinstance(summary.get("modes"), dict) else {}
     native = modes.get("native") if isinstance(modes.get("native"), dict) else {}
-    legacy = modes.get("legacy") if isinstance(modes.get("legacy"), dict) else {}
     if not native:
         failures.append("missing_native_mode")
-    if not legacy:
-        failures.append("missing_legacy_mode")
     if int(native.get("provider_unsupported_count", 0) or 0) != 0:
         failures.append("native_provider_unsupported")
     if int(native.get("native_degraded_count", 0) or 0) != 0:
         failures.append("native_degraded")
     native_expectation = float(native.get("eligible_expectation_match_rate", 0.0) or 0.0)
-    legacy_expectation = float(legacy.get("eligible_expectation_match_rate", 0.0) or 0.0)
-    if native_expectation < legacy_expectation:
-        failures.append("native_expectation_below_legacy")
-    if int(native.get("fallback_hit_count", 0) or 0) > int(legacy.get("fallback_hit_count", 0) or 0):
-        failures.append("native_fallback_above_legacy")
+    if native_expectation < 0.95:
+        failures.append("native_expectation_below_0_95")
+    if int(native.get("fallback_hit_count", 0) or 0) != 0:
+        failures.append("native_fallback_hit")
     if float(native.get("validation_success_rate", 0.0) or 0.0) < 0.95:
         failures.append("native_validation_below_0_95")
     return {"status": "pass" if not failures else "fail", "failures": failures}

@@ -14,9 +14,9 @@
 pwsh -File .\start_akane_local_qq_test.ps1 -OpenQQSetup
 ```
 
-也可双击 `start_akane_local_qq_test.bat`；该入口默认打开接入页，失败时保留报错窗口。
-它不同于 `start_akane_local_test.bat`：后者使用 `11999` 端口且关闭 QQ，供不接 QQ 的本地桌宠测试。
-两个入口都不连接云端 Bot，但已配置的远程模型服务仍需要联网。
+也可双击 `start_akane_local_qq_test.bat`；无参数时它转发公共入口并使用保存的 active profile。当前保存为 `local-qq-test` 时，就会重启这份本地 QQ 的后端、桌宠和设备执行器。已运行的健康后端也会等待对话结束并收尾后替换，不再只唤起旧窗口；失败会保留报错窗口。显式运行上面的 PowerShell 命令才会强制选择本地 QQ 档并打开接入页。
+
+`start_akane_local_test.ps1` 使用 `11999` 端口且关闭 QQ，供不接 QQ 的本地桌宠测试。各旧 BAT 无参数双击均遵循公共入口保存的档案，不能只按文件名判断实例。已配置的远程模型服务仍需要联网。
 
 默认本地测试配置的后端端口为 `12001`，OneBot 为 `3003`。
 没有绑定本地 QQ 启动配置的桌宠会明确提示缺少配置，不猜测账号或使用云端密钥。
@@ -37,7 +37,7 @@ pwsh -File .\start_akane_local_qq_test.ps1 -OpenQQSetup
 
 ### 目录归属：先认实例，再找角色
 
-`start_akane_local_qq_test.bat` 对应 `local-qq-test`，默认资料根为
+显式本地 QQ 配置 `start_akane_local_qq_test.ps1` 对应 `local-qq-test`，默认资料根为
 `%LOCALAPPDATA%\Akane\local-qq-test-runtime`。启动输出会列出本次实际角色库；
 如果传了 `-DataRoot`，以输出为准。角色工坊「打开角色包目录」打开的也是这个实例的目录。
 

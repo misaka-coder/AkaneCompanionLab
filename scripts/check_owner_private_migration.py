@@ -16,11 +16,11 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from companion_v01.care_runtime import CareRuntimeStore
-from companion_v01.care_state_migration import ACCOUNT_FIELDS, RELATION_FIELDS, migrate_care_state
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.owner_private_session import OwnerPrivateSessionPolicy
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
+from companion_v01.care.runtime import CareRuntimeStore
+from companion_v01.care.migrations import ACCOUNT_FIELDS, RELATION_FIELDS, migrate_care_state
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.conversation.private.scope import OwnerPrivateSessionPolicy
+from companion_v01.conversation.references import ConversationReferenceAuthority
 from companion_v01.store import MemoryStore
 
 
@@ -77,7 +77,7 @@ def verify(source: Path, destination: Path) -> dict:
     manager = MemcoreManager(backend="memcore", storage_path=destination / "memcore_v01.db",
         visible_scope="conversation", enable_flavor=True, shadow_compare=False,
         llm=object(), embedding_provider=NoNetworkEmbedding())
-    refs = PluginConversationReferenceAuthority(destination / "verification.key", instance_id="isolated-check")
+    refs = ConversationReferenceAuthority(destination / "verification.key", instance_id="isolated-check")
     policy = OwnerPrivateSessionPolicy(enabled=True, master_qq="1", references=refs, manager=manager, store=host)
     verified_roles = 0
     try:

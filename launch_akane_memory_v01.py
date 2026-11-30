@@ -126,4 +126,5 @@ if __name__ == "__main__":
         for ip in _collect_ipv4_candidates():
             logger.info("LAN backend health: http://%s:%s/health", ip, port)
 
-    uvicorn.run("companion_v01.app:app", host=host, port=port, reload=False)
+    loop = "companion_v01.host.windows_event_loop:new_event_loop" if sys.platform == "win32" else "auto"
+    uvicorn.run("companion_v01.app:app", host=host, port=port, reload=False, loop=loop)

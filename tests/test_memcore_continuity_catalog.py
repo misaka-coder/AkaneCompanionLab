@@ -2,12 +2,12 @@
 
 import json
 import unittest
-from dataclasses import replace
 
 from memcore import EntryOrigin, TurnRole, TimelineEntryInput
 
-from companion_v01.tool_handlers.memory import BrowseMemoryToolHandler, ReadMemoryTimelineToolHandler
+from companion_v01.tools.handlers.memory import BrowseMemoryToolHandler, ReadMemoryTimelineToolHandler
 from tests import test_memcore_sources_batch as source_fixture
+from tests.memcore_historical_projection_fixture import seed_historical_settlement
 
 
 class MemcoreContinuityCatalogSmokeTests(unittest.TestCase):
@@ -125,11 +125,10 @@ class MemcoreContinuityCatalogSmokeTests(unittest.TestCase):
         self.assertEqual("\n".join(pages).count("one-raw-0 的原话"), 1)
         self.assertEqual("\n".join(pages).count("one-raw-1 的原话"), 1)
 
-    def test_terminal_compression_readback_preserves_foreign_card_provenance(self):
+    def test_historical_card_readback_preserves_foreign_card_provenance(self):
         self.seed("one")
         found = self.catalog()
         card = self.metadata(found)["cards"][0]
-        self.manager._memory_config = replace(self.manager._memory_config, operation_projection_policy="compact_after_terminal")
         local = self.manager._get_system(profile_user_id="qq_group_shared_100", session_id="qq_group_shared_100", character_pack_id="char-a")
         turn = local.begin_turn(stimuli=[TimelineEntryInput(kind="message.user", origin=EntryOrigin.USER,
             turn_role=TurnRole.STIMULUS, semantic_text="看看群 B 的目录", timestamp=100)])
@@ -140,10 +139,14 @@ class MemcoreContinuityCatalogSmokeTests(unittest.TestCase):
             provider_output_raw="已找到", timestamp=104, provider_profile="openai_chat",
             provider_projection={"role": "assistant", "content": "已找到"})
         self.assertTrue(completed.completed)
+        seed_historical_settlement(local, turn_id=turn.turn_id)
         wire = local.build_context_projection(provider_profile="openai_chat").payloads
-        self.assertTrue(any("[compact_reloadable]" in str(item.get("content")) for item in wire))
+        reload_sid = exchange["tool_result"]["source_id"]
+        trace = next(item["content"] for item in wire if item.get("tool_call_id") == "catalog-call")
+        self.assertIn("[compact_reloadable]", trace)
+        self.assertIn(f"source_id: {reload_sid}", trace)
         self.assertFalse(any(found.followup_context in str(item.get("content")) for item in wire))
-        reload_result = self.execute(memory_id=exchange["tool_result"]["source_id"], view="content")
+        reload_result = self.execute(memory_id=reload_sid, view="content")
         self.origin.request_context["_host_visible_tool_history"] = [{"role": "tool", "content": reload_result.followup_context}]
         opened = self.execute(memory_id=card["memory_id"], view="sources")
         self.assertEqual(self.metadata(opened)["conversation"], "group:200")
@@ -157,3 +160,63 @@ class MemcoreContinuityCatalogSmokeTests(unittest.TestCase):
         rejected_quote = self.execute(memory_id=card["memory_id"], view="sources")
         self.assertEqual(self.metadata(rejected_quote)["conversation"], "group:100")
         local.abort_turn(quote.turn_id, reason="isolated test complete")
+
+    def test_catalog_hint_exposed_on_browse_and_single_or_batch_card_views(self):
+        for idx, (sid, title, hint) in enumerate(
+            (
+                ("hint-card-1", "周末烘焙计划", "记录了抹茶曲奇的配料比例与烤箱温度"),
+                ("hint-card-2", "音频插件排障", "记录了 20 步 Irodori 实测与热切换结果"),
+            ),
+            start=1,
+        ):
+            raw_id = f"{sid}-raw"
+            self.system.store.add_message(
+                namespace=self.system.namespace,
+                source_id=raw_id,
+                role="user",
+                content=f"{title} 讨论原话",
+                timestamp=200 + idx,
+            )
+            self.system.store.add_summary(
+                namespace=self.system.namespace,
+                record={
+                    "summary_id": sid,
+                    "diary_summary": f"{title} 完整正文摘要",
+                    "memory_title": title,
+                    "catalog_hint": hint,
+                    "source_ids": [raw_id],
+                    "timestamp": 200 + idx,
+                },
+            )
+            self.system.store.mark_messages_summarized([raw_id], sid)
+
+        handler = BrowseMemoryToolHandler(timeline_service=self.service, read_policy_provider=lambda: self.policy)
+        browsed = handler.execute(
+            call={"type": "browse_memory", "conversation": "group:200", "keywords": ["讨论原话"]},
+            context=self.origin,
+        )
+        cards_by_id = {card["memory_id"]: card for card in self.metadata(browsed)["cards"]}
+        self.assertEqual(cards_by_id["hint-card-1"]["memory_title"], "周末烘焙计划")
+        self.assertEqual(cards_by_id["hint-card-1"]["catalog_hint"], "记录了抹茶曲奇的配料比例与烤箱温度")
+        self.assertEqual(cards_by_id["hint-card-2"]["catalog_hint"], "记录了 20 步 Irodori 实测与热切换结果")
+
+        single_card = self.execute(memory_id="hint-card-1", view="card", conversation="group:200")
+        single_payload = self.metadata(single_card)
+        self.assertEqual(single_payload["result"]["memory_title"], "周末烘焙计划")
+        self.assertEqual(single_payload["result"]["catalog_hint"], "记录了抹茶曲奇的配料比例与烤箱温度")
+
+        batch_card = self.execute(
+            memory_ids=["hint-card-1", "hint-card-2"], view="card", conversation="group:200"
+        )
+        batch_items = self.metadata(batch_card)["result"]["items"]
+        self.assertEqual([item["memory_id"] for item in batch_items], ["hint-card-1", "hint-card-2"])
+        self.assertEqual(batch_items[0]["result"]["catalog_hint"], "记录了抹茶曲奇的配料比例与烤箱温度")
+        self.assertEqual(batch_items[1]["result"]["catalog_hint"], "记录了 20 步 Irodori 实测与热切换结果")
+
+        opened_content = self.execute(memory_id="hint-card-1", view="content", conversation="group:200")
+        content_card = self.metadata(opened_content)["result"]["card"]
+        self.assertNotIn("catalog_hint", content_card)
+        opened_diag = self.execute(
+            memory_id="hint-card-1", view="content", conversation="group:200", include_diagnostics=True
+        )
+        self.assertEqual(self.metadata(opened_diag)["result"]["card"]["catalog_hint"], "记录了抹茶曲奇的配料比例与烤箱温度")

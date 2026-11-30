@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Request, WebSocket
 from fastapi.responses import JSONResponse
 
-from ..desktop_satellite import DesktopSatelliteService
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
 
 
 def build_satellite_router(

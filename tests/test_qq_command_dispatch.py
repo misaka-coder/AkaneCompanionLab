@@ -9,12 +9,17 @@ from unittest.mock import MagicMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.care_runtime import CareModulePort
+from companion_v01.care.runtime import CareModulePort
 from companion_v01.channels.qq.commands.parser import resolve_qq_command
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.plugin_api import PluginQQCommandResult
+from akane_plugin import PluginQQCommandResult
 from companion_v01.routes.qq import build_qq_router
+from companion_v01.configuration.models.service import ModelServiceConfiguration
+from companion_v01.configuration.models.storage import ModelServiceConfigStore
+from companion_v01.configuration.models.parsing import settings_from_mapping
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.model_runtime.runtime import LLMRuntime
 from tests.test_qq_gateway import fake_outfit_manifest
 
 
@@ -67,13 +72,30 @@ class QQCommandDispatchTests(unittest.TestCase):
             }
 
         self.engine.process_turn_stream = fake_turn_stream
+        self.model_store = ModelServiceConfigStore(self.root / "model_service.json")
+        self.model_store.save(settings_from_mapping({"providerId": "openai_compatible", "protocol": "openai",
+            "baseUrl": "https://first.example/v1", "apiKey": "first-fixture-key", "chatModel": "first-model"}))
+        self.model_config = SimpleNamespace(QQ_BRIDGE_ENABLED=True, MASTER_QQ="10002", DATA_DIR=str(self.root))
+        self.model_reloads = []
+        self.enterContext(patch("companion_v01.model_runtime.runtime.build_llm_client",
+            side_effect=lambda **kwargs: SimpleNamespace(_akane_protocol=kwargs["protocol"], base_url=kwargs["base_url"])))
+        self.engine.settings = BotSettingsView().with_model_service(self.model_store.load())
+        self.engine.llm = LLMRuntime(settings=self.engine.settings, log_dir=self.root / "logs")
+        def reload_models(settings):
+            self.model_reloads.append(settings)
+            self.engine.settings = BotSettingsView().with_model_service(settings)
+            self.engine.llm.reload_from_config(settings=self.engine.settings)
+            return {"status": "reloaded"}
+        self.model_service = ModelServiceConfiguration(store=self.model_store, config_module=self.model_config,
+                                                       reload_model_services=reload_models)
 
         app = FastAPI()
         self.logs = []
         app.include_router(
             build_qq_router(
                 engine=self.engine,
-                config_module=SimpleNamespace(QQ_BRIDGE_ENABLED=True, MASTER_QQ="10002", DATA_DIR=str(self.root)),
+                config_module=self.model_config,
+                model_service_configuration=self.model_service,
                 qq_gateway=self.gateway,
                 runtime_metrics=SimpleNamespace(observe_request=lambda *_args, **_kwargs: None),
                 logger=SimpleNamespace(exception=lambda *_args, **_kwargs: None),
@@ -128,6 +150,95 @@ class QQCommandDispatchTests(unittest.TestCase):
             for segment in message.get("message", ())
             if segment["type"] == "text"
         )
+
+    def test_model_list_error_masks_active_route_key_and_unrelated_credentials(self) -> None:
+        route_key = "xy"
+        # A configured model is a legitimate fallback and hides the list error.
+        self.engine.settings = BotSettingsView().with_model_service(settings_from_mapping({
+            "providerId": "openai_compatible", "protocol": "openai",
+            "baseUrl": "https://active.example/v1", "apiKey": route_key, "chatModel": "",
+        }, require_model=False))
+        self.engine.llm.reload_from_config(settings=self.engine.settings)
+        before_store = self.model_store.path.read_bytes()
+        before_preferences = dict(self.gateway.chat_model_overrides)
+        generic_secret = "unrelated-fixture-token"
+        error = RuntimeError(f"upstream status=401; echo {route_key}; Authorization: Bearer {generic_secret}")
+        with patch("companion_v01.channels.qq.commands.handler.probe_model_ids", side_effect=error) as probe:
+            for command in ("/模型 列表", "/模型 1"):
+                with self.subTest(command=command):
+                    result = self._post(command)
+                    self.assertEqual(result["reason"], "qq_chat_model_command")
+                    self.assertFalse(result["command_ok"])
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(probe.call_args.args[0].api_key, route_key)
+            self.assertEqual(probe.call_args.args[0].base_url, "https://active.example/v1")
+        text = self._text()
+        self.assertIn("status=401", text)
+        self.assertIn("redacted", text)
+        self.assertNotIn(route_key, text)
+        self.assertNotIn(generic_secret, text)
+        self.assertEqual(self.model_store.path.read_bytes(), before_store)
+        self.assertEqual(self.gateway.chat_model_overrides, before_preferences)
+        self.assertEqual(self.turns_called, [])
+        self.assertNotIn(generic_secret, str(self.logs))
+        self.assertEqual(self.model_reloads, [])
+
+    def test_model_query_and_switch_describe_actual_chat_and_shared_vision_routes(self):
+        self.gateway.set_session_chat_model_override("master", "session-model")
+        self.engine.settings = BotSettingsView(chat_model_name="stale-settings-model")
+        result = self._post("/模型")
+        self.assertEqual(result["chat_model"], "session-model")
+        text = self._text()
+        self.assertIn("默认：first-model", text)
+        self.assertIn("识图：session-model（随本会话模型", text)
+        self.assertIn("聊天协议：openai", text)
+        self.assertNotIn("stale-settings-model", text)
+        self.sent.clear()
+        with patch("companion_v01.channels.qq.commands.handler.probe_model_ids", return_value=["first-model", "new-model"]):
+            self._post("/模型 new-model")
+        self.assertIn("识图：new-model（随本会话模型", self._text())
+        self.sent.clear()
+        self._post("/模型 默认")
+        self.assertIn("识图：first-model（随本会话模型", self._text())
+
+    def test_model_switch_and_default_sync_vision_without_rewriting_its_configuration(self):
+        from tests.test_multimodal_routing import _runtime
+        self.engine.llm = _runtime(chat_model_name="chat", vision_model_name="vision", standalone_vision=True)
+        runtime = self.engine.llm
+        original_vision, original_settings = runtime.vision, runtime.settings
+        before_store = self.model_store.path.read_bytes()
+        with patch("companion_v01.channels.qq.commands.handler.probe_model_ids", return_value=["chat", "switched-chat"]):
+            result = self._post("/模型 switched-chat")
+        self.assertTrue(result["command_ok"])
+        self.assertIn("聊天与视觉模型切换为：switched-chat", self._text())
+        self.assertIn("识图：switched-chat（随本会话模型", self._text())
+        override = self.gateway.resolve_chat_model_override("master")
+        for has_images in (False, True):
+            target = runtime.resolve_turn_execution_target(has_real_images=has_images, chat_model_override=override)
+            self.assertEqual(target.model, "switched-chat")
+            self.assertIs(target.bundle.client, runtime.chat.client)
+        self.assertIs(runtime.vision, original_vision)
+        self.assertIs(runtime.settings, original_settings)
+        self.assertEqual(self.model_store.path.read_bytes(), before_store)
+        reloaded = NapCatQQGateway(state_path=self.root / "qq-state.json")
+        self.assertEqual(reloaded.resolve_chat_model_override("master"), override)
+        self.sent.clear()
+        self._post("/模型")
+        self.assertIn("识图：switched-chat（随本会话模型", self._text())
+        self.sent.clear()
+        self._post("/模型 默认")
+        self.assertIn("识图：vision（独立视觉配置", self._text())
+        self.assertEqual(self.gateway.resolve_chat_model_override("master"), "")
+        self.assertIs(runtime.resolve_turn_execution_target(has_real_images=True).bundle, original_vision)
+        self.assertEqual(self.model_reloads, [])
+
+    def test_model_query_keeps_disabled_vision_explicit_with_session_override(self):
+        from tests.test_multimodal_routing import _runtime
+        self.gateway.set_session_chat_model_override("master", "switched-chat")
+        self.sent.clear()
+        self.engine.llm = _runtime(vision_enabled=False)
+        self._post("／模型")
+        self.assertIn("识图：已关闭", self._text())
 
     def test_outfit_switch_and_reset_enters_model_turn_without_unknown_command(self) -> None:
         self.gateway.set_session_character_pack_id("master", "reimu")
@@ -261,6 +372,92 @@ class QQCommandDispatchTests(unittest.TestCase):
         # In this test client, falling through without local error returns the turn outcome
         self.assertNotEqual(result.get("command_status"), "unknown_command")
         self.assertNotIn("未识别这条指令", self._text())
+
+    def _save_model_preset(self, name="常用中转"):
+        return self.model_service.presets.save(preset_id="", name=name, settings=settings_from_mapping({
+            "providerId": "openai_compatible", "baseUrl": "https://second.example/v1", "protocol": "responses",
+            "apiKey": "second-fixture-key", "chatModel": "second-model", "chatReasoningEffort": "high",
+        }))
+
+    def test_preset_command_lists_and_switches_shared_configuration_without_a_model_turn(self) -> None:
+        self._save_model_preset()
+        self.engine.memcore_manager = SimpleNamespace(set_compaction_chat_model_override=MagicMock())
+        session_id, profile_user_id = self.gateway.resolve_identity(user_id=10002, group_id=0)
+        self.assertEqual(self._post("/预设")["command_status"], "current")
+        listed = self._post("/预设 列表")
+        self.assertEqual(listed["command_status"], "listed")
+        self.assertIn("1. 常用中转", self._text())
+        self.gateway.set_session_chat_model_override(session_id, "old-model")
+        for selector in ("常用中转", "1"):
+            result = self._post("/预设 " + selector)
+            self.assertTrue(result["command_ok"], result)
+            self.assertEqual(result["command_status"], "switched")
+            self.assertEqual(self.model_store.load().api_key, "second-fixture-key")
+            self.assertEqual(self.engine.settings.chat_model_name, "second-model")
+        self.assertEqual(self.gateway.resolve_chat_model_override(session_id), "")
+        self.engine.memcore_manager.set_compaction_chat_model_override.assert_called_with(
+            profile_user_id=profile_user_id, session_id=session_id,
+            character_pack_id=self.gateway.resolve_character_pack_id(session_id), chat_model_override="",
+        )
+        self.assertEqual(self.engine.memcore_manager.set_compaction_chat_model_override.call_count, 2)
+        self.assertEqual(len(self.model_reloads), 2)
+        self.assertIn("全部群聊和桌宠", self._text())
+        self.assertNotIn("second-fixture-key", self._text())
+        self.assertNotIn("https://second.example", self._text())
+        self.assertEqual(self.turns_called, [])
+
+    def test_preset_list_and_index_follow_the_same_name_order_as_the_catalog(self) -> None:
+        for name, model in (("zeta", "zeta-model"), ("Alpha", "alpha-model"), ("beta", "beta-model")):
+            self.model_service.presets.save(preset_id="", name=name, settings=settings_from_mapping({
+                "providerId": "openai_compatible", "protocol": "openai",
+                "baseUrl": f"https://{name.lower()}.example/v1",
+                "apiKey": f"{name}-fixture-key", "chatModel": model,
+            }))
+        listed = self._post("/预设 列表")
+        self.assertEqual(listed["command_status"], "listed")
+        text = self._text()
+        self.assertLess(text.index("1. Alpha"), text.index("2. beta"))
+        self.assertLess(text.index("2. beta"), text.index("3. zeta"))
+        for selector, model, key in (("1", "alpha-model", "Alpha-fixture-key"), ("3", "zeta-model", "zeta-fixture-key")):
+            result = self._post("/预设 " + selector)
+            self.assertTrue(result["command_ok"], result)
+            self.assertEqual(self.engine.settings.chat_model_name, model)
+            self.assertEqual(self.model_store.load().api_key, key)
+            self.assertNotIn(key, self._text())
+        self.assertEqual(self.turns_called, [])
+
+    def test_preset_command_requires_owner_and_real_group_target(self) -> None:
+        self._save_model_preset()
+        with patch.object(self.model_service, "snapshot", side_effect=AssertionError("must authorize before reading")):
+            result = self._post("/预设 列表", user_id=10003)
+            self.assertEqual(result["command_status"], "forbidden")
+        result = self._post("/预设 1", group=True)
+        self.assertEqual(result["reason"], "group_command_requires_explicit_mention")
+        self.assertEqual(self.model_reloads, [])
+        result = self._post("/预设 1", group=True, target=True)
+        self.assertEqual(result["command_status"], "switched")
+        self.assertEqual(len(self.model_reloads), 1)
+        self.assertEqual(self.turns_called, [])
+        self.model_config.MASTER_QQ = ""
+        self.assertEqual(self._post("/预设 1")["command_status"], "forbidden")
+        self.assertEqual(len(self.model_reloads), 1)
+
+    def test_preset_command_reports_empty_unknown_ambiguous_and_reload_failures(self) -> None:
+        self._post("/预设 列表")
+        self.assertIn("还没有模型预设", self._text())
+        self._save_model_preset("同名")
+        self._save_model_preset("同名")
+        for selector, status in (("missing", "not_found"), ("99", "not_found"), ("同名", "ambiguous")):
+            self.assertEqual(self._post("/预设 " + selector)["command_status"], status)
+        self.assertFalse(self.model_reloads)
+        with patch.object(self.model_service, "reload", side_effect=RuntimeError("second-fixture-key")):
+            result = self._post("/预设 1")
+        self.assertFalse(result["command_ok"])
+        self.assertEqual(result["command_status"], "failed")
+        self.assertIn("切换未完成", self._text())
+        self.assertEqual(self.model_store.load().chat_model, "second-model")
+        self.assertNotIn("second-fixture-key", self._text())
+        self.assertEqual(self.turns_called, [])
 
 
 if __name__ == "__main__":

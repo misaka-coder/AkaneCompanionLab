@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.tool_handlers.generated_media import SendFileToolHandler
+from companion_v01.tools.handlers.generated_media import SendFileToolHandler
 from tests import test_workspace_artifact_handoff as workspace_tests
 
 
@@ -37,7 +37,8 @@ class FileDeliveryPathTests(unittest.TestCase):
                 file = events[0]["file"]
                 self.assertEqual(Path(file["absolute_path"]).read_bytes(), original)
                 self.assertIn("投递队列", result.followup_context)
-                self.assertIn("不能说", result.followup_context)
+                # 入队只代表进入客户端队列，不能当成用户已收到；文案由 912e222f 统一为这句。
+                self.assertIn("入队不代表送达", result.followup_context)
                 self.assertNotIn(str(self.project), result.followup_context)
                 gateway = NapCatQQGateway()
                 # One original event plus a duplicate stream replay, routed locally.

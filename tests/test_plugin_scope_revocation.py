@@ -12,15 +12,15 @@ from unittest.mock import AsyncMock
 
 from capcore import CapabilityResult, InvocationContext
 from akane_plugin import Plugin, PluginConnectionResult, PluginResourceResult, ToolContext
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_callbacks import GenerationHostCallbackRouter
-from companion_v01.plugin_generation_protocol import PLUGIN_GENERATION_PROTOCOL
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_resources import GeneratedFileResourceProvider
-from tests.test_plugin_host import FakeEntryPoint
-from tests.test_plugin_resources import services, add_attachment
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.callbacks.router import GenerationHostCallbackRouter
+from companion_v01.plugins.process.protocol import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.resources import GeneratedFileResourceProvider
+from tests.support.plugin_host import FakeEntryPoint
+from tests.support.plugin_resources import services, add_attachment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -194,7 +194,7 @@ class ScopeRevocationTests(unittest.IsolatedAsyncioTestCase):
                 from dataclasses import replace
                 from pathlib import Path
                 from akane_plugin import Plugin, ToolContext
-                from companion_v01.plugin_resources import current_resource_invocation
+                from companion_v01.plugins.host_services.resources import current_resource_invocation
                 plugin = Plugin("test.revocation", permissions=("capability.invoke", "resource.read"))
                 @plugin.tool
                 async def run(target: str, marker: str, ctx: ToolContext) -> dict[str, str]:

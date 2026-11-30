@@ -139,6 +139,7 @@ class QQFollowupRuntime:
             pending_image_ids = _qq_pending_image_attachment_ids(attachments_registered, wait_result)
             kinds_by_id = wait_result.get("kinds_by_id") if isinstance(wait_result.get("kinds_by_id"), dict) else {}
             native_images: list[dict[str, Any]] = []
+            native_notice = ""
             native_prepare = getattr(self.engine, "prepare_qq_native_image_inputs", None)
             if callable(native_prepare) and any(kind == "image" for kind in kinds_by_id.values()):
                 native_result = await asyncio.to_thread(
@@ -153,6 +154,9 @@ class QQFollowupRuntime:
                     dict(item) for item in list(native_result.get("images") or [])
                     if isinstance(item, dict) and str(item.get("data_url") or "").startswith("data:image/")
                 ][:5]
+                # Same notice the direct-attachment turn carries: without it the
+                # model cannot tell that some pictures were re-encoded or left out.
+                native_notice = str(native_result.get("notice") or "").strip()
                 native_ids = {str(item.get("attachment_id") or "") for item in native_images}
                 pending_image_ids = [item_id for item_id in pending_image_ids if item_id not in native_ids]
             else:
@@ -190,16 +194,19 @@ class QQFollowupRuntime:
                 message_override.strip() or str(getattr(context, "clean_message", "") or "").strip()
                 or "用户刚刚发送了一张图片。请只根据本轮实际提供的图片或视觉摘要自然回应。"
             )
+            followup_note = _build_qq_image_vision_followup_note(
+                attachment_ids=attachment_ids,
+                wait_result=wait_result if isinstance(wait_result, dict) else {},
+                event_timestamp=int(event.get("time") or time.time()),
+            )
+            if native_notice:
+                followup_note = "\n".join(part for part in (followup_note, native_notice) if part)
             turn_payload = self.prepare_payload(
                 context=context,
                 event=event,
                 message_override=effective_message_override,
                 action_note=action_note,
-                extra_context_note=_build_qq_image_vision_followup_note(
-                    attachment_ids=attachment_ids,
-                    wait_result=wait_result if isinstance(wait_result, dict) else {},
-                    event_timestamp=int(event.get("time") or time.time()),
-                ),
+                extra_context_note=followup_note,
             )
             if attachment_ids:
                 turn_payload["qq_current_attachment_ids"] = list(attachment_ids)

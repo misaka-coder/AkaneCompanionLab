@@ -3,10 +3,40 @@ from __future__ import annotations
 import asyncio
 import unittest
 
-from companion_v01.turn_coordination import SessionWorkQueue, TurnCoordinator
+from companion_v01.conversation.queues.memory import SessionWorkQueue
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 
 
 class TurnCoordinatorTests(unittest.TestCase):
+    def test_pending_input_release_finishes_before_repeated_cancellation_propagates(self):
+        async def exercise():
+            coordinator = TurnCoordinator()
+            entered, finish = asyncio.Event(), asyncio.Event()
+            released = []
+            async def release(*, turn_token, steers):
+                entered.set()
+                await finish.wait()
+                released.extend(steers)
+            coordinator.bind_input_release_listener(release)
+            async def run():
+                async with coordinator.hold("p", "s", actor_id="owner") as token:
+                    coordinator.offer_steer(profile_user_id="p", session_id="s", actor_id="owner",
+                        content="next input", source_id="pending-input")
+                    coordinator.begin_finalization(token, include_steers=False)
+            task = asyncio.create_task(run())
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+            self.assertEqual([item.source_id for item in released], ["pending-input"])
+            self.assertFalse(coordinator.is_busy("p", "s"))
+        asyncio.run(exercise())
+
     def test_implicit_group_steering_requires_actual_tool_activity(self) -> None:
         async def exercise():
             coordinator = TurnCoordinator()

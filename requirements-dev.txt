@@ -5,3 +5,5 @@ pytest>=8,<10
 build>=1.2,<1.3
 setuptools>=77
 wheel>=0.45
+# Generates ephemeral loopback certificates for the image plugin's TLS tests.
+cryptography>=42

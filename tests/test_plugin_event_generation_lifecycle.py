@@ -11,14 +11,15 @@ import unittest
 from unittest.mock import AsyncMock
 
 from capcore import InvocationContext
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_callbacks import GenerationHostCallbackRouter
-from companion_v01.plugin_generation_protocol import PLUGIN_GENERATION_PROTOCOL
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from tests.test_plugin_engine_bridge import EngineFacade
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.callbacks.router import GenerationHostCallbackRouter
+from companion_v01.plugins.process.protocol import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from tests.support.plugin_engine import EngineFacade
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +41,7 @@ class EventGenerationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 from pathlib import Path
                 from typing import Any
                 from akane_plugin import EventBinding, EventReceipt, Plugin, ToolContext
-                from companion_v01.plugin_resources import current_resource_invocation
+                from companion_v01.plugins.host_services.resources import current_resource_invocation
                 plugin = Plugin("test.event-lifecycle", permissions=("event.emit", "capability.invoke"))
                 @plugin.tool
                 async def enable(ctx: ToolContext) -> EventBinding:

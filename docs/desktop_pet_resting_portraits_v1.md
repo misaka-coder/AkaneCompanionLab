@@ -2,6 +2,10 @@
 
 范围：`desktop_pet_next` 的静态立绘。沿用现有养成权威快照、音频播放状态和互动控制器，不增加模型请求或聊天提示词。
 
+当前归属：[桌宠地图](../desktop_pet_next/README.md#立绘与窗口保护)、[薄渲染边界](desktop-pet-visual-renderer.md)、[待机选择](../desktop_pet_next/src/pet/music/emotion.js)、[alpha轮廓](../desktop_pet_next/src/portrait-hit-regions.js)与[眨眼/轻摇](../desktop_pet_next/src/portrait-idle-animation.js)。配置和隔离验证入口保留原位；“本次素材”及所有2026-10-05现场、构建、安装与哈希叙述是当日历史，不是当前实例或2026-11-08复验结论。
+
+末节“尚未安装／尚未修复”限定为当时取样，不能据本页推定今天运行版本；后继源码存在原生子窗口命中处理，也不能单凭静态实现宣称跨进程点击已验。主窗口`HTTRANSPARENT`、WebView子窗口命中、实际下层进程收到点击是不同证据，保留下文反例与未验边界。本页不授权重读私人素材/备份、生成新图或重启桌宠。
+
 ## 角色包配置
 
 `character.json` 中的配置示例：

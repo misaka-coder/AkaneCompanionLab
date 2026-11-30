@@ -1,0 +1,1 @@
+"""Desktop delivery adapters."""

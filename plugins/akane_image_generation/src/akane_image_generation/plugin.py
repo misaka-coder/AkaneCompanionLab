@@ -14,6 +14,7 @@ from akane_plugin import (
     PluginManifest,
     PluginResultExperience,
     PluginResultPayload,
+    Result,
 )
 
 from .client import ImageClient
@@ -42,11 +43,16 @@ OUTPUT_SCHEMA = {
         "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": {
             "type": "object", "additionalProperties": False, "required": ["width", "height", "format"],
             "properties": {"width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
-                           "format": {"enum": ["png", "jpeg", "webp"]}},
+                           "format": {"enum": ["png", "jpeg", "webp", "gif"]},
+                           "frame_count": {"type": "integer", "minimum": 1},
+                           "duration_ms": {"type": "integer", "minimum": 0}},
         }},
         "reference_handles": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
         "mask_handle": {"type": "string"},
         "notices": {"type": "array", "items": {"type": "string"}},
+        "timings": {"type": "object", "additionalProperties": False,
+                    "properties": {key: {"type": "integer", "minimum": 0} for key in
+                                   ("request_ms", "response_ms", "decode_ms", "cleanup_ms", "total_ms")}},
     },
 }
 
@@ -55,7 +61,7 @@ def descriptor():
     return CapabilityDescriptor(
         id=CAPABILITY_ID,
         display_name="图片生成与参考图编辑",
-        short_hint="仅在用户明确要求生成或编辑图片时，使用已配置的图片服务生成 1–4 张图；可提供当前会话的 1–5 个参考图句柄和 PNG 透明通道蒙版，蒙版尺寸须匹配首参考图。支持 PNG/JPEG/WEBP、尺寸/质量/压缩参数；GIF 可作参考。会向图片服务发送提示及所选参考图，可能计费。默认登记不发送，可用原 load_material 查看或继续编辑精确生成句柄；取消需等待远端完成，连接中断不能证明推理已停止。",
+        short_hint="仅在用户明确要求生成或编辑图片时，使用已配置的图片服务生成 1–4 张图；可提供当前会话的 1–5 个参考图句柄和 PNG 透明通道蒙版。支持 PNG/JPEG/WEBP；GIF 可作参考，GIF 动画输出需模型与账号支持，frame_count=2–16、frame_duration_ms>=20，仅用于 GIF，不能配蒙版或压缩，GIF 不流式。会向服务发送提示及参考图，可能计费。默认登记不发送；send_to_user=true 直接交付。返回真实帧数/时长，静态结果不冒充动画；连接中断不能证明远端推理停止。",
         visible_in=("desktop", "qq"),
         prompt_exposed=True,
         risk="medium",
@@ -73,7 +79,9 @@ def descriptor():
             CapabilityIOSlot("size", "string", raw={"pattern": r"^(auto|[0-9]{3,4}x[0-9]{3,4})$"}),
             CapabilityIOSlot("quality", "string", raw={"enum": ("auto", "low", "medium", "high")}),
             CapabilityIOSlot("background", "string", raw={"enum": ("auto", "opaque")}),
-            CapabilityIOSlot("output_format", "string", raw={"enum": ("png", "jpeg", "webp")}),
+            CapabilityIOSlot("output_format", "string", raw={"enum": ("png", "jpeg", "webp", "gif")}),
+            CapabilityIOSlot("frame_count", "integer", raw={"minimum": 2, "maximum": 16}),
+            CapabilityIOSlot("frame_duration_ms", "integer", raw={"minimum": 20}),
             CapabilityIOSlot("compression", "integer", raw={"minimum": 0, "maximum": 100}),
             CapabilityIOSlot("input_fidelity", "string", raw={"enum": ("auto", "low", "high")}),
             CapabilityIOSlot("n", "integer", raw={"minimum": 1, "maximum": 4}),
@@ -140,6 +148,8 @@ class ImageGeneration:
         try:
             if self._closed:
                 raise ImageError("image_client_closed")
+            if args.get("output_format") == "gif" and "compression" in args:
+                raise ImageError("gif_compression_not_supported")
             targets = args.get("reference_images", [])
             if not isinstance(targets, list) or len(targets) > 5:
                 raise ImageError("reference_image_limit")
@@ -193,19 +203,29 @@ class ImageGeneration:
                         "output_format",
                         "compression",
                         "input_fidelity",
+                        "frame_count",
+                        "frame_duration_ms",
                     )
                     if name in args
                 },
                 references=refs,
                 mask=mask,
             )
+            notice_facts = [text for code, text in {
+                "provider_returned_fewer_images": "实际返回少于请求张数；没有把预览图算作最终结果，也没有自动补发付费请求。",
+                "provider_uploaded_file_cleanup_failed": "图片已完成，但本次兼容上传的临时文件未全部确认删除；不能声称远端材料已清理。",
+                "provider_output_dimensions_changed": "服务返回的实际尺寸与请求不一致；已按真实像素尺寸登记，没有暗中缩放或声称尺寸要求已满足。",
+                "provider_output_format_changed": "服务返回的实际格式与请求不一致；文件扩展名和 MIME 以真实解码结果为准。",
+                "provider_output_not_animated": "服务没有返回多帧动画；不能把静态结果称为 GIF 动画。",
+                "provider_frame_count_changed": "实际帧数与请求不同；按文件真实帧数报告，没有自动补发请求。",
+            }.items() if code in result.notices]
             root = await self.resources.work_directory()
             drafts, metadata = [], []
             for index, image in enumerate(result.images, 1):
                 output = root / f"image-{uuid4().hex}.{image.output_format}"
                 output.write_bytes(image.data)
                 item_title = title if len(result.images) == 1 else f"{title}_{index}"
-                summary = f"生成图片 {index}，{image.width}×{image.height}，{image.output_format}。"
+                summary = f"生成图片 {index}，{image.width}×{image.height}，{image.output_format}。" + " ".join(notice_facts)
                 drafts.append(
                     ManagedArtifactDraft(
                         path=output,
@@ -216,22 +236,16 @@ class ImageGeneration:
                         send_to_user=args.get("send_to_user", False),
                     )
                 )
-                metadata.append({"width": image.width, "height": image.height, "format": image.output_format})
+                metadata.append({"width": image.width, "height": image.height, "format": image.output_format,
+                                 "frame_count": image.frame_count, "duration_ms": image.duration_ms})
             summary = f"图片服务已返回 {len(result.images)} 张最终图片（请求 {result.requested_count} 张）。"
             facts = [
                 "结果已交给原文件登记链路；登记不等于已发送。可用精确生成句柄查看或继续参考图编辑，原始材料未修改。"
-            ]
-            if "provider_returned_fewer_images" in result.notices:
-                facts.append("实际返回少于请求张数；没有把预览图算作最终结果，也没有自动补发付费请求。")
-            if "provider_uploaded_file_cleanup_failed" in result.notices:
-                facts.append("图片已完成，但本次兼容上传的临时文件未全部确认删除；不能声称远端材料已清理。")
-            if "provider_output_dimensions_changed" in result.notices:
-                facts.append("服务返回的实际尺寸与请求不一致；已按真实像素尺寸登记，没有暗中缩放或声称尺寸要求已满足。")
-            if "provider_output_format_changed" in result.notices:
-                facts.append("服务返回的实际格式与请求不一致；文件扩展名和 MIME 以真实解码结果为准。")
-            return CapabilityResult(
+            ] + notice_facts
+            return Result(
                 is_error=False,
                 status="ok",
+                followup="none" if args.get("send_to_user", False) else "required",
                 content=ManagedArtifactPayload(
                     artifacts=tuple(drafts),
                     content=PluginResultPayload(
@@ -242,6 +256,7 @@ class ImageGeneration:
                             "reference_handles": handles,
                             "mask_handle": mask_handle,
                             "notices": list(result.notices),
+                            "timings": dict(result.timings),
                         },
                         experience=PluginResultExperience(summary=summary, facts=tuple(facts)),
                     ),
@@ -257,6 +272,7 @@ class ImageGeneration:
                     "provider_http_status": exc.http_status,
                     "rejected_parameter": exc.rejected_parameter,
                     "notices": list(exc.notices),
+                    "timings": dict(exc.timings),
                 },
             )
         except (OSError, ValueError, TypeError, KeyError):
@@ -278,7 +294,7 @@ class ImageGeneration:
 
 
 class ImageGenerationPlugin:
-    manifest = PluginManifest(PLUGIN_ID, "0.2.0", AKANE_PLUGIN_API_VERSION, PERMISSIONS,
+    manifest = PluginManifest(PLUGIN_ID, "0.2.3", AKANE_PLUGIN_API_VERSION, PERMISSIONS,
                               requires_services=(ServiceDependency(SERVICE_ID),))
 
     def register(self, registrar):

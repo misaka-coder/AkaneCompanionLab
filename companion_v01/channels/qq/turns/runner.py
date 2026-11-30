@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 import uuid
 from contextlib import nullcontext
@@ -12,10 +13,12 @@ from typing import Any, Callable
 from companion_v01.channels.qq.commands.handler import _is_qq_stop_command
 from companion_v01.channels.qq.resources import apply_qq_current_outfit_visual as _apply_qq_current_outfit_visual
 from companion_v01.channels.qq.turns.attention_state import AttentionTicket
+from companion_v01.channels.qq.turns.availability import qq_delivery_unavailable_reason
 from companion_v01.channels.qq.turns.work import _session_work_key
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.media_bridge_engine import redact_remote_media_urls_for_prompt
-from companion_v01.turn_coordination import cancellation_scope
+from companion_v01.conversation.queues.contracts import SessionWorkError
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.materials.ingest.links import redact_remote_media_urls_for_prompt
+from companion_v01.agent.controls.cancellation import cancellation_scope
 
 
 class QQTurnRunner:
@@ -92,6 +95,13 @@ class QQTurnRunner:
         attention_ticket: AttentionTicket | None = None,
     ) -> dict[str, Any]:
         turn_payload = dict(turn_payload)
+        external_event = turn_payload.get("plugin_external_event")
+        if isinstance(external_event, dict) and external_event.get("event_type") == "finance.news":
+            # The account may have disconnected since this item was enqueued.
+            # Do not run the Agent (or mutate its memory) merely to fail sending.
+            unavailable = await qq_delivery_unavailable_reason(self.qq_gateway)
+            if unavailable:
+                raise SessionWorkError(unavailable)
         # Only admitted QQ channel work may attest a memory-tool origin.  A
         # caller-supplied client_mode or delivery_context is not an authority.
         turn_payload.pop("_memory_qq_ref", None)
@@ -169,8 +179,7 @@ class QQTurnRunner:
             )
         if attention_ticket is not None and not self.attention.can_continue(attention_ticket, context):
             return {"attention_skipped": True, "frame": {}, "reply_messages": []}
-        turn_result = await asyncio.to_thread(
-            self.stream_processor,
+        turn_result = await self._run_stream_processor(
             engine=self.engine,
             qq_gateway=self.qq_gateway,
             context=context,
@@ -184,21 +193,46 @@ class QQTurnRunner:
             **({"begin_attention_reply": lambda: self.attention.state.begin_reply(attention_ticket)}
                if attention_ticket is not None else {}),
         )
-        file_send_result = dict(turn_result.get("file_send_result") or {"ok": True, "count": 0, "results": []})
-        for item in list(file_send_result.get("results") or []):
-            generated_id = str(item.get("generated_id") or "").strip()
-            if not generated_id:
-                continue
-            await asyncio.to_thread(
-                self.engine.mark_generated_file_delivery,
-                profile_user_id=context.profile_user_id,
-                session_id=context.session_id,
-                generated_id=generated_id,
-                delivery_status="sent" if item.get("ok") else "failed",
-                timestamp=int(time.time()),
-            )
         self.attention.mark_engaged(context, turn_result)
+        # A self-scheduled wake-up is settled only here, from the real transport
+        # receipt: the rule must not be consumed by a reply that never arrived.
+        if str(turn_payload.get("initiative_rule_id") or "").strip():
+            await asyncio.to_thread(
+                self.engine._note_initiative_turn_outcome,
+                payload=turn_payload,
+                delivery=turn_result,
+                profile_user_id=str(getattr(context, "profile_user_id", "") or ""),
+                session_id=str(getattr(context, "session_id", "") or ""),
+                character_pack_id=str(getattr(context, "character_pack_id", "") or ""),
+                now_ts=int(time.time()),
+            )
         return turn_result
+
+    async def _run_stream_processor(self, **kwargs) -> dict[str, Any]:
+        # Cancelling an asyncio waiter cannot stop its executor thread. Keep the
+        # caller's conversation hold until generation AND delivery really exit.
+        cancelled = threading.Event()
+        with cancellation_scope(cancelled.is_set):
+            worker = asyncio.create_task(asyncio.to_thread(self.stream_processor, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The copied cancellation scope stops model/tool/delivery work at
+            # existing safe boundaries, including before a turn token exists.
+            cancelled.set()
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Repeated caller cancellation must not release the hold.
+                    continue
+                except BaseException:
+                    # Preserve the caller's cancellation, but retrieve the
+                    # processor failure instead of leaving an orphan exception.
+                    break
+            if not worker.cancelled():
+                worker.exception()
+            raise
 
     async def run(self, *, context, event, turn_payload, attention_ticket=None):
         turn_payload = dict(turn_payload)
@@ -222,6 +256,34 @@ class QQTurnRunner:
         inbound="",
         attention_ticket: AttentionTicket | None = None,
     ) -> dict[str, Any]:
+        # A wake-up may have waited in the queue long enough for its rule to be
+        # edited, deleted or switched off. Re-check before spending a turn.
+        if str(turn_payload.get("initiative_rule_id") or "").strip():
+            wake = self.engine.initiative_wake_is_current(
+                payload=turn_payload,
+                profile_user_id=str(getattr(context, "profile_user_id", "") or ""),
+                session_id=str(getattr(context, "session_id", "") or ""),
+                character_pack_id=str(getattr(context, "character_pack_id", "") or ""),
+                now_ts=int(time.time()),
+            )
+            if not wake.get("ok"):
+                self.log_event(
+                    "qq_initiative_wake_skipped",
+                    session_id=str(getattr(context, "session_id", "") or ""),
+                    rule_id=str(turn_payload.get("initiative_rule_id") or ""),
+                    reason=str(wake.get("reason") or ""),
+                )
+                return {
+                    "initiative_skipped": True,
+                    "reason": str(wake.get("reason") or ""),
+                    "frame": {},
+                    "reply_messages": [],
+                    "send_result": {
+                        "ok": True,
+                        "status": "skipped",
+                        "reason": str(wake.get("reason") or "initiative_wake_not_current"),
+                    },
+                }
         policy = getattr(self.engine, "owner_private_policy", None)
         if policy is not None and self.plugin_conversation_ref_issuer is not None:
             reference = self.plugin_conversation_ref_issuer(
@@ -252,7 +314,7 @@ class QQTurnRunner:
                 return {
                     "frame": {"status": "stop_requested", "speech": acknowledgement},
                     "reply_messages": [acknowledgement],
-                    "send_result": send_result,
+                    "send_result": {**send_result, "text_result": send_result},
                 }
             if stop_result.get("status") == "finalizing":
                 acknowledgement = "当前任务已经在收尾，来不及再中止了。"
@@ -264,7 +326,7 @@ class QQTurnRunner:
             return {
                 "frame": {"status": str(stop_result.get("status") or "idle"), "speech": acknowledgement},
                 "reply_messages": [acknowledgement],
-                "send_result": send_result,
+                "send_result": {**send_result, "text_result": send_result},
             }
         queue_key = _session_work_key(context)
         queued_for_later: dict[str, Any] | None = None
@@ -328,17 +390,19 @@ class QQTurnRunner:
                 await self.session_queue.queue.schedule_session(queue_key)
 
         steer_source_id = durable_receipt.get("source_id") or f"steer_{uuid.uuid4().hex}"
+        if durable_receipt:
+            def offer_steer(**fields):
+                return self.session_queue.queue.offer_steer(self.turn_coordinator, item=claim["item"], **fields)
+        else:
+            offer_steer = self.turn_coordinator.offer_steer
         target_token = self.turn_coordinator.active_token(context.profile_user_id, context.session_id) if inbound else ""
         with self.plugin_turn_router.steering(inbound, target_token, steer_source_id) if inbound else nullcontext(lambda: None) as accept_steer:
             steer_result = (
-                self.turn_coordinator.offer_steer(
+                offer_steer(
                     profile_user_id=context.profile_user_id,
                     session_id=context.session_id,
                     actor_id=actor_id,
                     allow_other_actor=requester_is_master,
-                    # Ordinary group questions each need a reply. Only an
-                    # actual tool task may absorb follow-up input as steering.
-                    require_tool_activity=bool(context.is_group),
                     memory_domain=str(getattr(context, "character_pack_id", "") or ""),
                     content=steer_text,
                     timestamp=int(event.get("time") or time.time()),
@@ -349,7 +413,7 @@ class QQTurnRunner:
                         for item in list(turn_payload.get("native_user_images") or [])[:5]
                         if isinstance(item, dict)
                     ],
-                    **{**durable_receipt, "source_id": steer_source_id},
+                    source_id=steer_source_id,
                 )
                 if queued_for_later is None and accept_steer is not None
                 else {"ok": False, "status": "queued", "reason": "session_inbox_waiting"}

@@ -24,9 +24,10 @@ sys.path.insert(0, str(ROOT))
 
 import config
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services import response_builder, turn_preparation
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.runtime_settings import BotSettingsView
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.agent.turns import preparation as turn_preparation
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.configuration.runtime import BotSettingsView
 
 
 def baseline_function(ref, name, function):
@@ -61,7 +62,7 @@ def measure(engine, functions, mode, label, samples, *, request_boundary=False):
                 user_prompt=context["user_prompt"], temperature=.1, history_turns=context.get("history_turns"),
                 ephemeral_turns=context.get("ephemeral_turns"), post_user_turns=context.get("post_user_turns"),
                 system_extra_blocks=context.get("system_extra_blocks"), native_tools=context.get("native_tools"),
-                native_tool_choice=context.get("native_tool_choice"), prompt_cache_key=engine._final_prompt_cache_key(context))
+                native_tool_choice=context.get("native_tool_choice"), prompt_cache_key=engine._generation_cache_key(context))
             observer = engine._build_memcore_request_observer(generation_context=context,
                 profile_user_id=turn.identity.profile_user_id, session_id=turn.identity.session_id,
                 character_pack_id=turn.identity.character_pack_id, request_projection_state=turn.prompt.request_projection_state)

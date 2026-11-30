@@ -15,18 +15,19 @@ import unittest
 
 from akane_plugin import Plugin, ToolContext, TurnReceipt, EventBinding, ObservationReceipt
 from akane_plugin import PluginInvocationContext as InvocationContext
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.desktop_context_engine import build_turn_extra_user_context
-from companion_v01.plugin_agent_events import HostAgentEventRouter
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.plugin_resources import ResourceInvocation
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.prompts.context.desktop import build_turn_extra_user_context
+from companion_v01.conversation.requests import HostTurnRequests
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.plugins.host_services.resources import ResourceInvocation
 from companion_v01.routes.think import build_think_router
-from companion_v01.session_inbox import SessionInboxStore
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 from tests import test_plugin_events_v2 as event_tests
 
 
@@ -74,8 +75,8 @@ class TurnRequestTests(unittest.IsolatedAsyncioTestCase):
         def configure(host):
             self.coordinator = TurnCoordinator()
             self.queue = DurableSessionWorkQueue(SessionInboxStore(self.root / "inbox.db"))
-            self.refs = PluginConversationReferenceAuthority(self.root / "refs.key", instance_id="test")
-            self.router = HostAgentEventRouter(self.refs.resolve)
+            self.refs = ConversationReferenceAuthority(self.root / "refs.key", instance_id="test")
+            self.router = HostTurnRequests(self.refs.resolve)
             self.router.bind_runtime(self.queue, self.coordinator)
             host.bind_turn_router(self.router)
         await self.start_host(plugin or board_plugin(), before_start=configure)
@@ -140,7 +141,7 @@ class TurnRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[0][0]["plugin_external_event"]["data"], data)
         # Follow the engine's actual payload-to-context adapter, not merely a
         # lookalike field on the queued envelope.
-        self.assertIn('"nested": [', build_turn_extra_user_context(None, self.calls[0][0], None))
+        self.assertIn('"nested": [', build_turn_extra_user_context(self.calls[0][0], None))
         self.assertIn('"move": "A1"', self.calls[0][1])
         self.assertEqual(self.frames, [self.model_frame])
 
@@ -268,7 +269,7 @@ class TurnRequestTests(unittest.IsolatedAsyncioTestCase):
         self.broker.observations.sink = GeneratedFileManagedArtifactSink(self.files)
         request = await self.call("request", {"data": data})
         self.assertEqual((await self.settled(request["request_id"]))["status"], "completed")
-        text = build_turn_extra_user_context(None, self.calls[0][0], None)
+        text = build_turn_extra_user_context(self.calls[0][0], None)
         handle = re.search(r"同次执行的完整 JSON 已保存为 (\S+)，", text).group(1)
         artifact = self.files.resolve_generated_artifact(profile_user_id="owner", session_id="session", target=handle)
         self.assertEqual(json.loads(Path(artifact["absolute_path"]).read_text(encoding="utf-8")), data)

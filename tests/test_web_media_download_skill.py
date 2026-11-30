@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.skill_runtime import SkillRegistry
+from companion_v01.skills.registry import SkillRegistry
 
 
 class WebMediaDownloadSkillTests(unittest.TestCase):
@@ -45,7 +45,7 @@ class WebMediaDownloadSkillTests(unittest.TestCase):
     def test_loaded_skill_preserves_real_command_failure_and_delivery_contract(self) -> None:
         content = self.registry.load("web-media-download").content
         self.assertIn("Do not\npipe the main command", content)
-        self.assertIn('output_globs=["outputs/media.*"]', content)
+        self.assertIn('output_globs=["media.*"]', content)
         self.assertIn("artifact_status` is `registered", content)
         self.assertIn("queueing, not final client receipt", content)
 

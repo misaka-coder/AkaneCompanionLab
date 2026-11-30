@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
 import logging
+from typing import Any
 
-from ..model_service_config import normalize_provider_model_id
-from ..runtime_settings import BotSettingsView
-from .models import ModelBundle, ModelExecutionTarget
 import config
+from companion_v01.configuration.models.providers import normalize_provider_model_id
+from companion_v01.configuration.runtime import BotSettingsView
 
+from .contracts import ModelBundle, ModelExecutionTarget
 
 logger = logging.getLogger("akane.llm_runtime")
-
-
-DEFAULT_MEMCORE_SUMMARY_MODEL_NAME = ""
 
 
 def _safe_chat_model_override(value: Any) -> str:
@@ -25,16 +22,30 @@ class ModelTargetsMixin:
     """Methods use the state initialized by LLMRuntime."""
 
     def reload_from_config(self, *, settings: BotSettingsView | None = None) -> dict[str, str]:
-        self.settings = settings or BotSettingsView.from_config(self._config_module)
-        aux = self._build_aux_bundle()
-        chat = self._build_chat_bundle()
-        memcore_summary = self._build_memcore_summary_bundle(chat_bundle=chat)
-        vision = self._build_vision_bundle(chat_bundle=chat)
+        from .cooldown import RouteScope, registration_for
         with self._bundle_lock:
+            previous_scope, previous_settings = self._route_scope, self.settings
+            previous_bundles = (self.aux, self.chat, self.memcore_summary, self.vision)
+            self._route_scope = RouteScope()
+            self.settings = settings or BotSettingsView.from_config(self._config_module)
+            try:
+                aux = self._build_aux_bundle()
+                chat = self._build_chat_bundle()
+                memcore_summary = self._build_memcore_summary_bundle(chat_bundle=chat)
+                vision = self._build_vision_bundle(chat_bundle=chat)
+            except Exception:
+                self.route_coordinator.retire(self._route_scope)
+                self._route_scope, self.settings = previous_scope, previous_settings
+                raise
             self.aux = aux
             self.chat = chat
             self.memcore_summary = memcore_summary
             self.vision = vision
+            self.route_coordinator.replace_scope(previous_scope, self._route_scope, [
+                (registration_for(old), registration_for(new)
+                 if old is None or new is None or old.model == new.model else None)
+                for old, new in zip(previous_bundles, (aux, chat, memcore_summary, vision))
+            ], preserve_owner=previous_settings.subagent == self.settings.subagent)
         return {
             "status": "reloaded",
             "auxModel": aux.model,
@@ -42,9 +53,16 @@ class ModelTargetsMixin:
             "memcoreSummaryModel": memcore_summary.model if memcore_summary is not None else chat.model,
         }
 
+    def _route_client(self, **kwargs: Any) -> Any:
+        client = self._build_llm_client(**kwargs)
+        self.route_coordinator.register(client, scope=self._route_scope,
+            base_url=kwargs['base_url'], credential=kwargs['api_key'],
+            protocol=getattr(client, '_akane_protocol', kwargs['protocol']))
+        return client
+
     def _build_aux_bundle(self) -> ModelBundle:
         settings = self._settings_view()
-        client = self._build_llm_client(
+        client = self._route_client(
             api_key=settings.aux_api_key,
             base_url=settings.aux_base_url,
             protocol=settings.aux_api_protocol,
@@ -56,11 +74,11 @@ class ModelTargetsMixin:
 
     def _build_chat_bundle(self) -> ModelBundle:
         settings = self._settings_view()
-        client = self._build_llm_client(
+        client = self._route_client(
             api_key=settings.chat_api_key,
             base_url=settings.chat_base_url,
             protocol=settings.chat_api_protocol,
-            timeout=120.0,
+            timeout=settings.chat_request_timeout,
             max_retries=0,
         )
         setattr(client, "_akane_bundle_role", "chat")
@@ -80,7 +98,7 @@ class ModelTargetsMixin:
             getattr(config_module, "MEMCORE_SUMMARY_API_PROTOCOL", "auto") or "auto"
         ).strip()
         if dedicated_key and dedicated_base:
-            client = self._build_llm_client(
+            client = self._route_client(
                 api_key=dedicated_key,
                 base_url=dedicated_base,
                 protocol=dedicated_protocol,
@@ -122,7 +140,7 @@ class ModelTargetsMixin:
         ):
             return chat_bundle if chat_bundle is not None else self.chat
         try:
-            client = self._build_llm_client(
+            client = self._route_client(
                 api_key=vision_key,
                 base_url=vision_base,
                 protocol=vision_protocol,
@@ -135,9 +153,17 @@ class ModelTargetsMixin:
         setattr(client, "_akane_bundle_role", "vision")
         return ModelBundle(client=client, model=vision_model)
 
-    def vision_bundle(self) -> ModelBundle | None:
+    def vision_bundle(self, *, chat_model_override: str = "") -> ModelBundle | None:
+        # An explicit session choice applies to text and real images on the
+        # same service. Do not mutate the configured, possibly independent,
+        # vision bundle: clearing the session choice restores that default.
+        model_override = _safe_chat_model_override(chat_model_override)
         with self._bundle_lock:
-            return getattr(self, "vision", None)
+            if not self._settings_view().vision_enabled:
+                return None
+            if model_override:
+                return self._chat_bundle_for_override(model_override)
+            return self.vision
 
     def chat_supports_images(self) -> bool:
         return bool(self._settings_view().chat_supports_images)
@@ -145,14 +171,18 @@ class ModelTargetsMixin:
     def vision_target_status(self, *, chat_model_override: str = "") -> dict[str, Any]:
         """Structured answer to “can real images be sent to a chat target this turn?”.
 
-        This replaces the old hard equality between the chat and vision routes:
-        a separately configured VISION_* bundle is itself a usable image target,
-        and a chat bundle explicitly declared image-capable is the fallback.
+        Explicit session choices use the chat service for images too. Without
+        one, a configured VISION_* bundle is used before image-capable chat.
+        Eligibility is not a provider probe or a claim about a model's abilities.
         """
         settings = self._settings_view()
         if not settings.vision_enabled:
             return {"enabled": False, "reason": "vision_disabled"}
-        vision_bundle = self.vision_bundle()
+        with self._bundle_lock:
+            shared_vision = bool(_safe_chat_model_override(chat_model_override)) or (
+                self.vision is self.chat and not settings.standalone_vision
+            )
+            vision_bundle = self.vision_bundle(chat_model_override=chat_model_override)
         if vision_bundle is not None:
             client = getattr(vision_bundle, "client", vision_bundle)
             protocol = str(
@@ -163,6 +193,7 @@ class ModelTargetsMixin:
                 "reason": "vision_configured",
                 "model": vision_bundle.model,
                 "protocol": protocol,
+                "source": "session_chat" if shared_vision else "standalone_vision",
             }
         if self.chat_supports_images():
             bundle = self._chat_bundle_for_override(chat_model_override)
@@ -171,6 +202,7 @@ class ModelTargetsMixin:
                 "reason": "chat_supports_images",
                 "model": bundle.model,
                 "protocol": self._bundle_protocol(bundle),
+                "source": "session_chat",
             }
         return {"enabled": False, "reason": "multimodal_model_unavailable"}
 
@@ -185,10 +217,11 @@ class ModelTargetsMixin:
 
         Decision order (no model-name guessing, no text heuristics):
           1. no real image this turn          -> chat target (or override)
-          2. image present + vision bundle    -> vision target
-          3. image present + no vision bundle + chat explicitly supports images
+          2. image present + session choice   -> chosen chat service/model
+          3. image present + vision bundle    -> configured vision target
+          4. image present + no vision bundle + chat explicitly supports images
                                               -> chat target
-          4. otherwise                        -> structured multimodal unavailable
+          5. otherwise                        -> structured multimodal unavailable
         ``tool_image_upgrade`` only ever upgrades chat -> vision and is never
         used to downgrade a vision target back to chat.
         """
@@ -206,7 +239,7 @@ class ModelTargetsMixin:
                 "reason": "vision_disabled",
                 "required_modalities": ["image"],
             }
-        vision_bundle = self.vision_bundle()
+        vision_bundle = self.vision_bundle(chat_model_override=chat_model_override)
         if vision_bundle is not None:
             return ModelExecutionTarget(
                 role="vision",

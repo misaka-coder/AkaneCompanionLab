@@ -1,6 +1,6 @@
 import unittest
 
-from companion_v01.public_guard import PublicThinkGuard
+from companion_v01.host.security.admission import PublicThinkGuard
 
 
 class PublicThinkGuardTests(unittest.TestCase):

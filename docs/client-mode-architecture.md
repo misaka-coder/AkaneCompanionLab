@@ -1,261 +1,72 @@
 # Client Mode Architecture
 
-This document is the current extension map for Akane's client modes. It records how Web scene, QQ text, desktop pet, and future clients should share the same core without mixing prompts, tools, or renderer assumptions.
+The current per-file map is [channels/README.md](../companion_v01/channels/README.md). Client declarations, prompt selection, tool availability, reply projection and actual delivery have separate owners. The retired Web client is not a dependency of the active [scene API](../companion_v01/scene/README.md).
 
-The short version:
+## Current modes and declarations
 
-```text
-ClientMode chooses the body.
-ModeProfile chooses runtime capabilities.
-PromptProfile chooses prompt blocks and context modules.
-CapabilityRegistry chooses visible tools.
-OutputAdapter normalizes what the client actually receives.
-MemoryStore, Persona, Reminder, Attachment, GeneratedFile, Gift, and Artifact stay shared core services.
-```
+| ClientMode wire value | Current resolution | Minimum presentation capabilities |
+| --- | --- | --- |
+| `scene_static` | Implemented; default mode | speech_segments, background, static_sprite |
+| `scene_live2d` | Declared, not implemented; falls back to scene_static | speech_segments, background, live2d |
+| `desktop_pet` | Implemented | speech_segments |
+| `qq_text` | Implemented | speech_segments |
 
-## Current Modes
+[channels/protocol.py](../companion_v01/channels/protocol.py) owns ClientMode, ClientCapability, the four default capability tuples, normalization and ClientProtocolContext. Unknown mode values and the historical gal alias retain the scene_static fallback. Empty/invalid capability input retains the original per-mode defaults; valid declarations are filtered and deduplicated.
 
-### `scene_static`
+[channels/modes.py](../companion_v01/channels/modes.py) owns ModeProfile and ModeProfileRegistry. It preserves requested_mode separately from effective_mode and returns the original degraded_from/degrade_reason when a mode is unimplemented or required presentation capabilities are missing. It does not select tools or authorize execution.
 
-Role: Web scene and small-world experience.
-
-It can use scene resources, BGM, character outfit resources, gifts, artifacts, NPC calls, and Web-style visual state. It is allowed to reason about `scene.major`, `scene.minor`, `scene.background`, `scene.bgm`, and `character.outfit`.
-
-Prompt blocks:
-
-- `SCENE_STATIC_SYSTEM_BLOCKS`
-- includes `scene_visual_resources`
-
-Tool layers:
-
-- `common`
-- `web_scene`
-
-### `scene_live2d`
-
-Role: reserved Live2D scene mode.
-
-It currently degrades to `scene_static` because the renderer profile is not implemented yet. Keep its prompt/tool design close to Web scene until a real Live2D output adapter and renderer exist.
-
-### `qq_text`
-
-Role: text chat, attachments, files, media processing, and bot delivery.
-
-It should not inherit Web scene rendering rules. It does not render `character`, `scene`, `background`, BGM, desktop activity, or pet playback `activity`.
-
-Prompt blocks:
-
-- `QQ_TEXT_SYSTEM_BLOCKS`
-- includes `qq_text_mode`
-- excludes `scene_visual_resources`
-- excludes `desktop_pet_visual`
-
-Tool layers:
-
-- `common`
-- `shared_attachment_workspace`
-- `shared_document`
-- `shared_media`
-- `shared_file_authoring`
-- `qq_delivery`
-
-QQ-only delivery belongs in `qq_delivery`, for example sticker sending or platform-specific file sending.
-
-### `desktop_pet`
-
-Role: desktop companion, local workspace, music/audio control, screen/desktop context, and later local-file workflows.
-
-It should not inherit QQ delivery logic or Web scene rules. Desktop pet can reuse shared media/document tools, but the local desktop behavior belongs in desktop layers.
-
-Prompt blocks:
-
-- `DESKTOP_PET_SYSTEM_BLOCKS`
-- includes `desktop_pet_visual`
-- includes `desktop_pet_activity`
-- excludes `scene_visual_resources`
-- excludes `qq_text_mode`
-
-Tool layers:
-
-- `common`
-- `shared_attachment_workspace`
-- `shared_document`
-- `shared_media`
-- `shared_file_authoring`
-- `desktop_workspace`
-
-Desktop pet can reuse media tools such as `transcribe_media`, `convert_media_file`, and `clean_voice_track` when a file is already in the workspace. Future automatic local file discovery, active-window understanding, screenshots, or shortcuts must first get a real desktop client boundary and permission policy. Until then, keep them as docs/tickets instead of reserved prompt/tool layers.
-
-## Code Map
-
-### Client Mode And Capabilities
-
-File: `companion_v01/client_protocol.py`
-
-Owns:
-
-- `ClientMode`
-- `ClientCapability`
-- default capability lists
-- `ClientProtocolContext`
-
-Add a new client mode here first.
-
-### Mode Resolution
-
-File: `companion_v01/mode_profiles.py`
-
-Owns:
-
-- `ModeProfile`
-- `ModeProfileRegistry`
-- capability-based degradation
-
-This decides the effective mode. Example: a requested mode can degrade if it is not implemented or lacks required capabilities.
-
-### Prompt Rules
-
-Files:
-
-- `companion_v01/prompt_blocks.py`
-- `companion_v01/prompt_profiles.py`
-
-`prompt_blocks.py` owns reusable rule blocks such as:
-
-- common JSON/schema blocks
-- Web scene visual rules
-- QQ text rules
-- desktop pet visual and activity rules
-
-`prompt_profiles.py` owns:
-
-- which context modules are injected
-- which system block ids are mounted
-- each mode's output schema prompt
-
-Important rule:
+## From a request to delivery
 
 ```text
-Do not put platform-specific behavior into common prompt blocks.
+QQ / desktop / scene / HTTP request
+  → prompts/context/environment → ModeProfileRegistry
+  → ClientProtocolContext
+  ├─ PromptProfileRegistry: prompt blocks and context modules
+  ├─ CapabilityRegistry / exposure: tool descriptions and current availability
+  └─ Agent generation → replies/normalization
+       → OutputAdapterRegistry → output state
+       → channel delivery / desktop events / scene Presentation and receipts
 ```
 
-Common blocks can say how JSON, tool calls, memory tags, bubbles, code snippets, choices, time awareness, and persona state work. Client-specific blocks say what the current client can actually render or execute.
+The original engine holds the mode and output registries. Protocol classes contain request data; they do not hold conversation queues, playback state, room state or delivery acknowledgements. Source selection and trusted actor identity remain the responsibility of the existing entry and conversation paths.
 
-### Tool Visibility
+## Prompt profiles
 
-File: `companion_v01/capability_registry.py`
+[prompts/profiles.py](../companion_v01/prompts/profiles.py) owns PromptProfileRegistry. The current system-block sets are SCENE_STATIC_SYSTEM_BLOCKS, DESKTOP_PET_SYSTEM_BLOCKS and QQ_TEXT_SYSTEM_BLOCKS in [prompts/blocks.py](../companion_v01/prompts/blocks.py). The actual stable role and dynamic context are assembled by the [prompt pipeline](../companion_v01/prompts/README.md).
 
-Owns:
+QQ conversation rules are selected from the trusted group/private and owner relation. Speech-language policy uses the original voice service. Clients declaring scene_presentation_v1 select the existing [scene/presentation/model_contract.py](../companion_v01/scene/presentation/model_contract.py) adapter with its beats contract; that contract is not the generic QQ/desktop reply schema.
 
-- tool layer constants
-- `CapabilityModule`
-- `CapabilitySelection`
-- `CapabilityRegistry.select()`
-- `CapabilityRegistry.tool_names_for_mode()`
+[prompts/domains.py](../companion_v01/prompts/domains.py) retains the historical domain payload compatibility. Every requested domain resolves to default; it currently contributes no prompt text and no tool restriction. It must not be interpreted as an authorization boundary or reintroduced as a second client registry.
 
-This is the only place that should decide whether a client can see a tool family. Prompt rendering and execution normalization both use this registry, so a hidden tool should also be impossible to execute.
+## Tools and execution
 
-Important rule:
+[tools/exposure/registry.py](../companion_v01/tools/exposure/registry.py) owns CapabilityRegistry. The existing modules, current material/offer readiness, discovery and policy determine what is exposed; execution still checks its original trusted source, permissions and real implementation. A client capability declaration is not proof of permission or availability.
 
-```text
-Reuse tools through shared layers.
-Do not reuse another platform's delivery layer.
-```
+Current module layer labels include qq_delivery for QQ file/sticker/OneBot/audio adapters and desktop_workspace for desktop workspace/file adapters. web_scene is a historical layer label, not a current NPC, gift or artifact tool surface. The [tool map](../companion_v01/tools/README.md) describes current implementations; the [retirement record](archive/tool_protocol_presentation/retired_host_tool_surfaces_v1.md) preserves the earlier removal reasons and names, not a current capability inventory.
 
-For example, desktop pet can reuse `shared_media`, but should not inherit `qq_delivery`.
+Shared memory, materials, care, jobs, voice and execution retain their existing service instances. Creating an image or choosing a resource is separate from sending it. QQ-specific cards use shared rendering primitives and hand the resulting path to QQ delivery.
 
-### Output Normalization
+## Output projection and scene state
 
-Files:
+[replies/client_projection.py](../companion_v01/replies/client_projection.py) owns OutputAdapterRegistry and its SceneStaticOutputAdapter, QQTextOutputAdapter and DesktopPetOutputAdapter. QQ strips scene/character/Live2D/pet renderer fields; the desktop adapter keeps the existing outfit/activity projection and removes legacy scene renderer fields. The output registry uses effective_mode.
 
-- `companion_v01/final_output_engine.py`
-- `companion_v01/output_adapters.py`
+[replies/state.py](../companion_v01/replies/state.py) owns SceneState, CharacterState, Live2DState, PetState and RuntimeState. Their defaults and public serialization remain unchanged. These are reply data schemas, not the authoritative scene-room or frontend state store.
 
-`final_output_engine.py` handles common fallback, speech normalization, tool call normalization, persona request normalization, visual defaults, and desktop `activity`.
+The [scene map](../companion_v01/scene/README.md) explains room actions, resources, story runs and per-beat delivery receipts. The [rendering map](../companion_v01/rendering/README.md) explains image creation/cache; the [character map](../companion_v01/characters/README.md) explains resource declarations and the original sticker manifest.
 
-`output_adapters.py` trims or annotates the output for a client. QQ removes scene and character rendering fields. Desktop pet uses `DesktopPetOutputAdapter` to keep `character.outfit`, `emotion`, speech fields, tools, persona, and `activity`, while removing Web-only `scene`, `live2d`, and `pet` renderer fields from the response payload.
+## Directed dialogue
 
-Important rule:
+[QQ commands/directed.py](../companion_v01/channels/qq/commands/directed.py) parses single-turn character/service entries and builds their help entries. It yields to built-in and plugin commands. [conversation/targets.py](../companion_v01/conversation/targets.py) validates host-owned targets, service personas and memory domains and restores trusted selections; it does not import QQ or start another agent loop.
 
-```text
-The model output shape can vary by client.
-The backend runtime state stays normalized.
-```
+The unreachable GenericNPCRuntime was removed. Its old on-disk data and instance-migration support are preserved. Current service-persona dialogue uses the ordinary Agent turn with its validated target.
 
-## Adding A New Client
+## Extending a client
 
-For a future `telegram_text`, `wechat_service_account`, or `terminal_cli`, follow this path:
+1. Declare the real wire mode/capabilities in channels/protocol.py and its resolution in channels/modes.py. Keep unimplemented modes explicit.
+2. Select the required prompt blocks/modules in prompts/profiles.py. Keep identity and business evidence in their existing owners.
+3. Add actual capability adapters and exposure to tools where needed; preserve independent execution authorization and truthful unavailable states.
+4. Add an output adapter in replies/client_projection.py and only the required output schema in replies/state.py.
+5. Wire the entry, queue/turn invocation and actual delivery in the client channel. Reuse the existing conversation, memory and service instances.
+6. Update the local development maps and run the relevant mode, prompt, tool, output and real channel behavior checks.
 
-1. Add a value to `ClientMode`.
-2. Add default capabilities in `client_protocol.py`.
-3. Register a `ModeProfile`.
-4. Decide whether the mode is implemented or should degrade.
-5. Add or reuse prompt blocks.
-6. Register a `PromptProfile`.
-7. Add tool layers in `CapabilityRegistry`.
-8. Add an `OutputAdapter` if the client needs field trimming.
-9. Write the thin platform adapter, such as webhook, polling loop, or CLI loop.
-10. Add boundary tests.
-
-The core engine should not need platform-specific branches for normal client additions. Platform adapters should translate external events into Akane's internal request shape, then translate Akane's normalized response back to the platform.
-
-## Boundary Rules
-
-### Prompt Boundaries
-
-- Web scene prompt rules can mention scene, background, BGM, gift, artifact, and resource projection.
-- QQ text prompt rules can mention text chat and platform delivery, but not Web scene rendering or desktop activity.
-- Desktop pet prompt rules can mention local character pack resources, desktop activity, and playback `activity`, but not QQ stickers or Web scene planning.
-- Common prompt blocks must stay platform neutral.
-
-### Tool Boundaries
-
-- `common` can be shared by all clients.
-- `shared_document` and `shared_media` can be shared by QQ and desktop pet.
-- `qq_delivery` is QQ-only.
-- `desktop_workspace` is desktop-only.
-- `web_scene` is Web scene-only.
-- Future filesystem powers should start as desktop-only and low-permission.
-
-### Memory Boundaries
-
-- `profile_user_id` decides ownership.
-- `session_id` decides the current conversation/workspace.
-- Client mode can influence context and tools, but should not split Akane into separate personalities.
-- Desktop observation, screenshots, window titles, and local paths should be treated as temporary context by default.
-- Long-term memory should only receive user-confirmed or conversation-absorbed facts.
-
-### File And Media Boundaries
-
-- QQ attachments and desktop files should enter the same attachment/generated-file core when possible.
-- Shared media tools should operate on workspace handles such as `audio_001`, `file_001`, or `gen_001`.
-- Automatic local file discovery must be added behind explicit user permission or a trusted workspace boundary.
-- Do not add full-disk scanning as a hidden capability.
-
-## Review Checklist
-
-Before merging a new client or a new tool family:
-
-- Does `ClientMode` have a clear value?
-- Does `ModeProfileRegistry` know whether it is implemented or degraded?
-- Does `PromptProfileRegistry` mount only the prompt blocks this client needs?
-- Does `CapabilityRegistry` expose tools through the right layer?
-- Is a hidden tool also blocked by `_normalize_tool_call()`?
-- Does `OutputAdapterRegistry` trim fields that the client should not see?
-- Are there tests proving QQ/Web/Desktop do not inherit each other's special behavior?
-- Did we avoid hardcoding a character name or platform name in common prompt text?
-
-## Current Direction
-
-The current product direction is:
-
-```text
-Prompt blocks by client
--> Tool capabilities by client
--> Documentation and guard tests
--> Desktop workspace/file/media entry points
--> Desktop pet workbench UI
--> Optional new clients such as CLI, Telegram, or WeChat
-```
-
-The main idea is not to make every client identical. It is to let the same Akane core use different bodies cleanly.
+Tests include test_client_protocol, test_client_mode_architecture_docs, test_prompt_builder, test_response_context, test_tool_exposure_wire, test_final_response_contract and the channel/scene suites listed in their maps. Native UI, device audio and production providers require their own environment checks; isolated tests do not claim those have passed.

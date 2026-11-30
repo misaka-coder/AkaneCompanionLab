@@ -14,10 +14,13 @@ import unittest
 
 from capcore_adapter_speech import ASRSessionMode, ASRSessionOpenResult, NormalizedASRSession
 
-from companion_v01.voice_runtime.playback_delivery import VOICE_PLAYBACK_OUTPUT_MODE, VoicePlaybackDeliveryResult
-from companion_v01.voice_runtime.production import AkaneVoiceRuntimeService
-from companion_v01.voice_runtime.realtime_protocol import VoiceRealtimeOpenRequest
-from companion_v01.voice_runtime.thinking_agent import VoiceThinkingStartResult
+from companion_v01.voice.playback.contracts import (
+    VOICE_PLAYBACK_OUTPUT_MODE,
+    VoicePlaybackDeliveryResult,
+)
+from companion_v01.voice.runtime.service import AkaneVoiceRuntimeService
+from companion_v01.voice.realtime.protocol import VoiceRealtimeOpenRequest
+from companion_v01.voice.thinking.context import VoiceThinkingStartResult
 
 
 def _request(**overrides):

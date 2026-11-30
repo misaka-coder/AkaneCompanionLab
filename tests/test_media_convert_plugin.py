@@ -21,33 +21,36 @@ from unittest.mock import patch
 from capcore import InvocationContext
 
 import config
-from companion_v01.mode_profiles import ModeProfileRegistry
+from companion_v01.channels.modes import ModeProfileRegistry
 from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.bot_runtime_components.completion import _host_job_completion_request
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.conversation.job_completions import (
+    host_job_completion_request as _host_job_completion_request,
+)
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.memcore_integration.runtime import MemcoreManager
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.tool_handlers.generated_media import SendFileToolHandler
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.legacy_tool_prompt import render_legacy_json_tool_instruction
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.tool_scheduling import scheduled_tool_spec
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_market import StaticPluginMarket
-from companion_v01.plugin_resources import GeneratedFileResourceProvider
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.handlers.generated_media import SendFileToolHandler
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.tools.scheduling.parameters import scheduled_tool_spec
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.management.market import StaticPluginMarket
+from companion_v01.plugins.host_services.resources import GeneratedFileResourceProvider
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.contracts import ToolExecutionContext
 from scripts.build_plugin_market import build_market
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_resources import services
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_resources import services
 from tests.test_media_skill_shell_profile_m68 import _FakeEmbeddingProvider, _FakeLLM
 
 
@@ -294,12 +297,8 @@ class MediaPluginInstallationTests(unittest.IsolatedAsyncioTestCase):
             handlers = engine._resolve_tool_handlers(
                 client_context=client, profile_user_id="owner", session_id="session"
             )
-            prompt = AkaneMemoryEngine._build_tool_prompt_context(
-                engine, allow_tool_call=True, client_context=client, profile_user_id="owner", session_id="session"
-            )
-            self.assertNotIn("convert_media_file", prompt)
+            self.assertNotIn("convert_media_file", handlers)
             self.assertEqual(CAPABILITY_ID in handlers, installed)
-            self.assertEqual(CAPABILITY_ID in prompt, installed)
             native = build_openai_native_tool_specs(handlers)
             if installed:
                 handler = handlers[CAPABILITY_ID]
@@ -307,7 +306,6 @@ class MediaPluginInstallationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(spec.execution_class, "long_task")
                 self.assertEqual(handler.background_job_policy(), ("agent", "timeline"))
                 self.assertEqual(native[0]["function"]["parameters"], scheduled_tool_spec(spec).input_schema)
-                self.assertEqual(handler.build_prompt_instruction(), render_legacy_json_tool_instruction(spec, argument_envelope=True))
                 args = {"source_id": "audio_001", "output_format": "mp3", "speed_ratio": 1.25}
                 self.assertEqual(
                     handler.normalize_call({"type": CAPABILITY_ID, **args}),

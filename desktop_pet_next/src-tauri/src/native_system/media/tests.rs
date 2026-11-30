@@ -1,3 +1,6 @@
+use crate::native_system::media::cover::{
+    build_system_media_cover_payload, SystemMediaCoverCache, MAX_SYSTEM_MEDIA_COVER_BYTES,
+};
 use crate::native_system::media::models::SystemMediaSnapshot;
 use crate::native_system::media::outcomes::{
     system_media_control_early_outcome, system_media_control_post_send_outcome,
@@ -5,7 +8,9 @@ use crate::native_system::media::outcomes::{
 };
 use crate::native_system::media::timeline::estimate_media_position;
 #[cfg(windows)]
-use crate::native_system::media::windows::system_media_session_candidates_windows;
+use crate::native_system::media::windows::{
+    read_current_system_media_cover_windows, system_media_session_candidates_windows,
+};
 
 fn media_snapshot(
     ok: bool,
@@ -32,6 +37,8 @@ fn media_snapshot(
         media_type: "unknown".to_string(),
         timeline_updated_at: 0,
         playback_rate: 1.0,
+        has_cover: false,
+        cover_key: String::new(),
     }
 }
 
@@ -46,6 +53,100 @@ fn live_media_snapshot_probe() {
         "MEDIA_PROBE {}",
         serde_json::json!({"elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "sessions": snapshots})
     );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "reads the interactive user's live media cover thumbnail"]
+fn live_media_cover_probe() {
+    let first_started = std::time::Instant::now();
+    let first = read_current_system_media_cover_windows(None).expect("live cover read 1");
+    let first_ms = first_started.elapsed().as_secs_f64() * 1000.0;
+    let second_started = std::time::Instant::now();
+    let second = read_current_system_media_cover_windows(Some(&first.track_key)).expect("live cover read 2");
+    let second_ms = second_started.elapsed().as_secs_f64() * 1000.0;
+    let mismatch = read_current_system_media_cover_windows(Some("wrong::track::key")).expect("mismatch check");
+    println!(
+        "COVER_PROBE {}",
+        serde_json::json!({
+            "first": {
+                "ok": first.ok,
+                "status": first.status,
+                "reason": first.reason,
+                "trackKey": first.track_key,
+                "coverKey": first.cover_key,
+                "mimeType": first.mime_type,
+                "bytes": first.bytes,
+                "cached": first.cached,
+                "dataUrlPrefix": first.data_url.chars().take(36).collect::<String>(),
+                "elapsedMs": first_ms
+            },
+            "second": {
+                "ok": second.ok,
+                "status": second.status,
+                "coverKey": second.cover_key,
+                "cached": second.cached,
+                "elapsedMs": second_ms
+            },
+            "mismatch": {
+                "ok": mismatch.ok,
+                "status": mismatch.status,
+                "reason": mismatch.reason
+            }
+        })
+    );
+}
+
+#[test]
+fn cover_payload_validates_mime_size_and_empty_fallback() {
+    let empty = build_system_media_cover_payload("track-a", &[]);
+    assert!(!empty.ok);
+    assert_eq!(empty.status, "empty");
+
+    let oversized = vec![0xFFu8; MAX_SYSTEM_MEDIA_COVER_BYTES + 1];
+    let too_large = build_system_media_cover_payload("track-a", &oversized);
+    assert!(!too_large.ok);
+    assert_eq!(too_large.status, "too_large");
+
+    let bad = build_system_media_cover_payload("track-a", b"not-an-image");
+    assert!(!bad.ok);
+    assert_eq!(bad.status, "unsupported_format");
+
+    let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    let ready = build_system_media_cover_payload("track-a", &png);
+    assert!(ready.ok);
+    assert_eq!(ready.status, "ready");
+    assert_eq!(ready.mime_type, "image/png");
+    assert!(ready.cover_key.starts_with("smtc:"));
+    assert!(ready.data_url.starts_with("data:image/png;base64,"));
+    assert_eq!(ready.bytes, png.len());
+    assert!(!ready.cached);
+}
+
+#[test]
+fn cover_cache_enforces_lru_eviction_and_marks_hits_cached() {
+    let mut cache = SystemMediaCoverCache::new(2);
+    let jpg_a = [0xFFu8, 0xD8, 0xFF, 0xE0, 1];
+    let jpg_b = [0xFFu8, 0xD8, 0xFF, 0xE0, 2];
+    let jpg_c = [0xFFu8, 0xD8, 0xFF, 0xE0, 3];
+
+    let a = build_system_media_cover_payload("track-a", &jpg_a);
+    let b = build_system_media_cover_payload("track-b", &jpg_b);
+    let c = build_system_media_cover_payload("track-c", &jpg_c);
+
+    cache.put(a.clone());
+    cache.put(b.clone());
+    assert_eq!(cache.peek_cover_key("track-a"), Some(a.cover_key.clone()));
+
+    // Touch track-a so track-b becomes least recently used.
+    let hit_a = cache.get("track-a").expect("hit a");
+    assert!(hit_a.cached);
+    assert_eq!(hit_a.cover_key, a.cover_key);
+
+    cache.put(c.clone());
+    assert!(cache.get("track-b").is_none());
+    assert!(cache.get("track-a").is_some());
+    assert!(cache.get("track-c").is_some());
 }
 
 #[test]

@@ -12,11 +12,12 @@ from akane_plugin.contracts import PluginInvocationContext
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from ..deployment_security import AdminWriteAuth
-from ..extension_management import ExtensionManagementService
-from ..plugin_result_projection import MAX_PLUGIN_RESPONSE_BYTES, project_capability_result
-from ..host_jobs import HostJobOwner, HostJobStore, JOB_TERMINAL_STATUSES
-from ..tool_continuation import job_followup
+from companion_v01.host.security.deployment import AdminWriteAuth
+from ..plugins.management.service import ExtensionManagementService
+from ..plugins.results.projection import MAX_PLUGIN_RESPONSE_BYTES, project_capability_result
+from companion_v01.jobs.contracts import HostJobOwner, JOB_TERMINAL_STATUSES
+from companion_v01.jobs.store.service import HostJobStore
+from ..tools.results.continuation import job_followup
 
 
 MAX_PLUGIN_REQUEST_BYTES = 16 * 1024

@@ -85,16 +85,81 @@ function Get-AkaneBackendPortDecision {
     if (-not (Test-AkaneInstanceHealth -Health $Health -ExpectedInstanceId $ExpectedInstanceId)) {
         return "reject"
     }
-    # A normal start is an activation request. Reusing a verified, managed
-    # backend keeps the user's session, memory writer and channel leases alive.
-    # Restart is an explicit maintenance action, never an implicit consequence
-    # of double-clicking the launcher. Keep ReuseBackend for compatibility with
-    # older callers, but do not require it for the safe default.
-    if ($ManagedProcess -and ($ReuseBackend -or -not $RestartBackend)) {
-        return "reuse"
-    }
-    if ($ManagedProcess -and $RestartBackend) {
+    if ($ManagedProcess) {
+        # Start reloads code by default. Only an explicit developer request reuses it.
+        if ($ReuseBackend -and -not $RestartBackend) { return "reuse" }
         return "stop"
     }
     return "reject"
+}
+
+function Wait-AkaneBackendRestartReady {
+    param(
+        [int]$Port,
+        [int]$ProcessId,
+        [switch]$Force
+    )
+
+    # The public BAT uses Windows PowerShell; maintenance also uses PowerShell 7.
+    # This client supports both and never sends local credentials through a proxy.
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(55)
+    if (-not [string]::IsNullOrWhiteSpace([string]$env:AKANE_ADMIN_TOKEN)) {
+        $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $env:AKANE_ADMIN_TOKEN)
+    }
+    $waitingStatus = ""
+    try {
+        while ($true) {
+            $response = $client.PostAsync("http://127.0.0.1:$Port/control-center/backend-restart/prepare", $null).GetAwaiter().GetResult()
+            try {
+                $null = $response.EnsureSuccessStatusCode()
+                $prepared = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+            } finally {
+                $response.Dispose()
+            }
+            if ([int]$prepared.processId -ne $ProcessId) {
+                throw "backend_restart_process_changed"
+            }
+            if ($prepared.ok -and [string]$prepared.status -eq "ready") {
+                return
+            }
+            $drainPending = ([string]$prepared.status -eq "preparing" -and [string]$prepared.reason -eq "writer_shutdown_in_progress")
+            if ([string]$prepared.status -notin @("busy", "preparing") -or ($Force -and $drainPending)) {
+                $detail = @()
+                if ($prepared.PSObject.Properties.Name -contains "detail") {
+                    foreach ($item in @($prepared.detail)) {
+                        if ($null -eq $item) { continue }
+                        $failures = @(@($item.failures) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                        $line = ("{0}: {1}" -f [string]$item.botId, [string]$item.engine).Trim(" :")
+                        if ($failures.Count -gt 0) { $line = "$line [$($failures -join ',')]" }
+                        if (-not [string]::IsNullOrWhiteSpace($line)) { $detail += $line }
+                    }
+                }
+                $detailText = if ($detail.Count -gt 0) { " (" + ($detail -join "; ") + ")" } else { "" }
+                if ($Force) {
+                    Write-Host "[WARN] Backend drain did not finish: $($prepared.reason)$detailText." -ForegroundColor Yellow
+                    Write-Host "[WARN] Continuing because -ForceRestart was requested; unflushed writes may be lost." -ForegroundColor Yellow
+                    return
+                }
+                throw ("Backend restart preparation failed: $($prepared.reason)$detailText. " +
+                    "The old backend (PID $ProcessId) is still running with its writers closed and cannot keep serving. " +
+                    "Close Akane, then rerun the launcher with -ForceRestart (or end that process manually).")
+            }
+            if ($waitingStatus -ne [string]$prepared.status) {
+                if ([string]$prepared.status -eq "preparing") {
+                    Write-Host "[INFO] Waiting for backend writers to finish shutting down. Keep this window open; Ctrl+C cancels the wait."
+                } else {
+                    Write-Host "[INFO] Waiting for current conversations to finish before restarting. Keep this window open; Ctrl+C cancels the wait."
+                }
+                $waitingStatus = [string]$prepared.status
+            }
+            Start-Sleep -Seconds 1
+        }
+    } finally {
+        $client.Dispose()
+    }
 }

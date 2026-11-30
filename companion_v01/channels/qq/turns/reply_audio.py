@@ -8,12 +8,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from companion_v01.runtime_settings import runtime_setting
-from companion_v01.tts_provider_runtime import (
-    resolve_tts_runtime_provider as _resolve_tts_runtime_provider,
-)
-from companion_v01.tts_provider_runtime import (
-    synthesize_tts_resolution,
+from companion_v01.configuration.runtime import runtime_setting
+from companion_v01.voice.tts.providers import resolve_tts_runtime_provider as _resolve_tts_runtime_provider
+from companion_v01.voice.tts.providers import (
+    synthesize_reply_tts_resolution as synthesize_tts_resolution,
     tts_resolution_failure,
 )
 
@@ -38,7 +36,7 @@ def _run_async_safely(awaitable: Any) -> Any:
 
 
 def _resolve_qq_tts_profile_user_id(*, config_module: Any, context: Any, settings: Any = None) -> str:
-    from companion_v01.tts_connection_source import qq_voice_config_profile
+    from companion_v01.voice.tts.connections import qq_voice_config_profile
 
     return qq_voice_config_profile(config_module, context, settings)
 
@@ -102,14 +100,15 @@ def _synthesize_qq_voice_file(
     )
     payload = {
         "text": clean_text,
-        "real_user_id": str(getattr(context, "profile_user_id", "") or tts_profile_user_id),
-        "profile_user_id": str(getattr(context, "profile_user_id", "") or tts_profile_user_id),
+        "real_user_id": str(getattr(context, "profile_user_id", "") or ""),
+        "profile_user_id": str(getattr(context, "profile_user_id", "") or ""),
+        "actor_profile_user_id": str(getattr(context, "actor_profile_user_id", "") or ""),
         "character_pack_id": str(getattr(context, "character_pack_id", "") or ""),
         "session_id": str(getattr(context, "session_id", "") or ""),
         "client_mode": "qq",
         "emotion": str(emotion or "").strip(),
     }
-    from companion_v01.speech_policy import character_speech_policy
+    from companion_v01.voice.policy import character_speech_policy
     expects_speech_units = utterances is not None or bool(
         character_speech_policy(engine, payload["character_pack_id"])
     )
@@ -132,13 +131,13 @@ def _synthesize_qq_voice_file(
             "resolution_status": str(resolution.get("status") or ""),
             "tts_profile_user_id": tts_profile_user_id,
         }
-    from companion_v01.tts_service import TTSServiceError
+    from companion_v01.voice.tts.service import TTSServiceError
     try:
         if expects_speech_units and utterances is None:
             raise TTSServiceError("speech_units_required", outcome_known=True)
         if utterances is not None:
-            from companion_v01.tts_provider_runtime import synthesize_speech_units
-            synthesis = _run_async_safely(synthesize_speech_units(
+            from companion_v01.voice.tts.providers import synthesize_reply_speech_units
+            synthesis = _run_async_safely(synthesize_reply_speech_units(
                 engine=engine, units=utterances, payload=payload, max_segments=max_voice_segments,
             ))
         else:

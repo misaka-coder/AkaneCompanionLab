@@ -1,0 +1,37 @@
+# Change to "v0.2" to try the experiment. "legacy" preserves the existing prompt.
+# A new turn reads these files; an ongoing turn retains its captured selection.
+variant = "v0.2"
+
+# requires = all-of(list of any-of(clause)). One clause means "any of these";
+# several clauses mean every clause must be satisfied by one of its tools.
+# Omit it to attach unconditionally; an empty clause is rejected as unreadable.
+
+[[guidance]]
+path = "TOOL EXECUTION / INFORMATION RETRIEVAL"
+file = "retrieval.md"
+requires = [["web_search", "browser_page", "retrieve_memory", "browse_memory"]]
+
+[[guidance]]
+path = "CURRENT REQUEST / CONTEXT INTERPRETATION"
+file = "context_interpretation.md"
+
+[[guidance]]
+path = "TOOL EXECUTION / GOAL MANAGEMENT"
+file = "goals.md"
+requires = [["manage_goal"]]
+
+[[guidance]]
+path = "TOOL EXECUTION / NON-BLOCKING QUESTIONS"
+file = "questions.md"
+requires = [["manage_question"]]
+
+[[guidance]]
+path = "TOOL EXECUTION / AGENT COLLABORATION"
+file = "agents.md"
+requires = [["agent_message"]]
+
+[[guidance]]
+path = "TOOL EXECUTION / ASYNC TASKS"
+file = "async.md"
+requires = [["read_task_output"], ["cancel_task"]]
+async_required = true

@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 from akane_paths import ensure_akane_data_paths, has_explicit_akane_data_root
 
@@ -90,8 +90,8 @@ class Settings(BaseSettings):
     PROMPT_CACHE_RETENTION: str = ""
 
     # === 本地通用执行（TrustedLocalExecutor，Phase 3.3）===
-    # 宿主冻结的开关与路径。默认全部关闭：未启用时 exec_run/exec_status/
-    # exec_cancel 完全不进入模型 schema。这些不是部署模式枚举，只是本地
+    # 宿主冻结的开关与路径。默认全部关闭：未启用时 run_command/read_task_output/
+    # cancel_task 完全不进入模型 schema。这些不是部署模式枚举，只是本地
     # 执行提供者的宿主配置面；云端/群聊等画像约束由能力模块 modes 决定。
     EXECUTION_ENABLED: bool = False
     # QQ 执行宿主总闸。默认关闭；开启后仍需主人在目标私聊/群聊用 /shell
@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     LLM_REASONING_EFFORT: str = ""
     LLM_AUX_REASONING_EFFORT: str = ""
     LLM_CHAT_REASONING_EFFORT: str = ""
+    LLM_CHAT_REQUEST_TIMEOUT: float = 300.0
     LLM_DISABLE_RESPONSE_STORAGE: bool = True
     LLM_CONTEXT_WINDOW: int = 0
     LLM_AUTO_COMPACT_TOKEN_LIMIT: int = 0
@@ -166,20 +167,42 @@ class Settings(BaseSettings):
     MEMCORE_ENABLE_FLAVOR: bool = True
     # 影子检索对比开关；只记录结构化统计，不改变用户可见回复
     MEMCORE_SHADOW_COMPARE: bool = False
-    # MemCore V2 raw projection 达到多少 tokens 后触发差值压缩
-    MEMCORE_RAW_TOKEN_TRIGGER: int = 48000
-    # 触发后计划压缩的旧 raw token 比例；实际切点对齐完整 turn/component
-    MEMCORE_RAW_TOKEN_BATCH_RATIO: float = 0.67
+    # 两级软触发均按供应商回报的正常聊天总输入（包含缓存命中）。
+    MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER: int = Field(default=200000, gt=0)
+    MEMCORE_HISTORY_COMPACTION_RATIO: float = Field(default=0.9, gt=0.0, lt=1.0)
+    # 角色会话（桌宠、书桌对话、主人私聊与 QQ 群聊）可选独立 MemCore 覆盖；留空跟随全局/工作会话默认
+    MEMCORE_CHARACTER_TOOL_CARD_INPUT_TOKEN_TRIGGER: int | None = Field(default=None, gt=0)
+    MEMCORE_CHARACTER_HISTORY_COMPACTION_RATIO: float | None = Field(default=None, gt=0.0, lt=1.0)
+    MEMCORE_CHARACTER_EPISODIC_VISIBLE_MAX: int | None = Field(default=None, ge=1)
+    MEMCORE_CHARACTER_EPISODIC_COMPACT_TRIGGER_COUNT: int | None = Field(default=None, ge=1)
+    MEMCORE_CHARACTER_EPISODIC_COMPACT_BATCH_SIZE: int | None = Field(default=None, ge=1)
+    MEMCORE_CHARACTER_SEMANTIC_VISIBLE_LIMIT: int | None = Field(default=None, ge=1)
+
+    @field_validator(
+        "MEMCORE_CHARACTER_TOOL_CARD_INPUT_TOKEN_TRIGGER",
+        "MEMCORE_CHARACTER_HISTORY_COMPACTION_RATIO",
+        "MEMCORE_CHARACTER_EPISODIC_VISIBLE_MAX",
+        "MEMCORE_CHARACTER_EPISODIC_COMPACT_TRIGGER_COUNT",
+        "MEMCORE_CHARACTER_EPISODIC_COMPACT_BATCH_SIZE",
+        "MEMCORE_CHARACTER_SEMANTIC_VISIBLE_LIMIT",
+        mode="before",
+    )
+    @classmethod
+    def _empty_optional_memcore_character_to_none(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+    # 只决定二级摘要的发送方式，不改变用量采集和触发。
     MEMCORE_COMPACTION_REQUEST_MODE: str = Field(default="independent", pattern="^(independent|chat_prefix)$")
-    MEMCORE_WORKING_TOKEN_TRIGGER: int = Field(default=200000, ge=0)
     # 单次结构化检索结果可回填给模型的 token 预算；0 表示不设预算
     MEMCORE_RETRIEVAL_RESULT_TOKEN_BUDGET: int = 0
     # 原生时间线单页 token 上限；MemCore 按完整逻辑单元分页，0/省略模型参数使用此值
     MEMCORE_NATIVE_TIMELINE_PAGE_TOKEN_BUDGET: int = 12000
     # 后台压缩全局 worker 数；与用户聊天/工具并行度无关
     MEMCORE_COMPACTION_WORKERS: int = 1
-    # MemCore 单次摘要/语义请求的传输上限；停机信号会阻止后续重试和晚到提交
-    MEMCORE_LLM_TIMEOUT_SECONDS: float = 55.0
+    # MemCore 单次摘要/语义请求的传输上限（默认 180 秒，范围 1–600 秒）；非整轮重试总预算
+    # 长前缀与慢模型共用此预算；停机信号会阻止后续重试和晚到提交
+    MEMCORE_LLM_TIMEOUT_SECONDS: float = 180.0
     # 一次压缩重试仍失败后，同 namespace 暂停后台摘要的秒数
     MEMCORE_COMPACTION_FAILURE_COOLDOWN_SECONDS: float = 60.0
     # 可选的宿主级专用摘要模型；留空时跟随该会话的聊天模型和接口。
@@ -188,16 +211,6 @@ class Settings(BaseSettings):
     MEMCORE_SUMMARY_BASE_URL: str = ""
     MEMCORE_SUMMARY_MODEL_NAME: str = ""
     MEMCORE_SUMMARY_API_PROTOCOL: str = "auto"
-    # 工具结果终局紧凑投影策略（部署级开关，不属角色人格能力）：
-    #   full_until_raw_compaction = 完整结果直到 raw compaction（默认，零行为差异）
-    #   compact_after_terminal    = 终局后长工具结果改为可回读紧凑回执
-    #   compact_arguments_after_terminal = 终局后收起长字符串参数与长结果，原文可回读
-    # 非法值在配置加载阶段直接报错，不静默回退。
-    MEMCORE_OPERATION_PROJECTION_POLICY: str = "full_until_raw_compaction"
-    # 参数与结果收起后须节省的原文字节比例；只在回合结束时结算并冻结。
-    MEMCORE_OPERATION_SETTLEMENT_MIN_SAVED_RATIO: float = Field(default=0.3, gt=0.0, lt=1.0)
-    MEMCORE_OPERATION_ARGUMENT_MIN_UTF8_BYTES: int = 1024
-    MEMCORE_OPERATION_ARGUMENT_PREVIEW_CHARS: int = 96
     # === LLM 密钥 & 接入 ===
     # 键位角色：
     #   TEXT   = 辅助任务（路由判断、记忆总结、时间解析等）[必填，至少有一个 key]
@@ -244,12 +257,27 @@ class Settings(BaseSettings):
     VISION_PROMPT_VERSION: str = "v1"
     # 是否自动对场景触发视觉观察
     VISION_AUTO_SCENE_OBSERVE: bool = True
-    # 是否自动对礼物触发视觉观察
-    VISION_AUTO_GIFT_OBSERVE: bool = True
     # 是否自动对装扮触发视觉观察
     VISION_AUTO_OUTFIT_OBSERVE: bool = True
     # 单张图片最大字节数（默认 8 MB）
     VISION_MAX_IMAGE_BYTES: int = 8 * 1024 * 1024
+    # 原始图片输入上限（默认 30 MB）。超过此值直接拒绝，不进入优化。
+    VISION_MAX_IMAGE_INPUT_BYTES: int = 30 * 1024 * 1024
+    # 普通视觉输入的优化目标体积（默认 2 MB）。达到即停止，不强求更小。
+    VISION_IMAGE_TARGET_BYTES: int = 2 * 1024 * 1024
+    # 解码前像素上限（默认 40 MP），用于挡住解压炸弹。
+    VISION_IMAGE_MAX_PIXELS: int = 40 * 1024 * 1024
+    # 可选的输出分辨率硬上限（长边像素）。0 表示不限制，仅在体积需要时才降分辨率。
+    VISION_IMAGE_MAX_DIMENSION: int = 0
+    # 像素数不超过此值时才尝试像素级无损编码（本机约 2.4 秒/MP）。0 表示关闭。
+    VISION_IMAGE_LOSSLESS_MAX_PIXELS: int = 0
+    # 重编码收益低于此比例时保留原图，避免为微小收益生成另一套像素。
+    VISION_IMAGE_MIN_GAIN_RATIO: float = 0.15
+    # 单次请求体预算（含 base64、JSON 与其他消息）及其预留。
+    VISION_MAX_REQUEST_BODY_BYTES: int = 24 * 1024 * 1024
+    VISION_REQUEST_BODY_RESERVE_BYTES: int = 4 * 1024 * 1024
+    # 允许输出的图片格式，逗号分隔。
+    VISION_IMAGE_OUTPUT_FORMATS: str = "png,webp,jpeg"
 
     # === 云端图像生成 / 编辑 ===
     IMAGE_GENERATION_ENABLED: bool = False
@@ -316,7 +344,7 @@ class Settings(BaseSettings):
     # 是否允许根据系统媒体的歌名/歌手访问在线歌词 provider
     MUSIC_ONLINE_LYRICS_ENABLED: bool = True
     # syncedlyrics provider 顺序，逗号分隔
-    MUSIC_ONLINE_LYRICS_PROVIDERS: str = "Lrclib,NetEase,Musixmatch,Megalobiz"
+    MUSIC_ONLINE_LYRICS_PROVIDERS: str = "NetEase,Lrclib"
 
     # === 公开访问保护 & 限流 ===
     # 总开关
@@ -351,6 +379,13 @@ class Settings(BaseSettings):
     NATIVE_TOOL_DECISION_ALLOWLIST: str = "*"
     # AnySearch MCP 单次调用超时。batch_search 可能同时覆盖多个查询，默认比普通本地 MCP 更宽松。
     WEB_SEARCH_MCP_TIMEOUT_SECONDS: float = 35.0
+    # web_search 的 REST 提供方：auto / anysearch / deepseek。
+    # auto 只在显式配置 DEEPSEEK_SEARCH_API_KEY 时选 DeepSeek，既有 AnySearch 部署不受影响。
+    WEB_SEARCH_PROVIDER: str = "auto"
+    # DeepSeek 官方 Search/Fetch API 的 Key；留空时 deepseek 会回退到指向官方 DeepSeek 的聊天 Key。
+    DEEPSEEK_SEARCH_API_KEY: str = ""
+    # DeepSeek 官方 API 根地址；Search/Fetch 端点由客户端拼接。
+    DEEPSEEK_SEARCH_API_HOST: str = "https://api.deepseek.com"
     # 单次模型决策若既不是合法工具调用也不是可交付回复，最多生成几次。
     CHAT_MODEL_DECISION_MAX_ATTEMPTS: int = 3
     # Akane 可访问的单一文件工作区；留空时使用桌面/Akane Workspace
@@ -407,6 +442,8 @@ class Settings(BaseSettings):
     QQ_ATTACHMENT_READY_WAIT_SECONDS: float = 8.0
     # 多消息段发送间隔（秒）
     QQ_REPLY_SEGMENT_DELAY_SECONDS: float = 0.8
+    # 多消息段发送间隔的随机抖动上限（秒）；实际间隔 = 间隔 + uniform(0, 抖动)
+    QQ_REPLY_SEGMENT_DELAY_JITTER_SECONDS: float = 0.4
     # 事件最大有效时间（秒），超时丢弃
     QQ_EVENT_MAX_AGE_SECONDS: int = 300
     # 允许处理过期事件
@@ -417,6 +454,7 @@ class Settings(BaseSettings):
     QQ_ATTACHMENT_MAX_BYTES: int = 64 * 1024 * 1024
     # OneBot 附件首次物化失败时，私有重试定位信息最多保留多久（秒）
     QQ_ATTACHMENT_SOURCE_LOCATOR_TTL_SECONDS: int = 7 * 24 * 60 * 60
+    QQ_GROUP_MEDIA_CACHE_RETENTION_DAYS: int = 0
     # QQ 文本消息附件最大读取字节数
     QQ_TEXT_ATTACHMENT_MAX_READ_BYTES: int = 256 * 1024
 
@@ -425,6 +463,8 @@ class Settings(BaseSettings):
     BACKGROUND_DEFAULT_WORKERS: int = 1
     # 附件处理并发 Worker 数
     BACKGROUND_ATTACHMENT_WORKERS: int = 3
+    # 工作会话并发上限；0=不限制，正整数=超出排队。仅后端重建时生效。
+    BACKGROUND_SUBAGENT_WORKERS: int = Field(default=0, ge=0)
 
     # === 远程媒体 (yt-dlp) ===
     # 仅当系统 DNS 返回 Fake-IP 时，用加密公网 DNS 重新解析；不放行内网 IP。
@@ -531,6 +571,13 @@ _RETIRED_HOST_ENV_KEYS = {
     "REMOTE_MEDIA_YTDLP_COOKIES_FROM_BROWSER",
     "WEB_IDENTITY_MODE",
     "MEMORY_BACKEND",
+    "MEMCORE_RAW_TOKEN_TRIGGER",
+    "MEMCORE_RAW_TOKEN_BATCH_RATIO",
+    "MEMCORE_WORKING_TOKEN_TRIGGER",
+    "MEMCORE_OPERATION_PROJECTION_POLICY",
+    "MEMCORE_OPERATION_SETTLEMENT_MIN_SAVED_RATIO",
+    "MEMCORE_OPERATION_ARGUMENT_MIN_UTF8_BYTES",
+    "MEMCORE_OPERATION_ARGUMENT_PREVIEW_CHARS",
 }
 
 _RENAMED_ENV_KEYS = {
@@ -633,10 +680,15 @@ def _apply_settings(s: Settings) -> None:
     global CHAT_SUPPORTS_IMAGES
     global VISION_API_KEY, VISION_BASE_URL, VISION_MODEL_NAME, VISION_API_PROTOCOL
     global LLM_THINKING_MODE, LLM_REASONING_EFFORT, LLM_AUX_REASONING_EFFORT, LLM_CHAT_REASONING_EFFORT
+    global LLM_CHAT_REQUEST_TIMEOUT
     global LLM_DISABLE_RESPONSE_STORAGE
     global LLM_CONTEXT_WINDOW, LLM_AUTO_COMPACT_TOKEN_LIMIT
     global VISION_ENABLED, VISION_REQUEST_TIMEOUT, VISION_PROMPT_VERSION
-    global VISION_AUTO_SCENE_OBSERVE, VISION_AUTO_GIFT_OBSERVE, VISION_AUTO_OUTFIT_OBSERVE, VISION_MAX_IMAGE_BYTES
+    global VISION_MAX_IMAGE_BYTES
+    global VISION_MAX_IMAGE_INPUT_BYTES, VISION_IMAGE_TARGET_BYTES, VISION_IMAGE_MAX_PIXELS
+    global VISION_IMAGE_MAX_DIMENSION, VISION_IMAGE_LOSSLESS_MAX_PIXELS, VISION_IMAGE_MIN_GAIN_RATIO
+    global VISION_MAX_REQUEST_BODY_BYTES, VISION_REQUEST_BODY_RESERVE_BYTES
+    global VISION_IMAGE_OUTPUT_FORMATS
     global IMAGE_GENERATION_ENABLED, IMAGE_GENERATION_BASE_URL, IMAGE_GENERATION_API_KEY, IMAGE_GENERATION_MODEL
     global IMAGE_GENERATION_TIMEOUT_SECONDS, IMAGE_GENERATION_MAX_INPUT_IMAGES, IMAGE_GENERATION_MAX_OUTPUT_IMAGES
     global IMAGE_GENERATION_MAX_IMAGE_BYTES, IMAGE_GENERATION_MAX_TOTAL_INPUT_BYTES, IMAGE_GENERATION_MAX_OUTPUT_BYTES
@@ -660,6 +712,7 @@ def _apply_settings(s: Settings) -> None:
     global ENABLE_PROGRESSIVE_CAPABILITY_DISCOVERY
     global NATIVE_TOOL_DECISION_ALLOWLIST
     global WEB_SEARCH_MCP_TIMEOUT_SECONDS, CHAT_MODEL_DECISION_MAX_ATTEMPTS
+    global WEB_SEARCH_PROVIDER, DEEPSEEK_SEARCH_API_KEY, DEEPSEEK_SEARCH_API_HOST
     global AKANE_WORKSPACE_ROOT, AKANE_WORKSPACE_MAX_READ_BYTES
     global QQ_BRIDGE_ENABLED, QQ_ONEBOT_HTTP_URL, QQ_ONEBOT_CACHE_ROOTS, QQ_CHANNEL_PROFILE_REF, QQ_BOT_QQ
     global QQ_WEBHOOK_SECRET, QQ_ONEBOT_ACCESS_TOKEN, QQ_CHARACTER_PACK_ID
@@ -677,14 +730,19 @@ def _apply_settings(s: Settings) -> None:
         QQ_GROUP_ATTENTION_TTL_SECONDS, \
         QQ_GROUP_ATTENTION_DELAY_SECONDS, \
         QQ_GROUP_ATTENTION_IDLE_COOLDOWN_SECONDS
-    global QQ_ATTACHMENT_DEBOUNCE_SECONDS, QQ_ATTACHMENT_READY_WAIT_SECONDS, QQ_REPLY_SEGMENT_DELAY_SECONDS
+    global \
+        QQ_ATTACHMENT_DEBOUNCE_SECONDS, \
+        QQ_ATTACHMENT_READY_WAIT_SECONDS, \
+        QQ_REPLY_SEGMENT_DELAY_SECONDS, \
+        QQ_REPLY_SEGMENT_DELAY_JITTER_SECONDS
     global QQ_EVENT_MAX_AGE_SECONDS, QQ_ALLOW_STALE_EVENTS
     global \
         QQ_ATTACHMENT_DOWNLOAD_TIMEOUT, \
         QQ_ATTACHMENT_MAX_BYTES, \
         QQ_ATTACHMENT_SOURCE_LOCATOR_TTL_SECONDS, \
+        QQ_GROUP_MEDIA_CACHE_RETENTION_DAYS, \
         QQ_TEXT_ATTACHMENT_MAX_READ_BYTES
-    global BACKGROUND_DEFAULT_WORKERS, BACKGROUND_ATTACHMENT_WORKERS
+    global BACKGROUND_DEFAULT_WORKERS, BACKGROUND_ATTACHMENT_WORKERS, BACKGROUND_SUBAGENT_WORKERS
     global REMOTE_MEDIA_YTDLP_COOKIEFILE
     global PUBLIC_URL_DNS_FALLBACK_ENABLED
     global REMOTE_MEDIA_YTDLP_USER_AGENT, REMOTE_MEDIA_YTDLP_REFERER
@@ -726,19 +784,22 @@ def _apply_settings(s: Settings) -> None:
     global OWNER_PRIVATE_SESSION_SHARED
     global OWNER_PRIVATE_GROUP_MEMORY_MIRROR
     global \
-        MEMCORE_RAW_TOKEN_TRIGGER, \
-        MEMCORE_RAW_TOKEN_BATCH_RATIO, \
+        MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER, \
+        MEMCORE_HISTORY_COMPACTION_RATIO, \
+        MEMCORE_CHARACTER_TOOL_CARD_INPUT_TOKEN_TRIGGER, \
+        MEMCORE_CHARACTER_HISTORY_COMPACTION_RATIO, \
+        MEMCORE_CHARACTER_EPISODIC_VISIBLE_MAX, \
+        MEMCORE_CHARACTER_EPISODIC_COMPACT_TRIGGER_COUNT, \
+        MEMCORE_CHARACTER_EPISODIC_COMPACT_BATCH_SIZE, \
+        MEMCORE_CHARACTER_SEMANTIC_VISIBLE_LIMIT, \
         MEMCORE_RETRIEVAL_RESULT_TOKEN_BUDGET, \
         MEMCORE_NATIVE_TIMELINE_PAGE_TOKEN_BUDGET, \
         MEMCORE_COMPACTION_WORKERS, \
         MEMCORE_LLM_TIMEOUT_SECONDS
     global MEMCORE_COMPACTION_FAILURE_COOLDOWN_SECONDS
-    global MEMCORE_COMPACTION_REQUEST_MODE, MEMCORE_WORKING_TOKEN_TRIGGER
+    global MEMCORE_COMPACTION_REQUEST_MODE
     global MEMCORE_SUMMARY_API_KEY, MEMCORE_SUMMARY_BASE_URL
     global MEMCORE_SUMMARY_MODEL_NAME, MEMCORE_SUMMARY_API_PROTOCOL
-    global MEMCORE_OPERATION_PROJECTION_POLICY
-    global MEMCORE_OPERATION_SETTLEMENT_MIN_SAVED_RATIO
-    global MEMCORE_OPERATION_ARGUMENT_MIN_UTF8_BYTES, MEMCORE_OPERATION_ARGUMENT_PREVIEW_CHARS
     global WHISPER_CACHE_DIR
     global MASTER_QQ, AKANE_ADMIN_TOKEN, AKANE_DESKTOP_SATELLITE_TOKEN, PORT, HOST
 
@@ -762,6 +823,7 @@ def _apply_settings(s: Settings) -> None:
     LLM_REASONING_EFFORT = str(s.LLM_REASONING_EFFORT or "").strip().lower()
     LLM_AUX_REASONING_EFFORT = str(s.LLM_AUX_REASONING_EFFORT or "").strip().lower()
     LLM_CHAT_REASONING_EFFORT = str(s.LLM_CHAT_REASONING_EFFORT or "").strip().lower()
+    LLM_CHAT_REQUEST_TIMEOUT = float(max(5.0, min(600.0, float(s.LLM_CHAT_REQUEST_TIMEOUT))))
     LLM_DISABLE_RESPONSE_STORAGE = bool(s.LLM_DISABLE_RESPONSE_STORAGE)
     LLM_CONTEXT_WINDOW = max(0, int(s.LLM_CONTEXT_WINDOW or 0))
     LLM_AUTO_COMPACT_TOKEN_LIMIT = max(0, int(s.LLM_AUTO_COMPACT_TOKEN_LIMIT or 0))
@@ -774,9 +836,23 @@ def _apply_settings(s: Settings) -> None:
     VISION_REQUEST_TIMEOUT = float(max(1.0, s.VISION_REQUEST_TIMEOUT))
     VISION_PROMPT_VERSION = str(s.VISION_PROMPT_VERSION or "v1").strip() or "v1"
     VISION_AUTO_SCENE_OBSERVE = bool(s.VISION_AUTO_SCENE_OBSERVE)
-    VISION_AUTO_GIFT_OBSERVE = bool(s.VISION_AUTO_GIFT_OBSERVE)
     VISION_AUTO_OUTFIT_OBSERVE = bool(s.VISION_AUTO_OUTFIT_OBSERVE)
     VISION_MAX_IMAGE_BYTES = max(128 * 1024, int(s.VISION_MAX_IMAGE_BYTES))
+    VISION_MAX_IMAGE_INPUT_BYTES = max(
+        VISION_MAX_IMAGE_BYTES, int(s.VISION_MAX_IMAGE_INPUT_BYTES)
+    )
+    VISION_IMAGE_TARGET_BYTES = max(128 * 1024, int(s.VISION_IMAGE_TARGET_BYTES))
+    VISION_IMAGE_MAX_PIXELS = max(1_000_000, int(s.VISION_IMAGE_MAX_PIXELS))
+    VISION_IMAGE_MAX_DIMENSION = max(0, int(s.VISION_IMAGE_MAX_DIMENSION))
+    VISION_IMAGE_LOSSLESS_MAX_PIXELS = max(0, int(s.VISION_IMAGE_LOSSLESS_MAX_PIXELS))
+    VISION_IMAGE_MIN_GAIN_RATIO = min(0.95, max(0.0, float(s.VISION_IMAGE_MIN_GAIN_RATIO)))
+    VISION_MAX_REQUEST_BODY_BYTES = max(
+        VISION_MAX_IMAGE_BYTES, int(s.VISION_MAX_REQUEST_BODY_BYTES)
+    )
+    VISION_REQUEST_BODY_RESERVE_BYTES = max(
+        0, int(s.VISION_REQUEST_BODY_RESERVE_BYTES)
+    )
+    VISION_IMAGE_OUTPUT_FORMATS = str(s.VISION_IMAGE_OUTPUT_FORMATS or "png,webp,jpeg").strip()
     IMAGE_GENERATION_ENABLED = bool(s.IMAGE_GENERATION_ENABLED)
     IMAGE_GENERATION_BASE_URL = (
         str(s.IMAGE_GENERATION_BASE_URL or "https://api.pinaic.com/v1").strip().rstrip("/")
@@ -849,8 +925,8 @@ def _apply_settings(s: Settings) -> None:
     FUN_ASR_VOCABULARY_ID = str(s.FUN_ASR_VOCABULARY_ID or "").strip()
     MUSIC_ONLINE_LYRICS_ENABLED = bool(s.MUSIC_ONLINE_LYRICS_ENABLED)
     MUSIC_ONLINE_LYRICS_PROVIDERS = (
-        str(s.MUSIC_ONLINE_LYRICS_PROVIDERS or "Lrclib,NetEase,Musixmatch,Megalobiz").strip()
-        or "Lrclib,NetEase,Musixmatch,Megalobiz"
+        str(s.MUSIC_ONLINE_LYRICS_PROVIDERS or "NetEase,Lrclib").strip()
+        or "NetEase,Lrclib"
     )
     PUBLIC_GUARD_ENABLED = bool(s.PUBLIC_GUARD_ENABLED)
     MAX_CONCURRENT_THINKS = max(0, int(s.MAX_CONCURRENT_THINKS))
@@ -869,6 +945,17 @@ def _apply_settings(s: Settings) -> None:
     ENABLE_PROGRESSIVE_CAPABILITY_DISCOVERY = bool(s.ENABLE_PROGRESSIVE_CAPABILITY_DISCOVERY)
     NATIVE_TOOL_DECISION_ALLOWLIST = str(s.NATIVE_TOOL_DECISION_ALLOWLIST or "*").strip()
     WEB_SEARCH_MCP_TIMEOUT_SECONDS = max(5.0, min(90.0, float(s.WEB_SEARCH_MCP_TIMEOUT_SECONDS)))
+    # Keep the configured identity here; resolution and its "unknown provider"
+    # diagnostic belong to companion_v01.web_search_provider, so a typo is
+    # reported instead of being silently rewritten to auto.
+    WEB_SEARCH_PROVIDER = str(s.WEB_SEARCH_PROVIDER or "auto").strip().lower().replace("-", "_") or "auto"
+    DEEPSEEK_SEARCH_API_KEY = str(s.DEEPSEEK_SEARCH_API_KEY or "").strip()
+    raw_deepseek_search_host = str(s.DEEPSEEK_SEARCH_API_HOST or "").strip().rstrip("/")
+    DEEPSEEK_SEARCH_API_HOST = (
+        raw_deepseek_search_host
+        if raw_deepseek_search_host.startswith(("https://", "http://"))
+        else "https://api.deepseek.com"
+    )
     CHAT_MODEL_DECISION_MAX_ATTEMPTS = max(1, int(s.CHAT_MODEL_DECISION_MAX_ATTEMPTS))
     AKANE_WORKSPACE_ROOT = str(s.AKANE_WORKSPACE_ROOT or "").strip()
     AKANE_WORKSPACE_MAX_READ_BYTES = max(1024, int(s.AKANE_WORKSPACE_MAX_READ_BYTES))
@@ -942,14 +1029,17 @@ def _apply_settings(s: Settings) -> None:
     QQ_ATTACHMENT_DEBOUNCE_SECONDS = min(5.0, max(0.0, float(s.QQ_ATTACHMENT_DEBOUNCE_SECONDS)))
     QQ_ATTACHMENT_READY_WAIT_SECONDS = min(60.0, max(0.0, float(s.QQ_ATTACHMENT_READY_WAIT_SECONDS)))
     QQ_REPLY_SEGMENT_DELAY_SECONDS = min(3.0, max(0.0, float(s.QQ_REPLY_SEGMENT_DELAY_SECONDS)))
+    QQ_REPLY_SEGMENT_DELAY_JITTER_SECONDS = min(3.0, max(0.0, float(s.QQ_REPLY_SEGMENT_DELAY_JITTER_SECONDS)))
     QQ_EVENT_MAX_AGE_SECONDS = max(0, int(s.QQ_EVENT_MAX_AGE_SECONDS))
     QQ_ALLOW_STALE_EVENTS = bool(s.QQ_ALLOW_STALE_EVENTS)
     QQ_ATTACHMENT_DOWNLOAD_TIMEOUT = max(1.0, float(s.QQ_ATTACHMENT_DOWNLOAD_TIMEOUT))
     QQ_ATTACHMENT_MAX_BYTES = max(1024, int(s.QQ_ATTACHMENT_MAX_BYTES))
     QQ_ATTACHMENT_SOURCE_LOCATOR_TTL_SECONDS = max(0, int(s.QQ_ATTACHMENT_SOURCE_LOCATOR_TTL_SECONDS))
+    QQ_GROUP_MEDIA_CACHE_RETENTION_DAYS = max(0, int(s.QQ_GROUP_MEDIA_CACHE_RETENTION_DAYS))
     QQ_TEXT_ATTACHMENT_MAX_READ_BYTES = max(1024, int(s.QQ_TEXT_ATTACHMENT_MAX_READ_BYTES))
     BACKGROUND_DEFAULT_WORKERS = max(1, int(s.BACKGROUND_DEFAULT_WORKERS))
     BACKGROUND_ATTACHMENT_WORKERS = max(1, int(s.BACKGROUND_ATTACHMENT_WORKERS))
+    BACKGROUND_SUBAGENT_WORKERS = int(s.BACKGROUND_SUBAGENT_WORKERS)
 
     # === remote media ===
     REMOTE_MEDIA_YTDLP_COOKIEFILE = str(s.REMOTE_MEDIA_YTDLP_COOKIEFILE or "").strip()
@@ -1034,13 +1124,15 @@ def _apply_settings(s: Settings) -> None:
     OWNER_PRIVATE_GROUP_MEMORY_MIRROR = bool(s.OWNER_PRIVATE_GROUP_MEMORY_MIRROR)
     MEMCORE_ENABLE_FLAVOR = bool(s.MEMCORE_ENABLE_FLAVOR)
     MEMCORE_SHADOW_COMPARE = bool(s.MEMCORE_SHADOW_COMPARE)
-    MEMCORE_RAW_TOKEN_TRIGGER = max(
-        1000,
-        min(200000, int(s.MEMCORE_RAW_TOKEN_TRIGGER or 48000)),
-    )
-    MEMCORE_RAW_TOKEN_BATCH_RATIO = max(0.01, min(0.99, float(s.MEMCORE_RAW_TOKEN_BATCH_RATIO or 0.67)))
+    MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER = s.MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER
+    MEMCORE_HISTORY_COMPACTION_RATIO = s.MEMCORE_HISTORY_COMPACTION_RATIO
+    MEMCORE_CHARACTER_TOOL_CARD_INPUT_TOKEN_TRIGGER = s.MEMCORE_CHARACTER_TOOL_CARD_INPUT_TOKEN_TRIGGER
+    MEMCORE_CHARACTER_HISTORY_COMPACTION_RATIO = s.MEMCORE_CHARACTER_HISTORY_COMPACTION_RATIO
+    MEMCORE_CHARACTER_EPISODIC_VISIBLE_MAX = s.MEMCORE_CHARACTER_EPISODIC_VISIBLE_MAX
+    MEMCORE_CHARACTER_EPISODIC_COMPACT_TRIGGER_COUNT = s.MEMCORE_CHARACTER_EPISODIC_COMPACT_TRIGGER_COUNT
+    MEMCORE_CHARACTER_EPISODIC_COMPACT_BATCH_SIZE = s.MEMCORE_CHARACTER_EPISODIC_COMPACT_BATCH_SIZE
+    MEMCORE_CHARACTER_SEMANTIC_VISIBLE_LIMIT = s.MEMCORE_CHARACTER_SEMANTIC_VISIBLE_LIMIT
     MEMCORE_COMPACTION_REQUEST_MODE = s.MEMCORE_COMPACTION_REQUEST_MODE
-    MEMCORE_WORKING_TOKEN_TRIGGER = s.MEMCORE_WORKING_TOKEN_TRIGGER
     MEMCORE_RETRIEVAL_RESULT_TOKEN_BUDGET = max(
         0,
         min(200000, int(s.MEMCORE_RETRIEVAL_RESULT_TOKEN_BUDGET or 0)),
@@ -1052,7 +1144,7 @@ def _apply_settings(s: Settings) -> None:
     MEMCORE_COMPACTION_WORKERS = max(1, min(8, int(s.MEMCORE_COMPACTION_WORKERS or 1)))
     MEMCORE_LLM_TIMEOUT_SECONDS = max(
         1.0,
-        min(120.0, float(s.MEMCORE_LLM_TIMEOUT_SECONDS or 55.0)),
+        min(600.0, float(s.MEMCORE_LLM_TIMEOUT_SECONDS or 180.0)),
     )
     MEMCORE_COMPACTION_FAILURE_COOLDOWN_SECONDS = max(
         0.0,
@@ -1064,27 +1156,6 @@ def _apply_settings(s: Settings) -> None:
     MEMCORE_SUMMARY_API_PROTOCOL = (
         str(s.MEMCORE_SUMMARY_API_PROTOCOL or "auto").strip().lower() or "auto"
     )
-    raw_operation_projection_policy = str(
-        s.MEMCORE_OPERATION_PROJECTION_POLICY or "full_until_raw_compaction"
-    ).strip().lower()
-    if raw_operation_projection_policy not in {
-        "full_until_raw_compaction",
-        "compact_after_terminal",
-        "compact_arguments_after_terminal",
-    }:
-        raise RuntimeError(
-            "invalid MEMCORE_OPERATION_PROJECTION_POLICY: "
-            f"got {raw_operation_projection_policy!r}, expected one of "
-            "{'full_until_raw_compaction', 'compact_after_terminal', 'compact_arguments_after_terminal'}"
-        )
-    MEMCORE_OPERATION_PROJECTION_POLICY = raw_operation_projection_policy
-    MEMCORE_OPERATION_SETTLEMENT_MIN_SAVED_RATIO = s.MEMCORE_OPERATION_SETTLEMENT_MIN_SAVED_RATIO
-    for argument_setting in ("MEMCORE_OPERATION_ARGUMENT_MIN_UTF8_BYTES", "MEMCORE_OPERATION_ARGUMENT_PREVIEW_CHARS"):
-        value = getattr(s, argument_setting)
-        if value <= 0:
-            raise RuntimeError(f"invalid {argument_setting}: expected a positive integer")
-    MEMCORE_OPERATION_ARGUMENT_MIN_UTF8_BYTES = s.MEMCORE_OPERATION_ARGUMENT_MIN_UTF8_BYTES
-    MEMCORE_OPERATION_ARGUMENT_PREVIEW_CHARS = s.MEMCORE_OPERATION_ARGUMENT_PREVIEW_CHARS
     WHISPER_CACHE_DIR = str(s.WHISPER_CACHE_DIR or "").strip()
 
     # === host / port / qq ===

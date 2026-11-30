@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from companion_v01.skill_runtime import ContributedSkillRoot, SkillRegistry
+from companion_v01.skills.contracts import ContributedSkillRoot
+from companion_v01.skills.registry import SkillRegistry
 
 
-def _markdown(description: str = "First routing.", body: str = "old body", tool: str = "exec_run") -> bytes:
+def _markdown(description: str = "First routing.", body: str = "old body", tool: str = "run_command") -> bytes:
     return (
         f"---\nname: demo\ndescription: {description}\nmetadata:\n"
         f"  required_tools: [{tool}]\n---\n\n{body}\n"
@@ -37,6 +38,8 @@ class SkillDiscoveryEfficiencyTests(unittest.TestCase):
         old = self.registry.snapshot()
         before_stat = self.markdown.stat()
         updated = _markdown("Other routing.", "new body", "web_open")
+        # Keep the same-byte-size fixture independent of tool spelling lengths.
+        updated += b" " * (before_stat.st_size - len(updated))
         self.assertEqual(len(updated), before_stat.st_size)
         self.markdown.write_bytes(updated)
         os.utime(self.markdown, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
@@ -49,7 +52,7 @@ class SkillDiscoveryEfficiencyTests(unittest.TestCase):
         self.assertNotEqual(old.catalog_revision, new.catalog_revision)
         self.assertNotEqual(old.by_name()["demo"].revision, entry.revision)
         self.assertEqual(old.by_name()["demo"].instructions, "old body")
-        self.assertNotIn("demo：", self.registry.prompt_catalog(available_tool_names={"exec_run"}))
+        self.assertNotIn("demo：", self.registry.prompt_catalog(available_tool_names={"run_command"}))
         self.assertIn("demo：", self.registry.prompt_catalog(available_tool_names={"web_open"}))
 
     def test_revision_matches_the_instructions_read_during_atomic_update(self) -> None:
@@ -79,7 +82,7 @@ class SkillDiscoveryEfficiencyTests(unittest.TestCase):
         self.assertEqual(next_entry.instruction_sha256, hashlib.sha256(replacement).hexdigest())
 
     def test_unchanged_markdown_still_checks_file_changes_and_package_size(self) -> None:
-        with patch("companion_v01.skill_runtime.SKILL_MAX_PACKAGE_BYTES", 512):
+        with patch("companion_v01.skills.packages.SKILL_MAX_PACKAGE_BYTES", 512):
             self.registry.snapshot()
             reference = self.skill / "reference.txt"
             reference.write_text("reference", encoding="utf-8")

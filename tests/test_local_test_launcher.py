@@ -8,8 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.instance_profile import resolve_instance_context
-from companion_v01.local_capability_config import get_approval_policy_config, save_capability_approval_modes
+from companion_v01.instances.profiles import resolve_instance_context
+from companion_v01.capabilities.configuration.approval import (
+    get_approval_policy_config,
+    save_capability_approval_modes,
+)
 from scripts.initialize_akane_local_test_policy import initialize_local_test_policy
 from scripts.seed_akane_local_capabilities import seed_local_capability_profile
 
@@ -132,7 +135,9 @@ class LocalTestLauncherTests(unittest.TestCase):
         self.assertIn('"VISION_MODEL_NAME"', source)
         self.assertIn('"EXECUTION_ENABLED"', source)
         self.assertNotIn('"MEMORY_BACKEND"', source)
-        self.assertIn("MEMCORE_OPERATION_PROJECTION_POLICY=compact_after_terminal", source)
+        self.assertNotIn("MEMCORE_OPERATION_PROJECTION_POLICY", source)
+        self.assertNotIn("MEMCORE_RAW_TOKEN_TRIGGER", source)
+        self.assertNotIn("MEMCORE_WORKING_TOKEN_TRIGGER", source)
         remote_allowlist = source[source.index("$allowlist = @(") : source.index(")\n$allowlistJson")]
         self.assertNotIn('"CHAT_API_KEY"', remote_allowlist)
         self.assertNotIn('"TEXT_API_KEY"', remote_allowlist)

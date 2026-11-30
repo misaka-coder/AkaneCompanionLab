@@ -9,16 +9,13 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.capability_adapters import (
-    CapabilityProtocolError,
-    InvocationContext,
-    OpenAICompatTTSAdapter,
-)
-from companion_v01.local_capability_config import (
+from capcore import CapabilityProtocolError, InvocationContext
+from capcore_adapter_speech import OpenAICompatTTSAdapter
+from companion_v01.capabilities.configuration.voice_profiles import (
     get_voice_profile_runtime_config,
-    save_provider_config,
     save_voice_profile_config,
 )
+from companion_v01.capabilities.configuration.providers import save_provider_config
 from companion_v01.routes.voice import build_voice_router
 
 
@@ -151,7 +148,7 @@ class OpenAICompatTTSRouteTests(unittest.TestCase):
 
     def test_tts_route_forwards_emotion_to_public_service(self) -> None:
         from unittest.mock import patch
-        from companion_v01.tts_service import SynthesizedTTSResult
+        from companion_v01.voice.tts.service import SynthesizedTTSResult
         calls = []
         async def public_service(**request):
             calls.append(request)
@@ -161,7 +158,7 @@ class OpenAICompatTTSRouteTests(unittest.TestCase):
             app = FastAPI()
             app.include_router(build_voice_router(engine=SimpleNamespace(), config_module=SimpleNamespace(DATA_DIR=directory),
                 tts_client=None, runtime_metrics=FakeRuntimeMetrics(), log_event=lambda *_args, **_kwargs: None))
-            with TestClient(app) as client, patch("companion_v01.tts_provider_runtime.synthesize_tts_service", side_effect=public_service):
+            with TestClient(app) as client, patch('companion_v01.voice.tts.providers.synthesize_tts_service', side_effect=public_service):
                 response = client.post("/tts", json={"text": "I am happy today", "real_user_id": "master", "voiceProfileId": "akane", "emotion": "开心"})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.content, b"joy-audio")

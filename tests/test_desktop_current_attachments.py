@@ -14,19 +14,20 @@ from fastapi.testclient import TestClient
 
 from PIL import Image
 
-from companion_v01.client_protocol import ClientMode
-from companion_v01.desktop_pet_engine import prepare_desktop_turn_attachments
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.channels.desktop.inbound.attachments import prepare_desktop_turn_attachments
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.persona_config import load_persona_config
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.prompt_profiles import PromptProfileRegistry
-from companion_v01.tool_handlers.attachments import InspectAttachmentToolHandler
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.turn_coordination import SteeringInput
-from companion_v01.routes.sessions import build_sessions_router
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.characters.profiles import load_persona_config
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.prompts.profiles import PromptProfileRegistry
+from companion_v01.tools.handlers.attachments import InspectAttachmentToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.agent.controls.coordinator import SteeringInput
+from companion_v01.channels.desktop.workbench.service import DesktopWorkbench
+from companion_v01.channels.desktop.workbench.sessions import WorkbenchScope
 from companion_v01.routes.desktop_pet import build_desktop_pet_router
-from companion_v01.artifact_broker import ArtifactBroker
+from companion_v01.materials.references.transfer import ArtifactBroker
 from tests.test_backend_route_modules import FakeRuntimeMetrics, resolve_payload, resolve_query
 from tests.test_desktop_workspace_panel import _make_workspace_engine
 from tests.test_turn_mainline_contract import _Harness, _speech_output
@@ -78,15 +79,12 @@ class DesktopCurrentAttachmentTests(unittest.TestCase):
         self.engine.store.add_message(profile_user_id="master", session_id="desktop", role="user",
             content="查看附件", timestamp=100, character_pack_id="akane_v1", source_id="history-input",
             memory_metadata={"current_attachment_ids": [own["attachment_id"], foreign["attachment_id"], "missing"]})
-        app = FastAPI()
-        app.include_router(build_sessions_router(engine=self.engine, runtime_metrics=FakeRuntimeMetrics(),
-            log_event=lambda *a, **kw: None, resolve_identity_from_payload=resolve_payload,
-            resolve_identity_from_query=resolve_query))
-        client = TestClient(app)
-        for response in [client.post("/sessions/ensure", json={"user_id": "desktop", "real_user_id": "master", "character_pack_id": "akane_v1"}),
-                client.get("/sessions/messages?user_id=desktop&real_user_id=master&character_pack_id=akane_v1")]:
-            self.assertEqual(response.status_code, 200, response.text)
-            cards = response.json()["messages"][0]["attachments"]
+        service = DesktopWorkbench.__new__(DesktopWorkbench)
+        service.engine = self.engine
+        service.sessions = SimpleNamespace(require=lambda scope, agent: None)
+        scope = WorkbenchScope("master", "desktop", "akane_v1", "")
+        for page in [service.bootstrap(scope)["history"], service.history(scope, "", view="conversation")]:
+            cards = page["messages"][0]["attachments"]
             self.assertEqual(cards[0]["attachment_id"], own["attachment_id"])
             self.assertTrue(cards[0]["can_open"])
             self.assertEqual(cards[1]["status"], "unavailable")
@@ -143,7 +141,7 @@ class DesktopCurrentAttachmentTests(unittest.TestCase):
                 payload = harness.payload(user_id="s", real_user_id="u", current_attachment_ids=[item["attachment_id"]])
                 (harness.run_stream if streaming else harness.run_sync)(payload)
                 generation = harness.script.generation_kwargs[0]
-                self.assertEqual(generation["user_images"][0]["attachment_id"], item["attachment_id"])
+                self.assertEqual(generation["native_user_images"][0]["attachment_id"], item["attachment_id"])
                 self.assertIn(item["attachment_handle"], generation["extra_user_context"])
                 user = next(x for x in harness.store.messages if x["role"] == "user")
                 self.assertEqual(user["memory_metadata"]["current_attachment_ids"], [item["attachment_id"]])
@@ -176,7 +174,7 @@ class DesktopCurrentAttachmentTests(unittest.TestCase):
                 history_turns=history, volatile_extra_context=prepared["context"],
                 system_prompt_override=profile.system_prompt_override,
                 mode_prompt_override=profile.mode_prompt_override(debug_enabled=False))
-            keys.append(AkaneMemoryEngine._final_prompt_cache_key(prompt))
+            keys.append(AkaneMemoryEngine._generation_cache_key(prompt))
             prefix_length = 1 + len(prompt["history_turns"])
             payloads.append(runtime._build_completion_kwargs(bundle=bundle,
                 system_prompt=prompt["system_prompt"], user_prompt=prompt["user_prompt"], temperature=0.7,
@@ -189,23 +187,25 @@ class DesktopCurrentAttachmentTests(unittest.TestCase):
 
     def test_desktop_steer_resolves_real_attachment_at_safe_boundary(self):
         item = self.import_file()
-        harness = _Harness([_speech_output("处理中"), _speech_output("已看到新图片")], client_mode=ClientMode.DESKTOP_PET)
+        harness = _Harness([_speech_output("已看到新图片")], client_mode=ClientMode.DESKTOP_PET)
         harness.store.get_attachment_inbox_item = self.engine.store.get_attachment_inbox_item
         harness.engine.prepare_native_image_inputs = self.engine.prepare_native_image_inputs
         class Coordinator:
             done = False
-            def drain(self, token):
-                if self.done:
+            def wait_for_resume(self, token):
+                return True
+            def drain(self, token, *, include_steers=True):
+                if self.done or not include_steers:
                     return {"ok": True, "steers": []}
                 self.done = True
                 return {"ok": True, "steers": [SteeringInput(source_id="attached-steer", content="再看这个",
                     timestamp=100, actor_id="desktop:u", channel="desktop_pet", current_attachment_ids=(item["attachment_id"],))]}
-            def begin_finalization(self, token):
+            def begin_finalization(self, token, *, include_steers=True):
                 return {"ok": True, "status": "finalizing", "steers": []}
         harness.engine.turn_coordinator = Coordinator()
         events = harness.run_stream(harness.payload(user_id="s", real_user_id="u", _turn_control_id="control"))
         self.assertTrue(any(event["type"] == "turn_steer_applied" for event in events))
-        self.assertEqual(harness.script.generation_kwargs[1]["user_images"][0]["attachment_id"], item["attachment_id"])
+        self.assertEqual(harness.script.generation_kwargs[0]["native_user_images"][0]["attachment_id"], item["attachment_id"])
         record = next(record for record in harness.store.messages if record["source_id"] == "attached-steer")
         self.assertIn(item["attachment_handle"], record["content"])
         self.assertEqual(record["memory_metadata"]["current_attachment_ids"], [item["attachment_id"]])

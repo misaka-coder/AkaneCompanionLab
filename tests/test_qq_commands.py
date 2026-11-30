@@ -11,14 +11,14 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.care_runtime import CareModulePort
+from companion_v01.care.runtime import CareModulePort
 from companion_v01.channels.qq.cards.help import render_qq_help_card
 from companion_v01.channels.qq.commands.handler import _is_qq_stop_command
 from companion_v01.channels.qq.commands.parser import QQHelpRequest, build_qq_help, resolve_qq_command
 from companion_v01.channels.qq.commands.workspace import _parse_qq_workspace_command
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.plugin_api import PluginQQCommandResult
+from akane_plugin import PluginQQCommandResult
 from companion_v01.routes.qq import build_qq_router
 from tests.qq_card_fixtures import install_stationery_fixture
 

@@ -1,9 +1,12 @@
 # Character Workshop UI Redesign
 
-Status: implemented production baseline
-Updated: 2026-08-29
+Status: visual design reference with a 2026-08-29 implementation snapshot
 
-Implementation note:
+Scope: visual hierarchy, neutral character-independent styling, real action boundaries, responsive layout, and reduced-motion behavior for the character workshop. Current implementation ownership and validation entry points are in the [desktop map](../../desktop_pet_next/README.md#工作区与角色工坊); creator usage is in the [workshop guide](README.md).
+
+The design principles and recommended layouts below guide visual changes. The implementation note, original problems, slices, and verification results record the 2026-08-29 pass; they do not report a new browser or native-device acceptance run, nor turn every suggested layout into an implemented feature.
+
+Implementation note (2026-08-29):
 
 - The production workshop now uses the quiet editor shell described below: a neutral app surface, compact selectable character rows, visible work tabs, a readiness inspector, grouped persona fields, a stable calibration stage, and an isolated test console.
 - Desktop and 390 px browser smoke confirm that the workshop has no page-level horizontal overflow. The mobile character-list grid has an explicit same-specificity override so the inspector cannot squeeze the list into a narrow column again.
@@ -21,9 +24,9 @@ Core feel:
 - Lightly characterful: use small visual details, preview states, and friendly microcopy, but never make the UI speak as Akane or any single character.
 - Creator-facing: the UI should respect that users are building different characters, not only configuring one existing pet.
 
-## Problems To Fix
+## Original Problems (2026-08-29)
 
-The current workshop UI is functionally useful, but visually it still feels like an implementation surface:
+Before that redesign, the workshop UI was functionally useful but visually still felt like an implementation surface:
 
 - Too many independent card blocks make the page look scattered.
 - The list tab risks becoming a stack of large rounded cards when more packs exist.
@@ -200,7 +203,7 @@ Avoid:
 - Overly cute jokes on critical warnings.
 - Long explanatory paragraphs in the main workflow.
 
-## Implementation Slices
+## Implementation Slices (2026-08-29)
 
 ### Slice 1: Layout And Tokens
 
@@ -257,7 +260,7 @@ Validation:
 - Deferred or unavailable actions remain visibly honest and do not fake success.
 - Browser smoke verifies list, persona, portraits, calibration, and test tabs still render.
 
-## Implemented Verification
+## Implemented Verification (2026-08-29)
 
 ```powershell
 python -m unittest tests.test_desktop_pet_frontend_contract

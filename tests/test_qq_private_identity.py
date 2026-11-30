@@ -2,18 +2,19 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import json
 import time
 import unittest
 from unittest.mock import patch
 
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.engine_services.response_materials import resolve_environment
-from companion_v01.engine_services.turn_context import resolve_qq_actor_relation
-from companion_v01.persona_config import load_persona_config
-from companion_v01.prompt_blocks import build_system_prompt
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.prompt_profiles import PromptProfileRegistry
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.prompts.context.environment import resolve_environment
+from companion_v01.channels.qq.identity import resolve_qq_actor_relation
+from companion_v01.characters.profiles import load_persona_config
+from companion_v01.prompts.blocks import build_system_prompt
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.prompts.profiles import PromptProfileRegistry
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 
 
@@ -36,7 +37,6 @@ class QQPrivateIdentityTests(unittest.TestCase):
             resource_manifest=None, care_feature_status=lambda: {'enabled':False},
             _get_prompt_builder=lambda: self.builder,
             _get_prompt_profile_registry=lambda: self.registry,
-            _get_user_runtime_projection=lambda _profile: {},
         )
 
     def context(self, user=20002, *, group=False, poke=False, nickname='朋友', message='你好'):
@@ -44,7 +44,7 @@ class QQPrivateIdentityTests(unittest.TestCase):
         event = {
             'post_type':'message', 'message_type':'group' if group else 'private',
             'self_id':30303, 'user_id':user, 'message_id':f'scope-test-{self.sequence}',
-            'time':time.time(),
+            'time':time.time() + self.sequence / 1000,
             'sender':{'nickname':nickname},
             'message':[{'type':'at','data':{'qq':'30303'}},{'type':'text','data':{'text':message}}] if group
                       else [{'type':'text','data':{'text':message}}],
@@ -62,19 +62,20 @@ class QQPrivateIdentityTests(unittest.TestCase):
         relation = resolve_qq_actor_relation(client_mode=mode,
             actor_stable_id=payload.get('actor_stable_id',''), master_qq='10001')
         client = ClientProtocolContext(effective_mode=mode,
-            capabilities=('speech_units_v1',) if voice else ())
+            capabilities=('speech_units_v1',) if voice else (),
+            voice_output=voice)
         request = SimpleNamespace(
             client_context=client, resource_manifest=None, session_id=context.session_id,
             profile_user_id=context.profile_user_id, character_pack_id='cecilia',
             current_actor_relation=relation, domain_profile_id='', allow_tool_call=False,
-            final_debug_enabled=False,
+            final_debug_enabled=False, agent_config=None,
         )
         policy = {'language':'日语','default_style':'calm',
                   'styles':{'calm':{'profile_id':'test','description':'平静'}}}
-        with patch('companion_v01.speech_policy.character_speech_policy', return_value=policy):
+        with patch('companion_v01.prompts.context.output_protocol.character_speech_policy', return_value=policy):
             environment = resolve_environment(self.engine, request)
         profile = environment.prompt_profile
-        generation = self.builder.build_final_generation_context(
+        generation = self.builder.build_generation_context(
             now_ts=1791273600, current_message_text=message, episodic_summary_text='',
             semantic_summary_text='', memory_text='', current_visual_context='',
             resource_context='', extra_context='', allow_tool_call=False, tool_prompt_context='',
@@ -111,11 +112,11 @@ class QQPrivateIdentityTests(unittest.TestCase):
                     system = generated['system_prompt']
                     self.assertEqual(group_rules in system, group)
                     self.assertEqual(private_rules in system, not group and relation=='participant')
-                    self.assertIn('回复格式' if voice else '当前模式：qq_text', system)
-                    if voice:
-                        self.assertIn('say 用日语', system)
-                    elif not group and relation=='participant':
-                        self.assertNotIn('"speech":"主人，我在哦。"', system)
+                    self.assertIn('<line emotion="normal">', system)
+                    self.assertIn('<silent/>', system)
+                    if not group and relation=='participant':
+                        self.assertNotIn('<line emotion="normal">主人，我在哦。</line>', system)
+                        self.assertIn('<line emotion="normal">你好，我在哦。</line>', system)
                     self.assertNotIn(private_rules, generated['user_prompt'])
                     self.assertNotIn(group_rules, generated['user_prompt'])
         self.assertIs(self.registry.get(ClientMode.QQ_TEXT, care_enabled=False), base)

@@ -10,9 +10,9 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.capability_approval import CapabilityApprovalStore
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.local_capability_config import get_approval_policy_config
+from companion_v01.capabilities.configuration.approval import get_approval_policy_config
 from companion_v01.routes.qq import build_qq_router
 
 QQ_BOT_ID = 10001
@@ -58,7 +58,7 @@ class QQShellPermissionRouteTests(unittest.TestCase):
         class _Engine:
             capability_config_base_dir = test_case.config_root
             execution_provider = object()
-            tool_handlers = {"exec_run": _ExecHandler()}
+            tool_handlers = {"run_command": _ExecHandler()}
 
             def _get_approval_store(self):
                 return test_case.approval_store

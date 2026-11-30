@@ -1,22 +1,13 @@
+"""Historical episodic/semantic summary persistence and row conversion."""
 from __future__ import annotations
 
 import json
-import logging
-import re
-import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from .contracts import normalize_character_pack_id
+from .json_utils import loads_json_object
 
 
 class LegacySummaryStoreMixin:
@@ -41,8 +32,6 @@ class LegacySummaryStoreMixin:
             ).fetchall()
         return [self._row_to_message(dict(row)) for row in rows]
 
-
-
     def get_unsummarized_count(
         self,
         session_id: str,
@@ -63,8 +52,6 @@ class LegacySummaryStoreMixin:
                 (session_id, normalized_character_pack_id, normalized_character_pack_id),
             ).fetchone()
         return int(row["cnt"])
-
-
 
     def get_oldest_unsummarized_batch(
         self,
@@ -89,8 +76,6 @@ class LegacySummaryStoreMixin:
             ).fetchall()
         return [self._row_to_message(dict(row)) for row in rows]
 
-
-
     def mark_messages_summarized(self, source_ids: list[str], summary_id: str) -> None:
         if not source_ids:
             return
@@ -104,8 +89,6 @@ class LegacySummaryStoreMixin:
                 """,
                 [summary_id, *source_ids],
             )
-
-
 
     def add_summary(
         self,
@@ -184,8 +167,6 @@ class LegacySummaryStoreMixin:
             )
         return self._row_to_summary(payload)
 
-
-
     def get_recent_summaries(
         self,
         profile_user_id: str,
@@ -208,8 +189,6 @@ class LegacySummaryStoreMixin:
                 (profile_user_id, normalized_character_pack_id, normalized_character_pack_id, int(limit)),
             ).fetchall()
         return [self._row_to_summary(dict(row)) for row in rows]
-
-
 
     def get_visible_episodic_summaries(
         self,
@@ -234,8 +213,6 @@ class LegacySummaryStoreMixin:
             ).fetchall()
         return [self._row_to_summary(dict(row)) for row in rows]
 
-
-
     def get_unsemanticized_summary_count(
         self,
         session_id: str,
@@ -256,8 +233,6 @@ class LegacySummaryStoreMixin:
                 (session_id, normalized_character_pack_id, normalized_character_pack_id),
             ).fetchone()
         return int(row["cnt"])
-
-
 
     def get_oldest_unsemanticized_summaries(
         self,
@@ -282,8 +257,6 @@ class LegacySummaryStoreMixin:
             ).fetchall()
         return [self._row_to_summary(dict(row)) for row in rows]
 
-
-
     def mark_summaries_semanticized(self, summary_ids: list[str], semantic_id: str) -> None:
         if not summary_ids:
             return
@@ -297,8 +270,6 @@ class LegacySummaryStoreMixin:
                 """,
                 [str(semantic_id), *summary_ids],
             )
-
-
 
     def add_semantic_summary(
         self,
@@ -382,8 +353,6 @@ class LegacySummaryStoreMixin:
             )
         return self._row_to_semantic_summary(payload)
 
-
-
     def update_semantic_summary(
         self,
         *,
@@ -456,8 +425,6 @@ class LegacySummaryStoreMixin:
             )
         return self.get_semantic_summary_by_id(payload["semantic_id"])
 
-
-
     def get_recent_semantic_summaries(
         self,
         profile_user_id: str,
@@ -481,47 +448,6 @@ class LegacySummaryStoreMixin:
             ).fetchall()
         return [self._row_to_semantic_summary(dict(row)) for row in rows]
 
-
-
-    def count_vectorizable_records(self) -> int:
-        with self._connect() as conn:
-            chat_count = int(
-                conn.execute("SELECT COUNT(*) FROM chat_messages WHERE index_in_vector = 1").fetchone()[0] or 0
-            )
-            summary_count = int(conn.execute("SELECT COUNT(*) FROM memory_summaries").fetchone()[0] or 0)
-            semantic_count = int(conn.execute("SELECT COUNT(*) FROM memory_semantic_summaries").fetchone()[0] or 0)
-        return chat_count + summary_count + semantic_count
-
-
-
-    def iter_messages_for_vector_reindex(self, batch_size: int = 64):
-        yield from self._iter_table_batches(
-            table_name="chat_messages",
-            converter=self._row_to_message,
-            batch_size=batch_size,
-            where_clause="index_in_vector = 1",
-        )
-
-
-
-    def iter_summaries_for_vector_reindex(self, batch_size: int = 64):
-        yield from self._iter_table_batches(
-            table_name="memory_summaries",
-            converter=self._row_to_summary,
-            batch_size=batch_size,
-        )
-
-
-
-    def iter_semantic_summaries_for_vector_reindex(self, batch_size: int = 64):
-        yield from self._iter_table_batches(
-            table_name="memory_semantic_summaries",
-            converter=self._row_to_semantic_summary,
-            batch_size=batch_size,
-        )
-
-
-
     def get_summary_by_id(self, summary_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -530,8 +456,6 @@ class LegacySummaryStoreMixin:
             ).fetchone()
         return self._row_to_summary(dict(row)) if row else None
 
-
-
     def get_semantic_summary_by_id(self, semantic_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -539,3 +463,56 @@ class LegacySummaryStoreMixin:
                 (semantic_id,),
             ).fetchone()
         return self._row_to_semantic_summary(dict(row)) if row else None
+
+    def _row_to_summary(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "summary_id": row["summary_id"],
+            "source_id": row["summary_id"],
+            "profile_user_id": row["profile_user_id"],
+            "session_id": row["session_id"],
+            "character_pack_id": normalize_character_pack_id(row.get("character_pack_id", "")),
+            "timestamp": int(row["timestamp"]),
+            "date_label": row["date_label"],
+            "time_of_day": row["time_of_day"],
+            "period_label": row["period_label"],
+            "event_type": row["event_type"],
+            "importance": float(row["importance"]),
+            "diary_summary": row["diary_summary"],
+            "key_events": json.loads(row.get("key_events_json") or "[]"),
+            "core_facts": json.loads(row.get("core_facts_json") or "[]"),
+            "semantic_tags": json.loads(row.get("semantic_tags_json") or "[]"),
+            "memory_metadata": loads_json_object(row.get("memory_metadata_json")),
+            "is_semanticized": int(row.get("is_semanticized", 0)),
+            "semantic_id": row.get("semantic_id", "") or "",
+            "source_start_seq": int(row["source_start_seq"]),
+            "source_end_seq": int(row["source_end_seq"]),
+            "source_ids": json.loads(row.get("source_ids_json") or "[]"),
+            "entry_type": "summary",
+        }
+
+    def _row_to_semantic_summary(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "semantic_id": row["semantic_id"],
+            "source_id": row["semantic_id"],
+            "profile_user_id": row["profile_user_id"],
+            "session_id": row["session_id"],
+            "character_pack_id": normalize_character_pack_id(row.get("character_pack_id", "")),
+            "created_at": int(row["created_at"]),
+            "timestamp": int(row["timestamp"]),
+            "period_start_ts": int(row["period_start_ts"]),
+            "period_end_ts": int(row["period_end_ts"]),
+            "date_label": row["date_label"],
+            "time_of_day": row["time_of_day"],
+            "importance": float(row["importance"]),
+            "semantic_summary": row["semantic_summary"],
+            "stable_facts": json.loads(row.get("stable_facts_json") or "[]"),
+            "recurring_topics": json.loads(row.get("recurring_topics_json") or "[]"),
+            "important_people": json.loads(row.get("important_people_json") or "[]"),
+            "open_loops": json.loads(row.get("open_loops_json") or "[]"),
+            "semantic_tags": json.loads(row.get("semantic_tags_json") or "[]"),
+            "memory_metadata": loads_json_object(row.get("memory_metadata_json")),
+            "source_summary_ids": json.loads(row.get("source_summary_ids_json") or "[]"),
+            "reinforcement_count": int(row.get("reinforcement_count", 1) or 1),
+            "last_reinforced_ts": int(row.get("last_reinforced_ts", row["timestamp"]) or row["timestamp"]),
+            "entry_type": "semantic_summary",
+        }

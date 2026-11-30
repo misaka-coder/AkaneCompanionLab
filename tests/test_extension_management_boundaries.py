@@ -8,9 +8,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_installation import PluginInstallationError
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.installation.contracts import PluginInstallationError
 
 
 PLUGIN_ID = "akane.test.management-boundary"
@@ -478,9 +479,10 @@ class ExtensionManagementInstalledBoundaryTests(unittest.IsolatedAsyncioTestCase
         import json
 
         from capcore import InvocationContext
-        from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-        from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-        from companion_v01.plugin_installation import ManagedPluginArtifactStore, StagedPluginArtifact
+        from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+        from companion_v01.plugins.runtime import PluginGenerationRuntime
+        from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+        from companion_v01.plugins.installation.contracts import StagedPluginArtifact
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

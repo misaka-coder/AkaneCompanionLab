@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.attachment_ingest import AttachmentIngestService
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.ingest.service import AttachmentIngestService
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.generated_files import GeneratedFileService
+from companion_v01.materials.generated.service import GeneratedFileService
 from companion_v01.store import MemoryStore
 
 

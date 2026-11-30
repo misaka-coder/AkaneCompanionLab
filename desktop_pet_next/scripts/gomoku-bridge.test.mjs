@@ -4,7 +4,7 @@ import { createGomokuController } from "../src/pet/gomoku.js";
 import { createRuntimeScope } from "../src/pet/scope.js";
 import { createGameState, placePiece, resetState, undoPiece, BLACK, WHITE } from "../src/gomoku-engine.js";
 
-function harness(send) {
+function harness(send, reply) {
   const state = { instanceId: "local", backendUrl: "http://localhost:12001", boundBotId: "bot",
     profileUserId: "master", sessionId: "desktop-random", characterPackId: "cecilia" };
   const scope = createRuntimeScope(state);
@@ -22,6 +22,8 @@ function harness(send) {
       emitTo: async (_window, _event, payload) => emitted.push(structuredClone(payload)),
       invoke: async (_command, { request }) => {
         const args = JSON.parse(request.body);
+        const custom = await reply?.(args);
+        if (custom !== undefined) return custom;
         if (args.action === "open") {
           const board = createGameState();
           Object.assign(board, { gameId: args.game_id, characterName: args.character_name, boardText: "A1 ● · ·\nB1 · · ·" });
@@ -150,3 +152,54 @@ test("reset with playerColor white prompts companion to make the first black mov
   assert.equal(h.emitted.at(-1).state.activeColor, WHITE);
   assert.equal(h.emitted.at(-1).thinking, false);
 });
+
+test("missing plugin and service failure stay visible and a later reconnect recovers", async () => {
+  let reason = "unknown_capability";
+  const h = harness(async () => true, () => reason
+    ? { ok: false, body: JSON.stringify({ ok: false, reason }) } : undefined);
+  await h.start(); await h.request("connect");
+  assert.match(h.emitted.at(-1).error, /插件尚未启用/);
+  assert.equal(h.emitted.at(-1).state, null);
+  reason = "service_rejected";
+  await h.request("connect"); assert.match(h.emitted.at(-1).error, /service_rejected/);
+  reason = "";
+  await h.request("connect");
+  assert.equal(h.emitted.at(-1).error, "");
+  assert.equal(h.emitted.at(-1).state.moves.length, 0);
+  assert.equal(h.messages.length, 0);
+});
+
+test("slow open rejects duplicate connect without creating another game", async () => {
+  let finish, calls = 0;
+  const h = harness(async () => true, async args => {
+    if (args.action !== "open") return;
+    calls += 1;
+    await new Promise(resolve => { finish = resolve; });
+  });
+  await h.start(); const pending = h.request("connect"); await tick();
+  await h.request("connect");
+  assert.match(h.emitted.at(-1).error, /正在更新/);
+  assert.equal(calls, 1);
+  finish(); await pending;
+  const first = h.emitted.at(-1).state.gameId;
+  await h.request("connect");
+  assert.equal(h.emitted.at(-1).state.gameId, first);
+  assert.equal(calls, 1);
+});
+
+for (const [field, value] of [["sessionId", "next-session"], ["boundBotId", "other-bot"], ["backendUrl", "http://localhost:12002"]]) {
+  test(`a pending result cannot cross ${field}`, async () => {
+    let finish;
+    const h = harness(async () => { await new Promise(resolve => { finish = resolve; }); return true; });
+    await h.start(); await h.request("connect");
+    await h.request("play", { x: 7, y: 7 }); await tick();
+    const old = h.emitted.at(-1).state.gameId;
+    h.state[field] = value;
+    await h.request("connect");
+    const current = h.emitted.at(-1).state.gameId;
+    assert.notEqual(current, old);
+    finish(); await tick();
+    assert.equal(h.emitted.at(-1).state.gameId, current);
+    assert.equal(h.emitted.at(-1).state.moves.length, 0);
+  });
+}

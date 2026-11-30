@@ -42,7 +42,8 @@ def main():
             model_cfg = str(default_model)
     if model_cfg:
         import config
-        from companion_v01.model_service_config import ModelServiceConfigStore, apply_model_service_settings
+        from companion_v01.configuration.models.storage import ModelServiceConfigStore
+        from companion_v01.configuration.models.mapping import apply_model_service_settings
         settings = ModelServiceConfigStore(Path(model_cfg)).load()
         if settings is not None and settings.configured:
             apply_model_service_settings(config, settings)

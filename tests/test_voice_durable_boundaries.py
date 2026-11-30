@@ -13,11 +13,11 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.voice_runtime.durable_ports import (
+from companion_v01.voice.storage.artifacts import (
     FileVoiceAudioArtifactPort,
     FileVoiceTextArtifactPort,
-    SqliteVoiceRuntimeJournal,
 )
+from companion_v01.voice.storage.journal import SqliteVoiceRuntimeJournal
 from voicecore import VoiceCommand, voice_command_to_dict, voice_event_to_dict
 from voicecore.testing import EventFactory
 
@@ -423,7 +423,7 @@ class VoiceArtifactBoundaryTests(unittest.TestCase):
         written = self.put(port, "audio", b"a")
         path = next(self.root.rglob("audio_artifacts/*.bin"))
         envelope = path.read_bytes()
-        from companion_v01.voice_runtime.durable_ports import _AUDIO_ARTIFACT_MAGIC
+        from companion_v01.voice.storage.contracts import _AUDIO_ARTIFACT_MAGIC
 
         start = len(_AUDIO_ARTIFACT_MAGIC) + 4
         end = start + int.from_bytes(envelope[start - 4 : start], "big")

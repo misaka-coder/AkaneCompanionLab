@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-from companion_v01.plugin_subprocess import run_completed
+from akane_plugin.processes import run_completed
 from .inference import AsrError, load_model, read_pcm, recognize
 from .local import LocalTranscriber, MODELS, TranscriptionError
 

@@ -15,26 +15,27 @@ import unittest
 from unittest.mock import AsyncMock
 
 from capcore import InvocationContext
-from companion_v01.plugin_api import (
+from akane_plugin import (
     IMAGE_CONNECTION_READ_PERMISSION,
     RVC_CONNECTION_READ_PERMISSION,
     PluginConnectionResult,
 )
-from companion_v01.plugin_connections import (
+from companion_v01.plugins.host_services.connections import (
     ModelServicePluginConnectionProvider,
     ScopedPluginConnectionPort,
     connection_result_from_wire,
     connection_result_to_wire,
     permitted_connections,
 )
-from companion_v01.plugin_generation import PluginGenerationProcess, PluginGenerationError
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.process.contracts import PluginGenerationError
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.plugin_generation_callbacks import GenerationHostCallbackRouter
-from companion_v01.plugin_generation_protocol import PLUGIN_GENERATION_PROTOCOL
-from companion_v01.plugin_resources import ResourceInvocation, current_resource_invocation
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.plugins.callbacks.router import GenerationHostCallbackRouter
+from companion_v01.plugins.process.protocol import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.plugins.host_services.resources import ResourceInvocation, current_resource_invocation
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.tools.contracts import ToolExecutionContext
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "test.connection"
@@ -64,7 +65,7 @@ def fixture(root, *, permission=True, confirm="never", echo_connection=False):
         import asyncio
         import requests
         from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus
-        from companion_v01.plugin_api import PluginManifest
+        from akane_plugin import PluginManifest
         class Adapter:
             provider_id = "provider.test.connection"
             def __init__(self, connections): self.connections = connections
@@ -193,6 +194,33 @@ class ConnectionPortTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await port.resolve("rvc")).reason, "connection_invocation_required")
         finally:
             current_resource_invocation.reset(token)
+
+    async def test_image_connection_permits_local_relay_without_accepting_public_http(self):
+        from plugins.akane_image_generation.tests.test_client import ImageClient, ImageError
+        scope = ResourceInvocation(
+            PLUGIN, InvocationContext("owner", "session", "desktop_pet"), connection_names=("image_generation",)
+        )
+        for endpoint, allowed in (
+            ("http://127.0.0.1:8317/v1", True), ("http://[::1]:8317/v1", True),
+            ("https://image.example/v1", True), ("http://image.example/v1", False),
+            ("http://localhost:8317/v1", False), ("http://127.0.0.2:8317/v1", False),
+            ("http://127.0.0.1.example/v1", False), ("http://user:password@127.0.0.1:8317/v1", False),
+            ("http://127.0.0.1:8317/v1?key=secret", False),
+        ):
+            with self.subTest(endpoint=endpoint):
+                provider = ModelServicePluginConnectionProvider(
+                    SimpleNamespace(settings=settings(image_generation_base_url=endpoint)), SimpleNamespace())
+                connection = await provider.resolve("image_generation", invocation=scope)
+                self.assertTrue(connection.ok)
+                self.assertIs(connection.options.get("allow_loopback_http"), True)
+                if allowed:
+                    client = ImageClient(base_url=connection.base_url, api_key=connection.api_key,
+                        model=connection.model, allow_loopback_http=connection.options["allow_loopback_http"])
+                    await client.aclose()
+                else:
+                    with self.assertRaisesRegex(ImageError, "invalid_provider_base_url"):
+                        ImageClient(base_url=connection.base_url, api_key=connection.api_key,
+                            model=connection.model, allow_loopback_http=connection.options["allow_loopback_http"])
 
     async def test_existing_model_reload_is_the_live_authority_and_bot_isolation(self):
         first = AkaneMemoryEngine.__new__(AkaneMemoryEngine)

@@ -15,12 +15,13 @@ from typing import Any
 from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.client_protocol import ClientMode
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
-from companion_v01.tool_handlers.core import ToolExecutionContext, ToolExecutionResult
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
 
 
 class _Broker:
@@ -88,10 +89,85 @@ def _context() -> ToolExecutionContext:
 
 
 class HostToolJobRuntimeTests(unittest.TestCase):
+    def test_oversized_producer_promise_is_paged_losslessly_with_original_continuation(self):
+        from companion_v01.tools.contracts import ToolFollowupEnvelope
+        from companion_v01.execution.contracts import EXEC_STATUS_RESULT_MAX_BYTES
+
+        # One oversized logical record, multibyte characters, and CRLF framing.
+        body = "{\"evidence\":\"" + "中文😀" * 50000 + "\"}\r\n"
+        continuation = {"tool": "open_memory", "cursor": "source-next"}
+
+        class OutputHandler(_Handler):
+            def execute(self, *, call, context):
+                return ToolExecutionResult(tool_type=self.tool_type, followup_context=body,
+                    followup_envelope=ToolFollowupEnvelope(content=body, producer_bounded=True,
+                        complete=False, continuation=continuation))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            handler = OutputHandler(started=threading.Event(), release=threading.Event())
+            runner = BackgroundTaskRunner({"host-jobs": 1})
+            runtime = HostToolJobRuntime(engine=_Engine(handler), store=HostJobStore(Path(temp_dir) / "jobs.db"),
+                background_tasks=runner, conversation_ref_issuer=lambda context: "bounded-output",
+                terminal_callback=lambda job: True)
+            try:
+                accepted = runtime.submit(capability_id=handler.tool_type, invocation_id="oversized-producer",
+                    call={"type": handler.tool_type}, context=_context())
+                job_id = accepted.stream_events[0]["job_id"]
+                self.assertTrue(runner.wait_idle(lane="host-jobs", timeout=3))
+                self.assertTrue(runner.wait_idle(lane="host-job-completions", timeout=3))
+                call = {"run_id": job_id}
+                pages = []
+                while True:
+                    result = runtime.task_control(tool_type="read_task_output", call=call, context=_context())
+                    self.assertLessEqual(len(result.followup_context.encode("utf-8")), EXEC_STATUS_RESULT_MAX_BYTES)
+                    pages.append(result.followup_context.partition("\n")[2])
+                    cursor = result.state_updates["capability_execution"]["next_cursor"]
+                    self.assertFalse(result.followup_envelope.complete)
+                    if not cursor:
+                        self.assertEqual(result.followup_envelope.continuation, continuation)
+                        break
+                    call = {"run_id": job_id, "cursor": cursor}
+                self.assertGreater(len(pages), 1)
+                self.assertEqual("".join(pages), body)
+            finally:
+                runner.close(timeout=3)
+
+    def test_finished_tool_result_supports_views_and_whole_line_continuation(self):
+        import json
+
+        class OutputHandler(_Handler):
+            def execute(self, *, call, context):
+                return ToolExecutionResult(tool_type=self.tool_type,
+                    followup_context="".join(f"record-{i:04d} " + "x" * 90 + "\n" for i in range(3000)) + "FINAL RESULT\n")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            handler = OutputHandler(started=threading.Event(), release=threading.Event())
+            runner = BackgroundTaskRunner({"host-jobs": 1})
+            runtime = HostToolJobRuntime(engine=_Engine(handler), store=HostJobStore(Path(temp_dir) / "jobs.db"),
+                background_tasks=runner, conversation_ref_issuer=lambda context: "isolated-output-view",
+                terminal_callback=lambda job: True)
+            try:
+                accepted = runtime.submit(capability_id=handler.tool_type, invocation_id="output-views",
+                    call={"type": handler.tool_type}, context=_context())
+                job_id = accepted.stream_events[0]["job_id"]
+                self.assertTrue(runner.wait_idle(lane="host-jobs", timeout=2))
+                self.assertTrue(runner.wait_idle(lane="host-job-completions", timeout=2))
+                result = runtime.task_control(tool_type="read_task_output", call={"run_id": job_id,
+                    "output_view": "tail", "line_count": 2}, context=_context())
+                metadata = json.loads(result.followup_context.splitlines()[0])
+                self.assertEqual(metadata["output_source"], "tool_result")
+                self.assertEqual(metadata["total_log_lines"], 3001)
+                self.assertIn("3001 | FINAL RESULT", result.followup_context)
+                first = runtime.task_control(tool_type="read_task_output", call={"run_id": job_id}, context=_context())
+                self.assertTrue(first.followup_context.endswith("\n"))
+                self.assertTrue(first.followup_envelope.continuation)
+            finally:
+                runner.close(timeout=2.0)
+
     def test_resource_limit_settles_real_job_as_failed_without_dispatch(self):
-        from companion_v01.capability_registry import ExecutorBroker
+        from companion_v01.execution.broker.service import ExecutorBroker
         from companion_v01.engine import AkaneMemoryEngine
-        from companion_v01.execution_resource_policy import ExecutionResourcePolicy
+        from companion_v01.execution.policies.limits import ExecutionResourcePolicy
         with tempfile.TemporaryDirectory() as directory:
             handler = _Handler(started=threading.Event(), release=threading.Event())
             engine = _Engine(handler)
@@ -119,7 +195,7 @@ class HostToolJobRuntimeTests(unittest.TestCase):
             self.assertEqual(len(completed), 1)
 
     def test_plugin_job_cancel_waits_for_cleanup_and_preserves_suppressed_cancel_result(self):
-        from companion_v01.capability_registry import ExecutorBroker
+        from companion_v01.execution.broker.service import ExecutorBroker
         from companion_v01.engine import AkaneMemoryEngine
 
         for suppress in (False, True):
@@ -176,7 +252,8 @@ class HostToolJobRuntimeTests(unittest.TestCase):
                     self.assertTrue(runner.wait_idle(lane="host-job-completions", timeout=3))
                     terminal = store.get(job_id, owner=owner)
                     self.assertEqual(terminal.status, "succeeded" if suppress else "cancelled")
-                    self.assertEqual(len(completed), 1)
+                    self.assertEqual(completed, [])
+                    self.assertEqual(terminal.completion_status, "silent")
                     self.assertEqual(terminal.artifacts, ())
                     self.assertEqual(runtime.recover(), 0)
                 finally:
@@ -184,8 +261,8 @@ class HostToolJobRuntimeTests(unittest.TestCase):
                     runner.close(timeout=3)
 
     def test_queued_child_job_is_not_replayed_after_task_owner_disappears(self):
-        from companion_v01.task_work import TaskWork
-        from companion_v01.tool_handlers.core import TaskExecutionScope
+        from companion_v01.agent.controls.work import TaskWork
+        from companion_v01.tools.contracts import TaskExecutionScope
         with tempfile.TemporaryDirectory() as directory:
             store = HostJobStore(Path(directory) / "jobs.db")
             started, release, hold = threading.Event(), threading.Event(), threading.Event()
@@ -215,8 +292,8 @@ class HostToolJobRuntimeTests(unittest.TestCase):
                 runner.close()
 
     def test_sibling_jobs_do_not_share_provider_call_ids_and_queued_cancel_is_confirmed(self):
-        from companion_v01.task_work import TaskWork
-        from companion_v01.tool_handlers.core import TaskExecutionScope
+        from companion_v01.agent.controls.work import TaskWork
+        from companion_v01.tools.contracts import TaskExecutionScope
         with tempfile.TemporaryDirectory() as directory:
             store = HostJobStore(Path(directory) / "jobs.db")
             handler = _Handler(started=threading.Event(), release=threading.Event())
@@ -332,7 +409,42 @@ class HostToolJobRuntimeTests(unittest.TestCase):
             finally:
                 background.close()
 
-    def test_cancelled_queued_tool_is_not_started_and_still_notifies(self) -> None:
+    def test_cancel_withdraws_an_already_scheduled_completion_and_survives_reopen(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "jobs.db"
+            store = HostJobStore(path)
+            background = BackgroundTaskRunner({"host-jobs": 1, "host-job-completions": 1})
+            release = threading.Event()
+            handler_release = threading.Event()
+            handler_release.set()
+            completed = []
+            runtime = HostToolJobRuntime(
+                engine=_Engine(_Handler(started=threading.Event(), release=handler_release)),
+                store=store, background_tasks=background,
+                conversation_ref_issuer=lambda _context: "conversation-ref",
+                terminal_callback=lambda job: completed.append(job) or True)
+            try:
+                background.submit(lane="host-job-completions", name="hold", fn=release.wait, args=(5,))
+                result = runtime.submit(capability_id="generate_image", invocation_id="cancel-notice",
+                                        call={"type": "generate_image"}, context=_context())
+                self.assertTrue(background.wait_idle(lane="host-jobs", timeout=2))
+                owner = HostJobOwner("profile-a", "session-a")
+                snapshot = store.get(result.stream_events[0]["job_id"], owner=owner)
+                self.assertEqual(snapshot.completion_status, "pending")
+                store.request_cancel(snapshot.job_id, owner=owner)
+                runtime._schedule_completion(snapshot)
+                release.set()
+                self.assertTrue(background.wait_idle(lane="host-job-completions", timeout=2))
+                self.assertEqual(completed, [])
+                reopened = HostJobStore(path)
+                self.assertEqual(reopened.pending_completions(), [])
+                self.assertFalse(reopened.arm_agent_completion(snapshot.job_id, owner=owner)["ok"])
+                self.assertEqual(reopened.get(snapshot.job_id, owner=owner).status, "succeeded")
+            finally:
+                release.set()
+                background.close()
+
+    def test_cancelled_queued_tool_is_not_started_or_notified(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = HostJobStore(Path(temp_dir) / "jobs.db")
             background = BackgroundTaskRunner({"host-jobs": 1})
@@ -353,8 +465,12 @@ class HostToolJobRuntimeTests(unittest.TestCase):
                 self.assertTrue(background.wait_idle(lane="host-jobs", timeout=2))
                 self.assertTrue(background.wait_idle(lane="host-job-completions", timeout=2))
                 self.assertEqual(handler.calls, [])
-                self.assertEqual(len(completed), 1)
-                self.assertEqual(completed[0].status, "cancelled")
+                self.assertEqual(completed, [])
+                job = store.get(result.stream_events[0]["job_id"], owner=HostJobOwner("profile-a", "session-a"))
+                self.assertEqual(job.status, "cancelled")
+                self.assertEqual(job.completion_status, "silent")
+                runtime._schedule_completion(job)
+                self.assertEqual(runtime.recover(), 0)
             finally:
                 release.set()
                 background.close()
@@ -372,7 +488,7 @@ class HostToolJobRuntimeTests(unittest.TestCase):
             )
             script = (
                 "import os, sys\nfrom pathlib import Path\n"
-                "from companion_v01.host_jobs import HostJobStore\n"
+                "from companion_v01.jobs.store.service import HostJobStore\n"
                 "store = HostJobStore(Path(sys.argv[1]))\n"
                 "assert store.claim(sys.argv[2], worker_id='crashing')['ok']\n"
                 "Path(sys.argv[3]).write_text('external effect', encoding='utf-8')\n"
@@ -491,7 +607,7 @@ class HostToolJobRuntimeTests(unittest.TestCase):
                 runner.close(timeout=2.0)
 
     def test_silent_long_task_settles_without_agent_completion(self) -> None:
-        from companion_v01.bot_runtime_components.completion import _dispatch_host_job_completion
+        from companion_v01.agent.completions.dispatch import _dispatch_host_job_completion
         from unittest.mock import AsyncMock
         started = threading.Event()
         release = threading.Event()
@@ -703,7 +819,7 @@ class HostToolJobRuntimeTests(unittest.TestCase):
             created = store.create(
                 owner=HostJobOwner("profile-a", "session-a"),
                 capability_source="execution",
-                capability_id="exec_run",
+                capability_id="run_command",
                 payload={"run_id": "execrun_" + "a" * 32},
                 idempotency_key="execrun_" + "a" * 32,
                 argument_fingerprint="sha256:test",
@@ -748,11 +864,38 @@ class HostToolJobRuntimeTests(unittest.TestCase):
         )
 
         self.assertTrue(runtime.accepts(handler=handler, context=_context()))
-        handler.tool_type = "exec_run"
+        handler.tool_type = "run_command"
         self.assertFalse(runtime.accepts(handler=handler, context=_context()))
         handler.tool_type = "generate_image"
         web_context = replace(_context(), client_mode=ClientMode.SCENE_STATIC.value)
         self.assertFalse(runtime.accepts(handler=handler, context=web_context))
+
+    def test_admission_reuses_the_contract_preparation_already_read(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        handler = _Handler(started=started, release=release)
+        reads: list[str] = []
+
+        def tool_spec() -> SimpleNamespace:
+            reads.append("read")
+            if len(reads) > 1:
+                raise RuntimeError("contract builder must not run twice")
+            return SimpleNamespace(execution_class="long_task")
+
+        handler.tool_spec = tool_spec
+        runtime = HostToolJobRuntime(
+            engine=_Engine(handler),
+            store=SimpleNamespace(),
+            background_tasks=SimpleNamespace(),
+        )
+        prepared_spec = handler.tool_spec()
+
+        self.assertTrue(runtime.accepts(handler=handler, context=_context(), spec=prepared_spec))
+        self.assertEqual(len(reads), 1)
+        # Without a prepared contract the single fallback read still happens, and
+        # an unreadable contract is never silently treated as a long task.
+        self.assertFalse(runtime.accepts(handler=handler, context=_context()))
+        self.assertEqual(len(reads), 2)
 
 
 if __name__ == "__main__":

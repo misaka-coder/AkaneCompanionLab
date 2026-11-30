@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import config
-from companion_v01 import settings_overrides as so
+from companion_v01.configuration import overrides as so
 from companion_v01.routes.control_center import build_control_center_router
 
 

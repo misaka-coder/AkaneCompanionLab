@@ -3,6 +3,7 @@ import asyncio
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
+from ..care.shop_settings import SHOP_ERROR_REASONS
 
 from ..scene.contracts import (
     ActionRequest,
@@ -46,7 +47,7 @@ def build_scene_router(*, service, admin_auth) -> APIRouter:
             care_port = getattr(service, "care", None)
             if care_port is None or not hasattr(care_port, "add_shop_item"):
                 raise HTTPException(503, "care_unavailable")
-            await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 care_port.add_shop_item,
                 payload.identity,
                 name=payload.name,
@@ -56,9 +57,17 @@ def build_scene_router(*, service, admin_auth) -> APIRouter:
                 icon=payload.icon,
                 item_id=payload.item_id,
             )
+            if result.get("ok") is False:
+                if result.get("reason") == "shop_revision_conflict":
+                    raise HTTPException(409, "shop_revision_conflict")
+                raise HTTPException(500, "shop_write_failed")
             return await asyncio.to_thread(service.snapshot, payload.identity)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            reason = str(exc)
+            public = SHOP_ERROR_REASONS | {"character_pack_unavailable"}
+            raise HTTPException(400, reason if reason in public else "shop_write_failed") from exc
+        except OSError as exc:
+            raise HTTPException(500, "shop_write_failed") from exc
 
     @router.post("/resources/import", response_model=Snapshot)
     async def import_resource(payload: ImportRequest, request: Request):

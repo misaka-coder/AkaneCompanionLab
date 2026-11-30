@@ -47,7 +47,7 @@ class IrodoriTTSClient:
         # Caption is bounded delivery text. Identity and model settings stay in
         # the registered voice; callers cannot inject paths or load adapters.
         body = {"model": "irodori-tts", "input": text, "voice": voice, "response_format": "wav",
-                "irodori": {"num_steps": 32, "num_candidates": 1, "seed": 20261022,
+                "irodori": {"num_steps": 20, "num_candidates": 1, "seed": 20261022,
                     "cfg_scale_text": 3.0, "cfg_scale_speaker": 5.0, "cfg_guidance_mode": "independent",
                     "t_schedule_mode": "linear", "context_kv_cache": True,
                     "decode_mode": "sequential", "trim_tail": True,

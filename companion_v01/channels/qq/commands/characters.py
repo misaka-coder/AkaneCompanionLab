@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from companion_v01.channels.qq.commands.permissions import group_preference_denied, may_change_group_preferences
 from companion_v01.channels.qq.constants import QQ_CHARACTER_BUILTIN_IDS
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.preferences import QQSessionPreferences
@@ -27,6 +28,7 @@ class QQCharacterCommands:
         *,
         command: dict[str, Any] | None = None,
         character_resource_service: Any = None,
+        sender_role: str = "",
     ) -> dict[str, Any] | None:
         if command is None:
             command = self.gateway.parse_character_command(context.clean_message)
@@ -34,6 +36,10 @@ class QQCharacterCommands:
             return None
 
         action = str(command.get("action") or "")
+        if action in {"switch", "default", "builtin"} and not may_change_group_preferences(
+            context, master_qq=self.gateway.master_qq, sender_role=sender_role
+        ):
+            return group_preference_denied()
         if action == "list":
             packs = self._list_character_packs(character_resource_service)
             if not packs:
@@ -168,12 +174,18 @@ class QQCharacterCommands:
         *,
         command: dict[str, Any] | None = None,
         resource_manifest_builder: Any = None,
+        sender_role: str = "",
     ) -> dict[str, Any] | None:
         if command is None:
             command = self.gateway.parse_outfit_command(context.clean_message)
         if command is None:
             return None
 
+        action = str(command.get("action") or "")
+        if action in {"switch", "default"} and not may_change_group_preferences(
+            context, master_qq=self.gateway.master_qq, sender_role=sender_role
+        ):
+            return group_preference_denied()
         active_pack_id = self.gateway.resolve_character_pack_id(context.session_id)
         if not active_pack_id:
             return {
@@ -189,7 +201,6 @@ class QQCharacterCommands:
             active_pack_id,
             resource_manifest_builder=resource_manifest_builder,
         )
-        action = str(command.get("action") or "")
         if action == "list":
             if not outfits:
                 return {

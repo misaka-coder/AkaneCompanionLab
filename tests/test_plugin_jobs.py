@@ -8,20 +8,20 @@ from typing import Any, Callable
 
 from capcore import CapabilityDescriptor, CapabilityResult, HealthStatus, InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_api import (
+from companion_v01.instances.profiles import PluginSelection
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     BACKGROUND_JOB_PERMISSION,
     CAPABILITY_PROMPT_INVOKE_PERMISSION,
     NETWORK_READ_PERMISSION,
     PluginManifest,
 )
-from companion_v01.plugin_contribution_policy import (
+from companion_v01.plugins.contributions.policy import (
     TrustedReadNetworkContributionPolicy,
     TrustedStatefulPluginContributionPolicy,
 )
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_jobs import _HostJobController
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host.jobs import _HostJobController
 
 
 PLUGIN_ID = "akane.test.jobs"

@@ -2,6 +2,8 @@
 
 QQ host implementations now live in `companion_v01/channels/qq/`. See the [QQ development map](../companion_v01/channels/qq/README.md) for current owners; this document retains the SDK integration history.
 
+Deployment credentials and the existing OneBot identity adapter now live in [host/security/deployment.py](../companion_v01/host/security/deployment.py); see the [security map](../companion_v01/host/security/README.md). Historical deployment_security references below describe the original integration location.
+
 Status: inbound normalization, admission, group-trigger, quoted/forwarded-message, and M4 outbound slices integrated.
 
 ## Decision

@@ -43,8 +43,8 @@ fn admin_proxy_rejects_external_or_non_admin_targets() {
     assert!(is_allowed_admin_path(
         "/api/bots/personal/control-center/model-service"
     ));
-    assert!(is_allowed_admin_path("/api/bots/personal/sessions/ensure"));
-    assert!(is_allowed_admin_path("/sessions/ensure"));
+    assert!(!is_allowed_admin_path("/api/bots/personal/sessions/ensure"));
+    assert!(!is_allowed_admin_path("/sessions/ensure"));
     assert!(!is_allowed_admin_path("/api/bots/personal/sessions/reset"));
     assert!(!is_allowed_admin_path("/api/bots/personal/think"));
     for path in ["scene/snapshot", "scene/story/catalog", "scene/actions"] {

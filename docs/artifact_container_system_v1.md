@@ -1,5 +1,7 @@
 # Artifact Container System V1
 
+> 历史设计：旧媒体赠礼、相册/音乐盒及其接口已经退役；此文不再描述当前可用功能。原文件和数据库记录保留，现行边界与验证见[退役记录](legacy_media_gifts_retirement_v1.md)。
+
 ## 1. 一句话目标
 
 先把“Akane 拥有什么、这些东西待在哪里、以后怎么被拿出来”做成稳定语义层。

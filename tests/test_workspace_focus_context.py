@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from companion_v01.store import MemoryStore
-from companion_v01.workspace_files import WorkspaceFileService
+from companion_v01.materials.workspace.service import WorkspaceFileService
 
 
 class WorkspaceFocusContextTests(unittest.TestCase):

@@ -23,16 +23,16 @@ from types import SimpleNamespace
 
 from capcore import CapabilityToolSpec
 
-from companion_v01.engine_services.tool_rounds import resolve_capability_selection
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_handlers.core import BaseToolHandler, ToolExecutionContext, ToolExecutionResult
-from companion_v01.tool_invocation import TOOL_CAPABILITY_SELECTION_FIELD
-from companion_v01.tool_orchestration_engine import validate_legacy_tool_call
+from companion_v01.tools.exposure.resolution import resolve_capability_selection
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.contracts import BaseToolHandler, ToolExecutionContext, ToolExecutionResult
+from companion_v01.tools.protocol.invocation import TOOL_CAPABILITY_SELECTION_FIELD
+from companion_v01.tools.execution.preparation import validate_tool_call
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -110,7 +110,7 @@ class _DiscoveryEngineFacade:
     """
 
     def __init__(self, bridge: PluginCapabilityToolBridge) -> None:
-        from companion_v01.capability_registry import CapabilityRegistry
+        from companion_v01.tools.exposure.registry import CapabilityRegistry
         from companion_v01.engine import AkaneMemoryEngine
 
         self.plugin_capability_source = bridge
@@ -133,7 +133,7 @@ def _model_visible_tools(selection) -> list[dict[str, object]]:
 def _model_names(tools: list[dict[str, object]]) -> list[str]:
     """Canonical capability ids behind the provider-safe function names."""
 
-    from companion_v01.native_tool_schema import NATIVE_TOOL_CAPABILITY_ID_FIELD
+    from companion_v01.tools.protocol.schema import NATIVE_TOOL_CAPABILITY_ID_FIELD
 
     return sorted(
         str(item.get(NATIVE_TOOL_CAPABILITY_ID_FIELD) or (item.get("function") or {}).get("name") or "")
@@ -230,11 +230,18 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
 
     def test_installed_worker_mixed_modes_and_same_schema_generation_recovery(self):
         import asyncio
-        from companion_v01.plugin_generation import PluginGenerationProcess
-        from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-        from companion_v01.capability_exposure import apply_published_contracts, published_contracts, route_invocation
-        from companion_v01.capability_exposure_config import save_preferences
-        from companion_v01.tool_orchestration_engine import normalize_tool_invocation, execute_tool_invocation
+        from companion_v01.plugins.process.process import PluginGenerationProcess
+        from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+        from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+        from companion_v01.tools.exposure.projection import (
+            apply_exposure_modes, apply_published_contracts,
+            published_contracts,
+            route_invocation,
+        )
+        from companion_v01.tools.exposure.session_preferences import update_session_preferences
+        from companion_v01.tools.protocol.invocation import ToolInvocation
+        from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+        from companion_v01.tools.execution.dispatch import execute_tool_invocation
 
         async def scenario():
             active = ActivePluginGeneration()
@@ -254,15 +261,14 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
                     bridge = PluginCapabilityToolBridge(active, config_base_dir=root)
                     engine = _DiscoveryEngineFacade(bridge)
                     engine.capability_config_base_dir = root
-                    self.assertTrue(save_preferences(base_dir=root, profile_user_id="master", payload={
-                        "revision": 0, "toolModes": {CAPABILITY_ID: "on_demand", echo_id: "resident"}})["ok"])
+                    self.assertTrue(update_session_preferences(base_dir=root, profile_user_id="master", memory_coordinates={"profile_user_id":"master", "session_id":"session-1", "character_pack_id":""}, action="set", capability_ids=[echo_id], mode="resident")["ok"])
                     def select():
-                        return resolve_capability_selection(engine, profile_user_id="master", session_id="session-1")
+                        return apply_exposure_modes(resolve_capability_selection(engine, profile_user_id="master", session_id="session-1"), {echo_id:"resident"})
                     def execute(chosen, call):
-                        from companion_v01.client_protocol import ClientProtocolContext, ClientMode
+                        from companion_v01.channels.protocol import ClientProtocolContext, ClientMode
                         if call["type"] == "capability_invoke":
                             call, chosen = route_invocation(call, chosen)
-                        invocation = normalize_tool_invocation(engine, call, capability_selection=chosen,
+                        invocation = normalize_tool_invocation(engine, ToolInvocation(name=call["type"], arguments={k:v for k,v in call.items() if k != "type"}, capability_selection=chosen), capability_selection=chosen,
                             profile_user_id="master", session_id="session-1")
                         return execute_tool_invocation(engine, invocation=invocation, profile_user_id="master",
                             session_id="session-1", character_pack_id="", visual_payload={}, now_ts=1,
@@ -275,7 +281,7 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
                     self.assertEqual(direct.capability_result.value["value"], 10)
                     loaded = await asyncio.to_thread(execute, initial,
                         {"type": "capability_load", "capability_ids": [CAPABILITY_ID]})
-                    contract = json.loads(loaded.followup_context.split("\n", 1)[1])["capabilities"][0]
+                    contract = loaded.tool_instruction_documents[0]
                     call = {"type": "capability_invoke", "capability_id": CAPABILITY_ID,
                             "arguments": {"value": 41, "step": 1}}
                     result = await asyncio.to_thread(execute, initial, call)
@@ -284,8 +290,9 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
                     self.assertEqual(schemas, _model_visible_tools(select()))
                     self.assertFalse(loaded.state_updates)
                     from companion_v01.background_tasks import BackgroundTaskRunner
-                    from companion_v01.host_jobs import HostJobStore, HostJobOwner
-                    from companion_v01.host_tool_jobs import HostToolJobRuntime
+                    from companion_v01.jobs.store.service import HostJobStore
+                    from companion_v01.jobs.contracts import HostJobOwner
+                    from companion_v01.jobs.tools.runtime import HostToolJobRuntime
                     from companion_v01.engine import AkaneMemoryEngine
                     jobs = HostJobStore(root / "jobs.db")
                     runner = BackgroundTaskRunner({"host-jobs": 1})
@@ -295,7 +302,10 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
                     engine.host_tool_jobs = HostToolJobRuntime(engine=engine,store=jobs,background_tasks=runner,
                         conversation_ref_issuer=lambda context:"controlled-ref")
                     try:
-                        job_contract = initial.capability_catalog.load([PLUGIN_ID+".job.v1"])["capabilities"][0]
+                        job_bundle = initial.capability_catalog.load([PLUGIN_ID+".job.v1"])["documents"][0]
+                        self.assertEqual(job_bundle["kind"], "capability_bundle")
+                        self.assertEqual(job_bundle["members"][0]["id"], PLUGIN_ID+".job.v1")
+                        self.assertIn("background?: boolean", job_bundle["members"][0]["content"])
                         accepted = await asyncio.to_thread(execute,initial,{"type":"capability_invoke",
                             "capability_id":PLUGIN_ID+".job.v1","arguments":{"value":9},"background":True})
                         self.assertTrue(any(event["type"] == "background_job_accepted" for event in accepted.stream_events), accepted)
@@ -317,7 +327,8 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
                     # The old usage remains executable when current inputs are compatible.
                     invoked = await asyncio.to_thread(execute, frozen, call)
                     self.assertEqual(invoked.capability_result.value["value"], 42)
-                    current = frozen.capability_catalog.current().load([echo_id])["capabilities"][0]
+                    current_bundle = frozen.capability_catalog.current().load([echo_id])["documents"][0]
+                    self.assertEqual(current_bundle["members"][0]["id"], echo_id)
                     recovered = await asyncio.to_thread(execute, frozen, {"type": "capability_invoke",
                         "capability_id": echo_id, "arguments": {"value": 10}})
                     self.assertEqual(recovered.capability_result.value["value"], 10)
@@ -335,8 +346,9 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
                     self.assertIn("amount", rejected.followup_context)
                     self.assertEqual(rejected.capability_result.status, "validation_error")
                     self.assertFalse(rejected.capability_result.content["executed"])
-                    current = frozen.capability_catalog.current().load([echo_id])["capabilities"][0]
-                    self.assertEqual(current["input_schema"]["required"],["amount"])
+                    current_bundle = frozen.capability_catalog.current().load([echo_id])["documents"][0]
+                    self.assertIn("amount: number", current_bundle["members"][0]["content"])
+                    self.assertNotIn("value: number", current_bundle["members"][0]["content"])
                     recovered = await asyncio.to_thread(execute,frozen,{"type":"capability_invoke","capability_id":echo_id,
                         "arguments":{"amount":10}})
                     self.assertFalse(recovered.capability_result.is_error,recovered)
@@ -354,7 +366,7 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
     def test_short_directory_is_a_real_byte_win_at_long_tail_scale(self) -> None:
         """Measure the injected-vs-discovered payload at a realistic tail size."""
 
-        from companion_v01.capability_discovery import CapabilityDiscoveryCatalog
+        from companion_v01.tools.exposure.discovery import CapabilityDiscoveryCatalog
 
         rows: list[dict[str, int]] = []
         for size in (1, 4, 16, 64):
@@ -409,7 +421,7 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
         self.assertEqual(rows[-1]["paged_pages"], 2)
 
     def test_cursor_is_bound_to_the_scope_that_asked_for_it(self) -> None:
-        from companion_v01.capability_discovery import CapabilityDiscoveryCatalog
+        from companion_v01.tools.exposure.discovery import CapabilityDiscoveryCatalog
 
         handlers = {
             capability_id: _LongTailHandler(capability_id)
@@ -442,8 +454,8 @@ class CapabilityDiscoveryInstalledPluginTests(unittest.TestCase):
     def test_capability_unavailable_after_generation_switch_is_not_stale_success(self) -> None:
         import asyncio
 
-        from companion_v01.capability_discovery import CapabilityDiscoveryCatalog
-        from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
+        from companion_v01.tools.exposure.discovery import CapabilityDiscoveryCatalog
+        from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
 
         async def scenario() -> dict[str, object]:
             host = self._host()

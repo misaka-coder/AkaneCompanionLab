@@ -59,7 +59,7 @@ class PackageReintegrationPolicyTests(unittest.TestCase):
             self.assertIn(package_name, doc)
 
         self.assertIn("After LD006, the promptpack ownership decision is closed for now", doc)
-        self.assertIn("PromptBuilder.build_final_generation_context()", doc)
+        self.assertIn('PromptBuilder.build_generation_context()', doc)
         self.assertIn("old `ResourceManifest` implementation is no longer Akane-owned", doc)
         self.assertIn("Legacy JSON `tool_call` and provider-native tool calls coexist", doc)
         self.assertIn("Akane `/pet/*`", doc)
@@ -75,8 +75,9 @@ class PackageReintegrationPolicyTests(unittest.TestCase):
         self.assertIn("real runtime data or real tools", doc)
 
     def test_desktop_pet_capabilities_do_not_expose_future_only_environment_hint(self) -> None:
-        from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
-        from companion_v01.client_protocol import ClientMode
+        from companion_v01.tools.exposure.registry import CapabilityRegistry
+        from companion_v01.tools.exposure.models import CapabilitySnapshot
+        from companion_v01.channels.protocol import ClientMode
 
         selection = CapabilityRegistry().select(
             CapabilitySnapshot(
@@ -99,8 +100,8 @@ class PackageReintegrationPolicyTests(unittest.TestCase):
         self.assertNotIn("desktop_environment", selection.layer_names)
         self.assertFalse(any("未来可以获得桌面观察" in hint for hint in selection.light_hints))
 
-    def test_charpack_compat_layer_does_not_import_private_helpers(self) -> None:
-        source_path = ROOT / "companion_v01" / "desktop_pet_character_resources.py"
+    def test_character_pack_config_does_not_import_private_helpers(self) -> None:
+        source_path = ROOT / "companion_v01" / "characters" / "pack_config.py"
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
 
         private_imports: list[str] = []
@@ -114,7 +115,7 @@ class PackageReintegrationPolicyTests(unittest.TestCase):
         self.assertEqual(private_imports, [])
 
     def test_mcp_adapter_wrapper_does_not_call_package_private_core_methods(self) -> None:
-        source_path = ROOT / "companion_v01" / "capability_adapters" / "mcp_stdio.py"
+        source_path = ROOT / "companion_v01" / "capabilities" / "adapters" / "mcp.py"
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
 
         private_core_attrs: list[str] = []
@@ -137,14 +138,13 @@ class PackageReintegrationPolicyTests(unittest.TestCase):
         self.assertNotIn("_claim_reply_message_id", source)
 
     def test_dynamic_mcp_handler_builder_uses_public_descriptor_api(self) -> None:
-        source = (ROOT / "companion_v01" / "engine_services" / "tool_rounds.py").read_text(encoding="utf-8")
+        source = (ROOT / "companion_v01" / "tools" / "exposure" / "providers.py").read_text(encoding="utf-8")
 
         self.assertIn("adapter.descriptor_for_tool(tool)", source)
         self.assertNotIn("adapter._descriptor_for_tool(tool)", source)
 
     def test_dynamic_adapter_execution_uses_single_capcore_prepare_gate(self) -> None:
-        source = (ROOT / "companion_v01" / "tool_handlers" / "adapters.py").read_text(encoding="utf-8")
-        compatibility = (ROOT / "companion_v01" / "tool_runtime.py").read_text(encoding="utf-8")
+        source = (ROOT / "companion_v01" / "tools" / "handlers" / "adapters.py").read_text(encoding="utf-8")
 
         self.assertIn("capcore_prepare_invocation(", source)
         self.assertNotIn("capcore_validate_invocation_args", source)
@@ -173,15 +173,14 @@ class PackageReintegrationPolicyTests(unittest.TestCase):
         }
         self.assertEqual(request_fields, {"required"})
         self.assertNotIn("capcore_resolve_permission_for_profile", source)
-        self.assertNotIn("capcore_validate_invocation_args", compatibility)
-        self.assertNotIn("capcore_build_permission_request", compatibility)
+        self.assertFalse((ROOT / "companion_v01" / "tool_runtime.py").exists())
 
     def test_ld006_records_promptpack_ownership_decision(self) -> None:
         doc = (ROOT / "docs" / "akane_lean_down_ld006_promptpack_ownership.md").read_text(encoding="utf-8")
         policy = (ROOT / "docs" / "package_reintegration_policy_m63.md").read_text(encoding="utf-8")
 
         self.assertIn("remains the owner of Akane final chat prompt assembly", policy)
-        self.assertIn("PromptBuilder.build_final_generation_context()", doc)
+        self.assertIn('PromptBuilder.build_generation_context()', doc)
         self.assertIn("remains the reusable primitive layer", doc)
         self.assertIn("must not add a second final chat prompt assembler", doc)
 

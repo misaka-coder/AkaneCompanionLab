@@ -17,8 +17,10 @@ from companion_v01.rendering.card_artwork import (
     _wrap_text,
     cached_card,
     draw_card_heading,
+    image_signature,
+    paste_artwork,
 )
-from companion_v01.shop_artwork import artwork_file, image_signature, paste_artwork
+from companion_v01.care.artwork import artwork_file
 
 QQ_COMMERCE_PAGE_SIZE = 5
 

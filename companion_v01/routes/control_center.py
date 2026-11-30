@@ -12,15 +12,11 @@ from typing import Any, Callable, Mapping
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from ..deployment_security import AdminWriteAuth
-from ..desktop_pet_contract import (
-    DESKTOP_PET_CONTRACT_VERSION,
-    DESKTOP_PET_DEFAULT_EMOTION,
-    DESKTOP_PET_DEFAULT_OUTFIT,
-    build_desktop_pet_diagnostics_payload,
-    decorate_resource_manifest_for_desktop_pet,
-)
-from .desktop_pet import decorate_desktop_workspace_urls
+from companion_v01.host.security.deployment import AdminWriteAuth
+from companion_v01.channels.desktop.contracts import DESKTOP_PET_CONTRACT_VERSION, DESKTOP_PET_DEFAULT_EMOTION, DESKTOP_PET_DEFAULT_OUTFIT
+from companion_v01.channels.desktop.views.status import build_desktop_pet_diagnostics_payload
+from companion_v01.channels.desktop.views.resources import decorate_resource_manifest_for_desktop_pet
+from companion_v01.channels.desktop.delivery.urls import decorate_desktop_workspace_urls
 
 
 def _is_local_request(request: Request) -> bool:
@@ -84,9 +80,9 @@ def build_control_center_router(
                 status_code=403,
                 headers={"Cache-Control": "no-store"},
             )
-        from ..settings_catalog import build_settings_catalog
+        from companion_v01.configuration.catalog import build_settings_catalog
 
-        from ..settings_overrides import load_saved_overrides
+        from companion_v01.configuration.overrides import load_saved_overrides
         saved = load_saved_overrides(settings_override_store) if settings_override_store is not None else None
         catalog = (build_settings_catalog(saved_overrides=saved) if config_module is None
                    else build_settings_catalog(config_module, saved_overrides=saved))
@@ -131,7 +127,7 @@ def build_control_center_router(
         except Exception:
             payload = {}
         raw_value = payload.get("value") if isinstance(payload, dict) else None
-        from ..settings_overrides import SettingOverrideError, set_override
+        from companion_v01.configuration.overrides import SettingOverrideError, set_override
 
         try:
             applied = set_override(config_module, settings_override_store, key=key, raw_value=raw_value)
@@ -151,7 +147,7 @@ def build_control_center_router(
             )
         _observe_request(runtime_metrics, "control_center.settings_update", started_at, True)
         _log_best_effort(log_event, "control_center_settings_update", key=key)
-        from ..settings_catalog import is_restart_editable
+        from companion_v01.configuration.catalog import is_restart_editable
         restart = is_restart_editable(key)
         current = getattr(config_module, key, None)
         return JSONResponse(
@@ -369,8 +365,6 @@ def _build_snapshot_resource_policy(*, engine: Any) -> dict[str, Any]:
 def _build_snapshot_metrics_text(*, engine: Any, runtime_metrics: Any, public_guard: Any) -> str:
     current_bytes, peak_bytes = tracemalloc.get_traced_memory()
     llm_metrics = _safe_dict(lambda: engine.llm.snapshot_metrics())
-    vector_entries = _safe_number(lambda: engine.vector_store.count_entries())
-    reindex_metrics = _safe_dict(engine.snapshot_embedding_reindex_status)
     counters = _safe_dict(runtime_metrics.snapshot) if hasattr(runtime_metrics, "snapshot") else {}
     guard_metrics = _safe_dict(public_guard.snapshot) if hasattr(public_guard, "snapshot") else {}
 
@@ -381,10 +375,6 @@ def _build_snapshot_metrics_text(*, engine: Any, runtime_metrics: Any, public_gu
             f"akane_tracemalloc_current_bytes {int(current_bytes)}",
             f"akane_tracemalloc_peak_bytes {int(peak_bytes)}",
         ] if tracemalloc.is_tracing() else []),
-        f"akane_vector_entries {int(vector_entries)}",
-        f"akane_embedding_reindex_total {int(reindex_metrics.get('total') or 0)}",
-        f"akane_embedding_reindex_processed {int(reindex_metrics.get('processed') or 0)}",
-        f"akane_embedding_reindex_running {1 if str(reindex_metrics.get('state') or '') == 'running' else 0}",
         f"akane_public_guard_enabled {1 if guard_metrics.get('enabled') else 0}",
         f"akane_public_guard_max_concurrent_thinks {int(guard_metrics.get('max_concurrent_thinks') or 0)}",
         f"akane_public_guard_daily_think_limit {int(guard_metrics.get('daily_think_limit') or 0)}",
@@ -412,13 +402,6 @@ def _safe_dict(factory: Callable[[], Any]) -> dict[str, Any]:
         return dict(value or {}) if isinstance(value, Mapping) else {}
     except Exception:
         return {}
-
-
-def _safe_number(factory: Callable[[], Any]) -> float:
-    try:
-        return _metric_number(factory())
-    except Exception:
-        return 0.0
 
 
 def _metric_number(value: Any) -> float:

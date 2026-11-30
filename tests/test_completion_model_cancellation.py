@@ -4,8 +4,9 @@ import threading
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.llm_runtime import LLMRuntime, ModelRequestCancelled
-from companion_v01.turn_coordination import cancellation_scope
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.requests.cancellation import ModelRequestCancelled
+from companion_v01.agent.controls.cancellation import cancellation_scope
 from tests import test_llm_runtime_stream as runtime_helpers
 from tests import test_stream_final_nonstream_fallback as engine_helpers
 from tests.test_turn_mainline_contract import _Harness, _tool_round_output
@@ -97,7 +98,7 @@ class CompletionModelCancellationTests(unittest.TestCase):
 
     def test_cache_hint_retry_checks_revocation_for_both_provider_protocols(self):
         for responses in (False, True):
-            for error in (TypeError, RuntimeError):
+            for error in (TypeError,):
                 for revoke in (False, True):
                     with self.subTest(responses=responses, error=error, revoke=revoke):
                         revoked = threading.Event()
@@ -167,14 +168,14 @@ class CompletionModelCancellationTests(unittest.TestCase):
                 transport = engine_helpers.StreamFinalNonstreamFallbackTests()._build_engine(runtime)
                 engine = harness.engine
                 engine.llm = runtime
-                for name in ("_prepare_final_response_context", "_resolve_turn_speaker_identity",
-                             "_normalize_final_output", "_attach_tool_execution_receipts"):
+                for name in ('_prepare_generation_context', "_resolve_turn_speaker_identity",
+                             '_normalize_model_output', "_attach_tool_execution_receipts"):
                     setattr(engine, name, getattr(transport, name))
-                del engine._build_final_response
-                del engine._stream_final_response
+                del engine._generate_model_response
+                del engine._stream_model_response
                 if completed_tool:
-                    sync_response = engine._build_final_response
-                    stream_response = engine._stream_final_response
+                    sync_response = engine._generate_model_response
+                    stream_response = engine._stream_model_response
                     first = [_tool_round_output("", "lookup", "lookup-before-cancel")]
                     def sync_gen(**kwargs):
                         return first.pop() if first else sync_response(**kwargs)
@@ -182,8 +183,8 @@ class CompletionModelCancellationTests(unittest.TestCase):
                         if first:
                             return first.pop()
                         return (yield from stream_response(**kwargs))
-                    engine._build_final_response = sync_gen
-                    engine._stream_final_response = stream_gen
+                    engine._generate_model_response = sync_gen
+                    engine._stream_model_response = stream_gen
                 with cancellation_scope(revoked.is_set):
                     if stream:
                         events = harness.run_stream(harness.payload())

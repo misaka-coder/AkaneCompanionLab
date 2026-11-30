@@ -35,7 +35,7 @@ def cosine(left, right):
 
 
 def run_model(precision: str, args):
-    from companion_v01.huggingface_provider import HuggingFaceEmbeddingProvider
+    from companion_v01.embeddings.providers.huggingface import HuggingFaceEmbeddingProvider
 
     started = time.perf_counter()
     provider = HuggingFaceEmbeddingProvider(

@@ -204,7 +204,7 @@ V1 暂时不追求：
 - 语气一致性
 - 演出风格
 - 典型互动剧本
-- 礼物流转与私人藏品系统（见 [gift_flow_constitution_v1.md](gift_flow_constitution_v1.md)）
+- 旧媒体赠礼与私人藏品系统已[退役](legacy_media_gifts_retirement_v1.md)，不再列为当前待开发功能；养成商店送礼保持。
 
 ### 3. 记忆质量
 

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import unittest
 
-from companion_v01.client_protocol import ClientMode
-from companion_v01.engine_services.turn_context import resolve_qq_actor_relation
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.channels.qq.identity import resolve_qq_actor_relation
 
 
 class TurnContextTests(unittest.TestCase):
@@ -21,7 +21,7 @@ class TurnContextTests(unittest.TestCase):
         self.assertEqual(
             resolve_qq_actor_relation(
                 client_mode=ClientMode.QQ_TEXT,
-                actor_stable_id="qq:2660153472",
+                actor_stable_id="qq:900080008",
                 master_qq="987654321",
             ),
             "participant",
@@ -47,7 +47,7 @@ class TurnContextTests(unittest.TestCase):
         self.assertEqual(
             resolve_qq_actor_relation(
                 client_mode=ClientMode.QQ_TEXT,
-                actor_stable_id="qq:2660153472",
+                actor_stable_id="qq:900080008",
                 master_qq=0,
             ),
             "",

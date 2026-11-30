@@ -11,8 +11,8 @@ Covers the acceptance-matrix rows that the existing suites do not exercise yet:
   7. Prompt catalog truncation (100 items / 16k chars) with an honest note.
   8. Managed Skill that was never valid does not shadow a same-named bundled Skill.
   9. publish installs references/ and scripts/ and they stay loadable/listed.
- 10. MemCore round records the REAL load_skill handler output (not a fabricated
-     string) and it survives settlement with open_memory reload.
+ 10. MemCore round records the REAL load_skill receipt separately from the
+     instructions; both survive final and allow open_memory reload.
  11. Published scripts really execute through the local execution provider;
      success output and non-zero stderr/exit status remain truthful.
 """
@@ -20,23 +20,20 @@ Covers the acceptance-matrix rows that the existing suites do not exercise yet:
 from __future__ import annotations
 
 import os
+import re
 import shlex
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from companion_v01.skill_runtime import (
-    SkillRegistry,
-    SKILL_MAX_PACKAGE_FILES,
-    SKILL_MAX_PROMPT_ITEMS,
-)
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import ExecutionRunOwner
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.skills import LoadSkillToolHandler
+from companion_v01.skills.registry import SkillRegistry
+from companion_v01.skills.contracts import SKILL_MAX_PACKAGE_FILES, SKILL_MAX_PROMPT_ITEMS
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.skills import LoadSkillToolHandler
 
 
 def _write_skill(root: Path, name: str, description: str, body: str) -> Path:
@@ -115,7 +112,7 @@ class SkillRuntimeAcceptanceTests(unittest.TestCase):
                 raise OSError("simulated replace failure")
             return real_replace(src, dst)
 
-        with mock.patch("companion_v01.skill_runtime.os.replace", side_effect=flaky_replace):
+        with mock.patch("companion_v01.skills.publishing.os.replace", side_effect=flaky_replace):
             result = self.registry.publish("skill_drafts/demo", replace=True)
         self.assertEqual(result.status, "error")
         self.assertEqual(result.reason, "skill_publish_failed")
@@ -207,7 +204,7 @@ class SkillRuntimeAcceptanceTests(unittest.TestCase):
             )
         catalog = self.registry.prompt_catalog()
         self.assertIn(f"目录已截到 {SKILL_MAX_PROMPT_ITEMS}/{SKILL_MAX_PROMPT_ITEMS + 5} 项", catalog)
-        self.assertIn("可用 load_skill 按已知名称打开", catalog)
+        self.assertIn("可用 capability_load 按已知 skill:<name> 打开", catalog)
 
     def test_never_valid_managed_skill_does_not_shadow_bundled(self) -> None:
         _write_skill(self.registry.bundled_root, "demo", "Bundled demo.", "bundled body")
@@ -220,7 +217,7 @@ class SkillRuntimeAcceptanceTests(unittest.TestCase):
 
     def test_publish_installs_references_and_scripts_and_keeps_them_usable(self) -> None:
         draft = self.registry.execution_workspace_root / "skill_drafts" / "helper"
-        _write_skill(draft.parent, "helper", "Helper.", "Read references/guide.md when needed; scripts/tool.py is run via exec_run.")
+        _write_skill(draft.parent, "helper", "Helper.", "Read references/guide.md when needed; scripts/tool.py is run via run_command.")
         (draft / "references").mkdir()
         (draft / "references" / "guide.md").write_text("guidance", encoding="utf-8")
         (draft / "scripts").mkdir()
@@ -237,7 +234,7 @@ class SkillRuntimeAcceptanceTests(unittest.TestCase):
 
     def test_published_scripts_execute_via_shell_with_real_success_and_failure(self) -> None:
         draft = self.registry.execution_workspace_root / "skill_drafts" / "runner"
-        _write_skill(draft.parent, "runner", "Runner.", "Run scripts through exec_run.")
+        _write_skill(draft.parent, "runner", "Runner.", "Run scripts through run_command.")
         (draft / "scripts").mkdir()
         (draft / "scripts" / "ok.py").write_text("print('skill-script-ok')\n", encoding="utf-8")
         (draft / "scripts" / "fail.py").write_text(
@@ -256,22 +253,37 @@ class SkillRuntimeAcceptanceTests(unittest.TestCase):
 
         def command_for(relative_script: str) -> str:
             args = [sys.executable, relative_script]
-            return subprocess.list2cmdline(args) if os.name == "nt" else " ".join(shlex.quote(arg) for arg in args)
+            return ("& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in args)
+                    if os.name == "nt" else " ".join(shlex.quote(arg) for arg in args))
 
+        def loaded_location(script: str) -> tuple[str, str]:
+            result = LoadSkillToolHandler(registry=self.registry).execute(
+                call={"type": "load_skill", "name": "runner", "resource": f"scripts/{script}.py"},
+                context=ToolExecutionContext(profile_user_id="master", session_id="s1", now_ts=0, visual_payload={}),
+            )
+            text = result.followup_context
+            cwd = re.search(r"^- execution_cwd: (.+)$", text, re.MULTILINE)
+            path = re.search(r"^- execution_path: (.+)$", text, re.MULTILINE)
+            self.assertIsNotNone(cwd)
+            self.assertIsNotNone(path)
+            return cwd.group(1), path.group(1)
+
+        cwd, path = loaded_location("ok")
         succeeded = executor.run(
             owner=owner,
-            command=command_for("runner/scripts/ok.py"),
-            cwd="alias:skills",
+            command=command_for(path),
+            cwd=cwd,
             initial_wait_seconds=3,
         )
         self.assertEqual(succeeded.status, "completed")
         self.assertEqual(succeeded.exit_code, 0)
         self.assertIn("skill-script-ok", succeeded.stdout)
 
+        cwd, path = loaded_location("fail")
         failed = executor.run(
             owner=owner,
-            command=command_for("runner/scripts/fail.py"),
-            cwd="alias:skills",
+            command=command_for(path),
+            cwd=cwd,
             initial_wait_seconds=3,
         )
         self.assertEqual(failed.status, "failed")
@@ -295,11 +307,8 @@ class _FakeEmbeddingProvider:
 class SkillMemcoreRealHandlerTests(unittest.TestCase):
     """MemCore round uses the REAL load_skill handler output, not fabricated text."""
 
-    def test_real_load_skill_handler_result_survives_settlement_and_reloads(self) -> None:
-        import config
-        from unittest.mock import patch
-
-        from companion_v01.memcore_integration.manager import MemcoreManager
+    def test_real_load_skill_receipt_and_instructions_survive_final(self) -> None:
+        from companion_v01.memcore_integration.runtime import MemcoreManager
 
         with tempfile.TemporaryDirectory() as temp_dir:
             tmp = Path(temp_dir)
@@ -312,89 +321,105 @@ class SkillMemcoreRealHandlerTests(unittest.TestCase):
                 context=ToolExecutionContext("master", "s1", 1, {}),
             )
             real_output = result.followup_context
-            self.assertIn("遵循步骤并逐步执行", real_output)
-            self.assertGreater(len(real_output), 512)
+            self.assertNotIn("遵循步骤并逐步执行", real_output)
+            self.assertEqual(len(result.tool_instruction_documents), 1)
+            instruction_body = result.tool_instruction_documents[0]["content"]
+            self.assertIn("遵循步骤并逐步执行", instruction_body)
+            self.assertGreater(len(instruction_body), 512)
 
-            with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-                manager = MemcoreManager(
-                    backend="memcore",
-                    storage_path=tmp / "skill.sqlite3",
-                    visible_scope="conversation",
-                    enable_flavor=False,
-                    shadow_compare=False,
-                    llm=_FakeLLM(),
-                    embedding_provider=_FakeEmbeddingProvider(),
+            manager = MemcoreManager(
+                backend="memcore",
+                storage_path=tmp / "skill.sqlite3",
+                visible_scope="conversation",
+                enable_flavor=False,
+                shadow_compare=False,
+                llm=_FakeLLM(),
+                embedding_provider=_FakeEmbeddingProvider(),
+            )
+            try:
+                opened = manager.begin_input_turn(
+                    {"source_id": "user-skill", "content": "加载一下 demo 技能", "timestamp": 100},
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
                 )
-                try:
-                    opened = manager.begin_input_turn(
-                        {"source_id": "user-skill", "content": "加载一下 demo 技能", "timestamp": 100},
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    turn_id = str(opened.get("turn_id") or "")
-                    batch = manager.record_tool_batch(
-                        exchanges=[
-                            {
-                                "tool_name": "load_skill",
-                                "tool_call_id": "call-load-demo",
-                                "tool_input": {"name": "demo"},
-                                "result": real_output,
-                                "source": "load_skill",
-                                "timestamp": 101,
-                                "source_id_prefix": "tooltrace-skill",
-                                "result_status": "success",
-                            }
-                        ],
-                        turn_id=turn_id,
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    self.assertTrue(batch["ok"], batch)
-                    observation_sid = str(batch["exchanges"][0]["tool_result_source_id"])
-                    manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    manager.complete_input_turn(
-                        turn_id=turn_id,
-                        assistant_record={"source_id": "assistant-skill", "content": "已加载。", "timestamp": 102},
-                        memory_metadata={},
-                        provider_output_raw="已加载。",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        provider_profile="openai",
-                        provider_projection={"role": "assistant", "content": "已加载。"},
-                    )
-                    projection = manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
-                    self.assertEqual(len(tool_payloads), 1)
-                    card_text = str(tool_payloads[0].get("content") or "")
-                    self.assertIn("[compact_reloadable]", card_text)
-                    self.assertIn("tool: load_skill", card_text)
-                    self.assertIn(f"source_id: {observation_sid}", card_text)
-                    self.assertNotIn("遵循步骤并逐步执行" * 4, card_text)
-                    self.assertNotIn(str(tmp), card_text)
-                    self.assertNotIn("C:\\", card_text)
-                    expanded = manager.open_memory(
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        arguments={"memory_id": observation_sid, "view": "content"},
-                    )
-                    self.assertTrue(expanded["ok"], expanded)
-                    self.assertIn("遵循步骤并逐步执行", expanded["text"])
-                finally:
-                    manager.close()
+                turn_id = str(opened.get("turn_id") or "")
+                batch = manager.record_tool_batch(
+                    exchanges=[
+                        {
+                            "tool_name": "load_skill",
+                            "tool_call_id": "call-load-demo",
+                            "tool_input": {"name": "demo"},
+                            "result": real_output,
+                            "source": "load_skill",
+                            "timestamp": 101,
+                            "source_id_prefix": "tooltrace-skill",
+                            "result_status": "success",
+                        }
+                    ],
+                    turn_id=turn_id,
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                self.assertTrue(batch["ok"], batch)
+                observation_sid = str(batch["exchanges"][0]["tool_result_source_id"])
+                published = manager.append_tool_instructions(
+                    documents=result.tool_instruction_documents,
+                    anchor_source_id=observation_sid, client_mode="desktop_pet",
+                    profile_user_id="u1", session_id="s1", character_pack_id="char",
+                )
+                self.assertTrue(published["ok"], published)
+                manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                completed = manager.complete_input_turn(
+                    turn_id=turn_id,
+                    assistant_record={"source_id": "assistant-skill", "content": "已加载。", "timestamp": 102},
+                    memory_metadata={},
+                    provider_output_raw="已加载。",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    provider_profile="openai",
+                    provider_projection={"role": "assistant", "content": "已加载。"},
+                )
+                self.assertTrue(completed["ok"], completed)
+                projection = manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
+                self.assertEqual(len(tool_payloads), 1)
+                receipt_text = str(tool_payloads[0].get("content") or "")
+                self.assertEqual(receipt_text, real_output)
+                self.assertIn("accepted_ids", receipt_text)
+                self.assertNotIn("[compact_reloadable]", receipt_text)
+                visible = manager.build_context_projection(
+                    provider_profile="openai", tool_instruction_client_mode="desktop_pet",
+                    profile_user_id="u1", session_id="s1", character_pack_id="char")
+                rendered_messages = visible.get("payloads") or []
+                self.assertTrue(any(instruction_body in str(message.get("content") or "")
+                    for message in rendered_messages), visible)
+                self.assertNotIn("遵循步骤并逐步执行" * 4, receipt_text)
+                self.assertNotIn(str(tmp), receipt_text)
+                self.assertNotIn("C:\\", receipt_text)
+                expanded = manager.open_memory(
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    arguments={"memory_id": observation_sid, "view": "content"},
+                )
+                self.assertTrue(expanded["ok"], expanded)
+                self.assertIn("accepted_ids", expanded["text"])
+                self.assertNotIn("遵循步骤并逐步执行", expanded["text"])
+            finally:
+                manager.close()
 
 
 if __name__ == "__main__":

@@ -4,16 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.bot_profile import (
-    BotConfig,
-    BotProfileError,
-    BotQQChannelConfig,
-    bot_config_from_instance_context,
-    load_bot_host_profile,
-    parse_bot_host_profile,
-    resolve_bot_data_root,
-)
-from companion_v01.instance_profile import instance_context_from_bot_config, resolve_instance_context
+from companion_v01.bots.profiles import BotConfig, BotProfileError, BotQQChannelConfig
+from companion_v01.instances.profiles import bot_config_from_instance_context
+from companion_v01.host.profiles import load_bot_host_profile, parse_bot_host_profile
+from companion_v01.instances.binding import resolve_bot_data_root
+from companion_v01.instances.profiles import instance_context_from_bot_config, resolve_instance_context
 
 
 def _profile_payload() -> dict:

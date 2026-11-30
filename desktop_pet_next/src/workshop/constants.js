@@ -13,15 +13,8 @@ export const PORTRAIT_CUTOUT_WORKFLOW_ID = "workflow.workshop.portrait.cutout";
 
 export const PORTRAIT_CUTOUT_CAPABILITY_CACHE_MS = 30_000;
 
-export const DEFAULT_BUBBLE_STYLE = "soft";
+export { DEFAULT_BUBBLE_STYLE, BUBBLE_STYLE_LABELS } from "../bubble-themes.js";
 
 export const MAX_CHARACTER_PACK_ZIP_BYTES = 300 * 1024 * 1024;
 
 export const MAX_PORTRAIT_IMAGE_BYTES = 20 * 1024 * 1024;
-
-export const BUBBLE_STYLE_LABELS = {
-  soft: "柔和",
-  paper: "便签",
-  clear: "透明",
-  dark: "深色",
-};

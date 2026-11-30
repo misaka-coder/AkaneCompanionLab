@@ -23,7 +23,7 @@ Desktop pet changes also require:
 
 ```bash
 npm --prefix desktop_pet_next ci
-npm --prefix desktop_pet_next run verify:control-center
+npm --prefix desktop_pet_next run verify:workbench
 cargo check --manifest-path desktop_pet_next/src-tauri/Cargo.toml
 ```
 

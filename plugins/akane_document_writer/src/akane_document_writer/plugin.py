@@ -12,7 +12,7 @@ import sys
 from uuid import uuid4
 
 from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus
-from companion_v01.plugin_api import (
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     ManagedArtifactDraft,
     ManagedArtifactPayload,
@@ -21,7 +21,7 @@ from companion_v01.plugin_api import (
     PluginResultExperience,
     PluginResultPayload,
 )
-from companion_v01.plugin_subprocess import PluginProcessRunner, drain
+from akane_plugin.processes import PluginProcessRunner, drain
 
 from .validation import DocumentError, FORMATS
 

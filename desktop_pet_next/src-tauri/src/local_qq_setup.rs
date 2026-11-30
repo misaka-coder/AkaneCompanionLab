@@ -5,15 +5,17 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
 
 static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+/// When we last handed the shell to the OS. A shell-mode NapCat only opens its
+/// OneBot port after login, so a second click before then would boot QQ twice.
+static LAST_LAUNCH: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const RELAUNCH_GRACE: Duration = Duration::from_secs(90);
 const MAX_CONFIG: u64 = 512 * 1024;
 
 #[derive(Deserialize)]
@@ -120,12 +122,14 @@ fn child_path(root: &Path, relative: &str) -> Result<PathBuf, &'static str> {
 
 fn validate_root(path: &Path) -> Result<PathBuf, &'static str> {
     let root = path.canonicalize().map_err(|_| "napcat_not_found")?;
+    // `config/webui.json` is deliberately not required: a shell that has never
+    // been started has not written it yet, and refusing that folder would make
+    // the owner think their valid NapCat install is broken.
     for file in [
         "launcher-user.bat",
         "NapCatWinBootMain.exe",
         "NapCatWinBootHook.dll",
         "napcat.mjs",
-        "config/webui.json",
     ] {
         if !child_path(&root, file)?.is_file() {
             return Err("napcat_installation_incomplete");
@@ -279,11 +283,19 @@ fn prepare(root: &Path, binding: &Binding) -> Result<(), &'static str> {
 }
 
 async fn webui(root: &Path) -> Result<Option<reqwest::Url>, &'static str> {
-    let config = read_json(&child_path(root, "config/webui.json")?)?;
-    let port = config["port"]
-        .as_u64()
-        .filter(|p| *p > 0 && *p <= 65535)
-        .ok_or("napcat_webui_disabled")?;
+    // Missing config or a half-written port means "not up yet": NapCat writes
+    // this file on its first boot. An explicit disable is still a real error.
+    let config = match read_json(&root.join("config/webui.json")) {
+        Ok(value) => value,
+        Err("napcat_config_missing") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if config["disableWebUI"].as_bool().unwrap_or(false) {
+        return Err("napcat_webui_disabled");
+    }
+    let Some(port) = config["port"].as_u64().filter(|p| *p > 0 && *p <= 65535) else {
+        return Ok(None);
+    };
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -321,42 +333,62 @@ async fn webui(root: &Path) -> Result<Option<reqwest::Url>, &'static str> {
     }
 }
 
-fn child_alive() -> bool {
-    let Ok(mut slot) = CHILD.get_or_init(|| Mutex::new(None)).lock() else {
-        return true;
-    };
-    if let Some(child) = slot.as_mut() {
-        match child.try_wait() {
-            Ok(Some(_)) => *slot = None,
-            _ => return true,
-        }
-    }
-    false
+/// Hand the launcher to the shell, exactly like the owner double-clicking it.
+///
+/// Spawning `cmd /c launcher-user.bat` ourselves did not work: the new console
+/// still inherited this GUI process's invalid stdin, so the batch's trailing
+/// `pause` hit EOF and the window vanished before NapCat could print its QR.
+/// ShellExecute gives the batch its own console and handles, which is also why
+/// passing the folder as a separate argument keeps it out of any shell string.
+///
+/// Returns whether a launch was issued now, or one is still inside the grace
+/// window (a shell-mode NapCat has no OneBot port until login, so a second boot
+/// would otherwise start a second QQ).
+/// What a launch request actually did.
+#[derive(Clone, Copy, PartialEq)]
+enum Launch {
+    /// The shell was handed the batch just now.
+    Started,
+    /// A launch happened moments ago; booting QQ again would only duplicate it.
+    Recent,
 }
 
-fn spawn(root: &Path, qq: &str) -> Result<(), &'static str> {
+fn spawn(root: &Path, qq: &str) -> Result<Launch, &'static str> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // Fixed command and numeric account only. Selected paths are cwd, never interpolated into a shell command.
-        let cmd = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .ok_or("napcat_start_failed")?
-            .join("System32/cmd.exe");
-        let child = Command::new(cmd)
-            .args(["/d", "/c", "launcher-user.bat", "-q", qq])
-            .current_dir(root)
-            .creation_flags(0x08000000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "napcat_start_failed")?;
-        *CHILD
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let mut last = LAST_LAUNCH
             .get_or_init(|| Mutex::new(None))
             .lock()
-            .map_err(|_| "napcat_start_failed")? = Some(child);
-        Ok(())
+            .map_err(|_| "napcat_start_failed")?;
+        if last.is_some_and(|at| at.elapsed() < RELAUNCH_GRACE) {
+            return Ok(Launch::Recent);
+        }
+        let launcher = root.join("launcher-user.bat");
+        let verb = HSTRING::from("open");
+        let file = HSTRING::from(launcher.as_os_str());
+        // The account is 5-20 ASCII digits (checked in `binding`), so it cannot
+        // smuggle extra shell syntax into the batch arguments.
+        let params = HSTRING::from(format!("-q {qq}"));
+        let directory = HSTRING::from(root.as_os_str());
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                &verb,
+                &file,
+                &params,
+                &directory,
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecute returns a value <= 32 as an error code.
+        if result.0 as isize <= 32 {
+            return Err("napcat_start_failed");
+        }
+        *last = Some(Instant::now());
+        Ok(Launch::Started)
     }
     #[cfg(not(windows))]
     {
@@ -366,14 +398,64 @@ fn spawn(root: &Path, qq: &str) -> Result<(), &'static str> {
 }
 
 fn snapshot(root: &Path, binding: &Binding, ready: bool) -> Value {
+    // The folder is shown so the owner can tell which install is in use; it is
+    // their own machine and their own choice, unlike tokens and login URLs.
     json!({"ok":true, "status":"available", "installed":true, "webuiReady":ready,
-        "starting": !ready && child_alive(), "configured":configured(root, binding), "botQq":binding.qq,
+        "configured":configured(root, binding), "botQq":binding.qq, "directory":display_path(root),
         "backendPort":binding.backend.port_or_known_default(), "onebotPort":binding.api.port_or_known_default()})
+}
+
+/// Canonical paths carry a `\\?\` verbatim prefix on Windows; it is meaningless
+/// to the owner and makes the shown folder look wrong.
+fn display_path(root: &Path) -> String {
+    let raw = root.display().to_string();
+    match raw.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string(),
+    }
+}
+
+/// Launch the selected shell the way its own double-click does: the console it
+/// opens prints NapCat's logs and the login QR, so that window *is* the login
+/// entry. The WebUI is a bonus — a bounded sample just lets the page tell the
+/// truth about whether it also came up.
+async fn launch_and_wait(
+    root: &Path,
+    binding: &Binding,
+) -> Result<(Option<reqwest::Url>, Launch), &'static str> {
+    let port = binding.api.port_or_known_default().unwrap_or(80);
+    if std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(200),
+    )
+    .is_ok()
+    {
+        return Err("napcat_onebot_port_in_use");
+    }
+    match prepare(root, binding) {
+        // A first login generates its account-specific OneBot file. Do not invent that schema.
+        Ok(()) | Err("napcat_account_config_missing") => {}
+        Err(e) => return Err(e),
+    }
+    let launch = spawn(root, &binding.qq)?;
+    // Injecting into QQ and booting it takes a while; sample for ~5s.
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        match webui(root).await {
+            Ok(Some(url)) => return Ok((Some(url), launch)),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((None, launch))
 }
 
 #[tauri::command]
 pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: SetupRequest) -> Value {
-    if window.label() != "settings" {
+    // Both windows live in this process and neither can get past `binding()`
+    // without the local QQ launch environment, so the desk may drive the same
+    // onboarding the control center does. Other windows still cannot.
+    if !matches!(window.label(), "settings" | "workbench") {
         return failure("local_qq_settings_only");
     }
     let Ok(_guard) = OPERATION.try_lock() else {
@@ -393,9 +475,6 @@ pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: Setu
         return failure("local_qq_unknown_action");
     }
     if request.action == "select" {
-        if child_alive() {
-            return failure("napcat_selection_running");
-        }
         let picker_app = app.clone();
         let selected = tauri::async_runtime::spawn_blocking(move || {
             picker_app.dialog().file().blocking_pick_folder()
@@ -449,60 +528,65 @@ pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: Setu
     }
     match request.action.as_str() {
         "start" => {
+            let mut launched = false;
+            let mut recent = false;
             if login_url.is_some() {
                 if !configured(&root, &binding) {
                     return failure("napcat_restart_required");
                 }
-            } else if !child_alive() {
-                let port = binding.api.port_or_known_default().unwrap_or(80);
-                if std::net::TcpStream::connect_timeout(
-                    &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                    Duration::from_millis(200),
-                )
-                .is_ok()
-                {
-                    return failure("napcat_onebot_port_in_use");
-                }
-                match prepare(&root, &binding) {
-                    // A first login generates its account-specific OneBot file. Do not invent that schema.
-                    Ok(()) | Err("napcat_account_config_missing") => {}
+            } else {
+                match launch_and_wait(&root, &binding).await {
+                    Ok((url, launch)) => {
+                        login_url = url;
+                        launched = launch == Launch::Started;
+                        recent = launch == Launch::Recent;
+                    }
                     Err(e) => return failure(e),
                 }
-                if let Err(e) = spawn(&root, &binding.qq) {
-                    return failure(e);
-                }
-                // Starting a process is not login success. Readiness may arrive after this bounded observation.
-                for _ in 0..8 {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    match webui(&root).await {
-                        Ok(Some(url)) => {
-                            login_url = Some(url);
-                            break;
-                        }
-                        Err(e) => return failure(e),
-                        _ => {}
-                    }
-                }
             }
+            let mut result = snapshot(&root, &binding, login_url.is_some());
+            result["operation"] = json!("start");
+            result["launched"] = json!(launched);
+            result["recentLaunch"] = json!(recent);
+            return result;
         }
         "openLogin" => {
-            let Some(mut url) = login_url.clone() else {
-                return failure("napcat_not_started");
-            };
-            let data = match read_json(&child_path(&root, "config/webui.json").unwrap_or_default())
-            {
-                Ok(v) => v,
-                Err(e) => return failure(e),
-            };
-            let token = data["token"].as_str().unwrap_or_default();
-            if token.is_empty() {
-                return failure("napcat_webui_token_missing");
+            // This button is the whole flow: start the shell the way a manual
+            // double-click does, and hand the WebUI over when it also came up.
+            // The console's QR is the login; a missing WebUI is not a failure.
+            let mut launched = false;
+            let mut recent = false;
+            if login_url.is_none() {
+                match launch_and_wait(&root, &binding).await {
+                    Ok((url, launch)) => {
+                        login_url = url;
+                        launched = launch == Launch::Started;
+                        recent = launch == Launch::Recent;
+                    }
+                    Err(e) => return failure(e),
+                }
             }
-            // The private login URL goes directly to the OS, never through UI state, logs or model history.
-            url.query_pairs_mut().append_pair("token", token);
-            if crate::local_files::system_open::open_url_with_system(url.as_str()).is_err() {
-                return failure("napcat_open_failed");
+            if let Some(mut url) = login_url.clone() {
+                let data = match read_json(&child_path(&root, "config/webui.json").unwrap_or_default())
+                {
+                    Ok(v) => v,
+                    Err(e) => return failure(e),
+                };
+                let token = data["token"].as_str().unwrap_or_default();
+                if token.is_empty() {
+                    return failure("napcat_webui_token_missing");
+                }
+                // The private login URL goes directly to the OS, never through UI state, logs or model history.
+                url.query_pairs_mut().append_pair("token", token);
+                if crate::local_files::system_open::open_url_with_system(url.as_str()).is_err() {
+                    return failure("napcat_open_failed");
+                }
             }
+            let mut result = snapshot(&root, &binding, login_url.is_some());
+            result["operation"] = json!("openLogin");
+            result["launched"] = json!(launched);
+            result["recentLaunch"] = json!(recent);
+            return result;
         }
         _ => {}
     }
@@ -668,15 +752,49 @@ mod tests {
             "fixture-api-secret",
             "fixture-webhook-secret",
             "fixture-webui-secret",
-            "directory",
             "token",
             "http://",
         ] {
             assert!(!payload.contains(secret), "unexpected public field");
         }
-        assert!(!payload.contains(&fixture.0.to_string_lossy().to_string()));
         assert!(payload.contains("123456789"));
         assert!(payload.contains("\"webuiReady\":false"));
+        // The chosen folder is shown so the owner can tell which install is in
+        // use; credentials and the login URL stay out.
+        let shown = snapshot(&root, &fixture.binding(), false)["directory"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(shown, display_path(&root));
+        assert!(!shown.starts_with(r"\\?\"), "verbatim prefix leaked: {shown}");
+    }
+
+    #[test]
+    fn shell_that_never_ran_is_valid_but_has_no_login_page() {
+        let fixture = Fixture::new();
+        let root = fixture.install();
+        fs::remove_file(root.join("config/webui.json")).unwrap();
+        assert_eq!(validate_root(&root).unwrap(), root);
+        assert_eq!(
+            tauri::async_runtime::block_on(webui(&root)).unwrap(),
+            None,
+            "a missing webui.json means not booted yet, not a broken install"
+        );
+    }
+
+    #[test]
+    fn explicitly_disabled_webui_is_reported_instead_of_polled() {
+        let fixture = Fixture::new();
+        let root = fixture.install();
+        atomic_json(
+            &root.join("config/webui.json"),
+            &json!({"port":6099,"disableWebUI":true}),
+        )
+        .unwrap();
+        assert_eq!(
+            tauri::async_runtime::block_on(webui(&root)).unwrap_err(),
+            "napcat_webui_disabled"
+        );
     }
 
     #[test]

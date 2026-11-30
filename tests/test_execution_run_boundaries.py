@@ -4,17 +4,16 @@ from dataclasses import asdict, replace
 import json
 import unittest
 
-from companion_v01.execution_run import (
+from companion_v01.execution.runs.models import (
     ExecutionAvailability,
     ExecutionRunOwner,
     ExecRunStart,
     ExecRunStatus,
-    execute_exec_run,
-    execute_exec_status,
-    make_cursor,
-    map_exec_run_outcome,
 )
-from companion_v01.execution_specs import EXEC_INITIAL_OUTPUT_MAX_BYTES
+from companion_v01.execution.runs.commands import execute_exec_run, execute_exec_status
+from companion_v01.execution.runs.output import make_cursor
+from companion_v01.execution.runs.mapping import map_exec_run_outcome
+from companion_v01.execution.contracts import EXEC_INITIAL_OUTPUT_MAX_BYTES
 
 
 class _SnapshotProvider:

@@ -1,13 +1,15 @@
 """Regressions for copied history records and stale stream retry feedback."""
 
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
+
+from companion_v01.model_runtime.contracts import ChatJSONResult, ChatJSONStreamResult, ChatTextResult
 
 import json
 import unittest
-from types import SimpleNamespace
 
-from companion_v01.assistant_history_projection import ASSISTANT_HISTORY_RECORD_HEADER
-from companion_v01.tool_invocation import NATIVE_TOOL_CALLS_FIELD
+from companion_v01.prompts.history.assistant import ASSISTANT_HISTORY_RECORD_HEADER
+from companion_v01.tools.protocol.invocation import NATIVE_TOOL_CALLS_FIELD
 from tests.test_final_response_contract import build_engine, drain, generation_args
 
 
@@ -31,7 +33,7 @@ BILINGUAL_REPLY = {
 
 
 def result(parsed, raw_text, *, fallback_used=False):
-    return SimpleNamespace(parsed=parsed, raw_text=raw_text, fallback_used=fallback_used)
+    return ChatJSONResult(parsed=parsed, raw_text=raw_text, fallback_used=fallback_used)
 
 
 class ScriptedLLM:
@@ -50,43 +52,83 @@ class ScriptedLLM:
         current = self.call_chat_json_result(**kwargs)
         if self.prefix and len(self.json_calls) == 1:
             yield {"type": "speech_segment", "text": self.prefix}
-        return current
+        return ChatJSONStreamResult(
+            parsed=current.parsed,
+            raw_text=current.raw_text,
+            elapsed_ms=0.0,
+            error=current.error,
+            fallback_used=current.fallback_used,
+            failure=current.failure,
+            latest_emotion="",
+            latest_speech=self.prefix if len(self.json_calls) == 1 else "",
+        )
 
     def call_chat_text(self, **kwargs):
         self.text_calls.append(kwargs)
-        return SimpleNamespace(text=self.text, raw_text=self.text)
+        return ChatTextResult(text=self.text, raw_text=self.text)
 
 
 def run(engine, streaming):
     if streaming:
-        return drain(engine._stream_final_response(**generation_args()))
-    return [], engine._build_final_response(**generation_args())
+        return drain(engine._stream_model_response(
+            inputs=ContextRequest(
+                **generation_args(),
+            ),
+        ))
+    return [], engine._generate_model_response(
+        inputs=ContextRequest(
+            **generation_args(),
+        ),
+    )
 
 
 class HistoryRecordResponseRecoveryTests(unittest.TestCase):
-    def test_successful_stream_retry_preserves_bilingual_reply_without_text_recovery(self):
-        for prefix in ("", "先前已交付的句子。"):
-            with self.subTest(prefix=prefix):
-                llm = ScriptedLLM(
-                    [
-                        result({"state_request": {}}, '答复正文\n{"state_request":{}}'),
-                        result(BILINGUAL_REPLY, json.dumps(BILINGUAL_REPLY, ensure_ascii=False)),
-                    ],
-                    text="不应请求的纯文本尾段。",
-                    prefix=prefix,
-                )
-                engine = build_engine(llm)
-                engine._final_response_max_attempts = lambda _context: 2
-                events, output = run(engine, True)
-                self.assertEqual(len(llm.json_calls), 2)
-                self.assertEqual(llm.text_calls, [])
-                expected_units = ([{"text": prefix, "say": None, "style": ""}] if prefix else [])
-                self.assertEqual(output["utterances"], expected_units + BILINGUAL_REPLY["utterances"])
-                self.assertNotIn("_final_recovery", output)
-                self.assertEqual(output["_provider_output_raw"], json.dumps(BILINGUAL_REPLY, ensure_ascii=False))
-                if prefix:
-                    self.assertEqual(output["speech"].replace("\n", ""), prefix + BILINGUAL_REPLY["speech"])
-                    self.assertEqual(sum(event.get("text") == prefix for event in events), 1)
+    def test_unpresented_stream_retry_preserves_bilingual_reply_without_text_recovery(self):
+        llm = ScriptedLLM(
+            [
+                result({"state_request": {}}, '答复正文\n{"state_request":{}}'),
+                result(BILINGUAL_REPLY, json.dumps(BILINGUAL_REPLY, ensure_ascii=False)),
+            ],
+            text="不应请求的纯文本尾段。",
+        )
+        engine = build_engine(llm)
+        engine._generation_max_attempts = lambda: 2
+
+        events, output = run(engine, True)
+
+        self.assertEqual(len(llm.json_calls), 2)
+        self.assertEqual(llm.text_calls, [])
+        self.assertEqual(output["utterances"], BILINGUAL_REPLY["utterances"])
+        self.assertEqual(output["speech"], BILINGUAL_REPLY["speech"])
+        self.assertNotIn("_final_recovery", output)
+        self.assertNotIn("_transient_final_failure", output)
+        self.assertEqual(output["_provider_output_raw"], json.dumps(BILINGUAL_REPLY, ensure_ascii=False))
+        self.assertFalse(any(event["type"] == "stream_error" for event in events))
+
+    def test_presented_stream_format_failure_preserves_prefix_without_replay(self):
+        prefix = "先前已交付的句子。"
+        llm = ScriptedLLM(
+            [result({"state_request": {}}, '答复正文\n{"state_request":{}}')],
+            text="不应请求的纯文本尾段。",
+            prefix=prefix,
+        )
+        engine = build_engine(llm)
+        engine._generation_max_attempts = lambda: 2
+
+        events, output = run(engine, True)
+
+        self.assertEqual(len(llm.json_calls), 1)
+        self.assertEqual(llm.text_calls, [])
+        self.assertEqual(output["speech"], prefix)
+        self.assertNotIn("utterances", output)
+        self.assertNotIn("_final_recovery", output)
+        self.assertNotIn("_provider_output_raw", output)
+        self.assertTrue(output["_transient_final_failure"])
+        self.assertEqual(output["_model_recovery"]["reason"], "partial_not_resumable")
+        self.assertEqual(output["_model_recovery"]["partial"], {"presented": True, "resumable": False})
+        self.assertFalse(output["_model_recovery"]["eligible_for_defer"])
+        self.assertEqual([event["type"] for event in events], ["turn_start", "speech_segment", "stream_error"])
+        self.assertEqual(events[1]["text"], prefix)
 
     def test_copied_history_record_requests_same_context_structured_repair(self):
         for streaming in (False, True):
@@ -98,7 +140,7 @@ class HistoryRecordResponseRecoveryTests(unittest.TestCase):
                         result(BILINGUAL_REPLY, json.dumps(BILINGUAL_REPLY, ensure_ascii=False)),
                     ])
                     engine = build_engine(llm)
-                    engine._final_response_max_attempts = lambda _context: 2
+                    engine._generation_max_attempts = lambda: 2
                     _, output = run(engine, streaming)
                     self.assertEqual(len(llm.json_calls), 2)
                     self.assertEqual(llm.text_calls, [])

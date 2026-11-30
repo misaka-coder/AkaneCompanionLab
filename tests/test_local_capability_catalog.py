@@ -3,8 +3,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.local_capability_catalog import build_local_capability_catalog
-from companion_v01.tool_runtime import ToolMetadata
+from companion_v01.capabilities.catalog.service import build_local_capability_catalog
+from companion_v01.tools.contracts import ToolMetadata
 
 
 class MetadataHandler:
@@ -155,13 +155,13 @@ class LocalCapabilityCatalogTests(unittest.TestCase):
 
         self.assertFalse(image_material["enabled"])
         self.assertEqual(image_material["status"], "unavailable")
-        self.assertEqual(image_material["reason"], "tool_not_registered:load_material")
+        self.assertEqual(image_material["reason"], "tool_not_registered:load_images")
 
     def test_prompt_module_uses_runtime_tool_readiness_as_its_source_of_truth(self) -> None:
         unavailable_catalog = build_local_capability_catalog(
             engine=SimpleNamespace(
                 tool_handlers={
-                    "load_material": StatusHandler(
+                    "load_images": StatusHandler(
                         status="unavailable",
                         reason="provider_endpoint_missing",
                     )
@@ -170,7 +170,7 @@ class LocalCapabilityCatalogTests(unittest.TestCase):
             config_module=SimpleNamespace(),
         )
         ready_catalog = build_local_capability_catalog(
-            engine=SimpleNamespace(tool_handlers={"load_material": StatusHandler(status="ready")}),
+            engine=SimpleNamespace(tool_handlers={"load_images": StatusHandler(status="ready")}),
             config_module=SimpleNamespace(),
         )
 
@@ -183,7 +183,7 @@ class LocalCapabilityCatalogTests(unittest.TestCase):
 
         self.assertFalse(unavailable["enabled"])
         self.assertEqual(unavailable["status"], "unavailable")
-        self.assertEqual(unavailable["reason"], "tool_not_ready:load_material")
+        self.assertEqual(unavailable["reason"], "tool_not_ready:load_images")
         self.assertTrue(ready["enabled"])
         self.assertEqual(ready["status"], "ready")
         self.assertNotIn("reason", ready)

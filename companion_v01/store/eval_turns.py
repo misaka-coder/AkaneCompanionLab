@@ -1,22 +1,11 @@
+"""Diagnostic model-turn persistence and row conversion."""
 from __future__ import annotations
 
 import json
-import logging
-import re
-import sqlite3
 import time
-import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from .contracts import normalize_character_pack_id
 
 
 class EvalTurnStoreMixin:
@@ -54,8 +43,6 @@ class EvalTurnStoreMixin:
                 ),
             )
 
-
-
     def get_latest_eval_turn(
         self,
         session_id: str,
@@ -77,8 +64,6 @@ class EvalTurnStoreMixin:
                 (session_id, normalized_character_pack_id, normalized_character_pack_id),
             ).fetchone()
         return self._row_to_eval_turn(dict(row)) if row else None
-
-
 
     def get_latest_eval_turn_for_session(
         self,
@@ -107,3 +92,16 @@ class EvalTurnStoreMixin:
                 ),
             ).fetchone()
         return self._row_to_eval_turn(dict(row)) if row else None
+
+    def _row_to_eval_turn(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "trace_id": row["trace_id"],
+            "created_at": int(row["created_at"]),
+            "session_id": row["session_id"],
+            "profile_user_id": row["profile_user_id"],
+            "character_pack_id": normalize_character_pack_id(row.get("character_pack_id", "")),
+            "user_message": row["user_message"],
+            "router_json": json.loads(row.get("router_json") or "{}"),
+            "verifier_json": json.loads(row.get("verifier_json") or "{}"),
+            "final_json": json.loads(row.get("final_json") or "{}"),
+        }

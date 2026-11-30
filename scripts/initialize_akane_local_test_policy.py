@@ -8,8 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from companion_v01.local_capability_config import (
-    APPROVAL_MODE_TRUSTED_AUTO_ALLOW,
+from companion_v01.capabilities.configuration.definitions import APPROVAL_MODE_TRUSTED_AUTO_ALLOW
+from companion_v01.capabilities.configuration.approval import (
     get_approval_policy_config,
     save_capability_approval_modes,
 )

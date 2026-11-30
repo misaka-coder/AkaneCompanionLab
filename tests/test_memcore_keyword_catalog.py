@@ -11,11 +11,12 @@ from unittest.mock import patch
 
 import config
 from memcore import Actor
-from companion_v01.capability_registry import BROWSE_MEMORY_TOOL_SPEC
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.memcore_integration.timeline import MemcoreTimelineToolService
-from companion_v01.tool_runtime import BrowseMemoryToolHandler, OpenMemoryToolHandler, ToolExecutionContext
-from tests.test_memcore_integration import _FakeEmbeddingProvider, _FakeLLM
+from companion_v01.tools.definitions.memory import BROWSE_MEMORY_TOOL_SPEC
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.memcore_integration.retrieval.navigation import MemcoreTimelineToolService
+from companion_v01.tools.handlers.memory import BrowseMemoryToolHandler, OpenMemoryToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from tests.support.memcore import _FakeEmbeddingProvider, _FakeLLM
 
 
 class MemcoreKeywordCatalogSmokeTests(unittest.TestCase):

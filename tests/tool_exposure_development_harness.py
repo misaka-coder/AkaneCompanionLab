@@ -6,6 +6,7 @@ selection, argument normalization, approval, execution and MemCore record paths.
 Only persona/retrieval inputs and the test instance's storage are isolated.
 """
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import asyncio
 from copy import deepcopy
@@ -19,29 +20,36 @@ from unittest.mock import patch
 import requests
 
 import config
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.capability_exposure_config import read_preferences, save_preferences
-from companion_v01.capability_exposure_service import save_exposure_state
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.tools.exposure.session_preferences import (
+    read_session_preferences, session_revision, update_session_preferences,
+)
+from companion_v01.tools.exposure.service import save_exposure_state
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services import response_builder
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.project_workspace import ProjectWorkspaceService
-from companion_v01.skill_runtime import SkillRegistry
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.project_workspaces.service import ProjectWorkspaceService
+from companion_v01.skills.registry import SkillRegistry
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.catalog import build_builtin_tool_handlers
-from companion_v01.tool_invocation import TOOL_CAPABILITY_SELECTION_FIELD, TOOL_MODEL_NAME_FIELD
-from companion_v01.tool_orchestration_engine import execute_tool_invocation, normalize_tool_invocation
+from companion_v01.tools.assembly import build_builtin_tool_handlers
+from companion_v01.tools.protocol.invocation import (
+    TOOL_CAPABILITY_SELECTION_FIELD,
+    TOOL_MODEL_NAME_FIELD,
+)
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
 from tests import test_tool_exposure_wire as wire
 
 ROOT = Path(__file__).resolve().parents[1]
 DEV_TOOLS = frozenset({"load_skill", "manage_project_workspace", "project_inspect",
-    "workspace_write", "workspace_patch", "exec_run", "exec_status", "exec_cancel", "manage_extension"})
+    "write_file", "apply_patch", "run_command", "read_task_output", "cancel_task", "manage_extension"})
 
 
 class DevelopmentEngine(wire.WireEngine):
@@ -92,8 +100,8 @@ class DevelopmentHarness(unittest.TestCase):
             generated_file_service=None,retrieve_fn=None,skill_registry=self.skills,execution_provider=self.executor,
             approval_store=self.approvals,project_workspace_service=self.workspace,extension_management_service=self.service)
         self.engine.tool_handlers = {key:value for key,value in builtins.items() if key in DEV_TOOLS}
-        saved = save_preferences(base_dir=self.root,profile_user_id=self.scope["profile_user_id"],
-            payload={"revision":0,"defaultMode":"on_demand","toolModes":{name:"resident" for name in DEV_TOOLS}})
+        saved = update_session_preferences(base_dir=self.root,profile_user_id=self.scope["profile_user_id"],
+            memory_coordinates=self.scope, action="set", capability_ids=sorted(DEV_TOOLS), mode="resident")
         self.assertTrue(saved["ok"],saved)
         self.trace = []
         self.recorded_ids = set()
@@ -121,13 +129,23 @@ class DevelopmentHarness(unittest.TestCase):
             self.engine.llm.chat.client._client.event_hooks.setdefault("request",[]).append(record_request)
 
     def live_request(self):
-        prepared = response_builder.prepare_context(self.engine,**self.scope,
-            user_message=self.text,current_user_source_id=self.source,recent_raw=[],recent_episodic_summaries=[],
-            recent_semantic_summaries=[],confirmed_snippets=[],now_ts=100,client_context=self.client_context,
-            enable_native_tools=True,request_projection_state=self.state)
+        prepared = response_builder.prepare_context(
+            self.engine,
+            request=ContextRequest(
+                **self.scope,
+                user_message=self.text,
+                current_user_source_id=self.source,
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=100,
+                client_context=self.client_context,
+                enable_native_tools=True,
+                request_projection_state=self.state,
+            ),
+        )
         self.assertNotIn("memcore_projection_failure",prepared,prepared)
         observer = self.engine._build_memcore_request_observer(generation_context=prepared,request_projection_state=self.state,**self.scope)
-        kwargs = self.engine._build_final_response_request_kwargs(generation_context=prepared,
+        kwargs = self.engine._build_generation_request_kwargs(generation_context=prepared,
             request_projection_state=self.state,user_images=None,chat_model_override="",execution_target=None,
             prompt_cache_key="",retry_note="",request_observer=observer,allow_tool_call=True)
         result = self.engine.llm.call_chat_json_result(**kwargs)
@@ -173,7 +191,7 @@ class DevelopmentHarness(unittest.TestCase):
         pending = self.approvals.list_requests(profile_user_id=self.scope["profile_user_id"],include_resolved=False)
         count = 0
         for item in pending.get("approvalRequests",[]):
-            self.assertEqual(item["capabilityId"] in {"manage_extension","exec_run"},True,item)
+            self.assertEqual(item["capabilityId"] in {"manage_extension","run_command"},True,item)
             # Public approval previews intentionally replace arrays with shape
             # summaries. Review the exact generated tool args in this driver;
             # the real store still binds approval to its normalized fingerprint.
@@ -184,7 +202,7 @@ class DevelopmentHarness(unittest.TestCase):
             path = payload.get("path") or payload.get("cwd")
             if path and Path(path).is_absolute():
                 Path(path).resolve().relative_to(self.root)
-            if item["capabilityId"] == "exec_run":
+            if item["capabilityId"] == "run_command":
                 command = payload.get("command","").strip()
                 directory_create = re.fullmatch(r"(?:New-Item -ItemType Directory -Path [\w/\\-]+ -Force(?: \| Out-Null)?|mkdir(?: -p)? [\w/\\-]+)",command)
                 directory_inspect = re.fullmatch(r"(?:Get-Location;\s*)?Get-ChildItem(?: -Force)?(?: \| Select-Object Mode,Name)?",command)
@@ -214,9 +232,10 @@ class DevelopmentHarness(unittest.TestCase):
         return context,payload,outcomes[0]
 
     def select_resident(self,capability_id):
-        prefs = read_preferences(base_dir=self.root,profile_user_id=self.scope["profile_user_id"])
+        prefs = read_session_preferences(base_dir=self.root,profile_user_id=self.scope["profile_user_id"],
+            memory_coordinates=self.scope)
         result = save_exposure_state(self.engine,base_dir=self.root,**self.scope,
-            payload={"revision":prefs["revision"],"toolModes":{**prefs["toolModes"],capability_id:"resident"}})
+            payload={"revision":session_revision(prefs),"action":"set","capability_ids":[capability_id],"mode":"resident"})
         self.assertTrue(result["ok"],result)
         return result
 

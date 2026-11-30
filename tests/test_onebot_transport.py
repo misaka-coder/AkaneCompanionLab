@@ -4,7 +4,7 @@ import unittest
 
 import requests
 
-from companion_v01.deployment_security import QQChannelRuntimeConfig
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
 from companion_v01.channels.qq.onebot.transport import OneBotActionTransport
 
 
@@ -133,6 +133,82 @@ class OneBotActionTransportTests(unittest.TestCase):
         self.assertNotIn(r"C:\\private", serialized)
         self.assertNotIn("127.0.0.1", serialized)
         self.assertNotIn("secret", serialized)
+
+    def test_unknown_execution_keeps_original_code_and_does_not_project_diagnostics(self) -> None:
+        class BadJSON(_Response):
+            def json(self):
+                raise ValueError("secret path")
+
+        cases = [
+            (requests.ConnectTimeout("secret"), "timeout", "failed"),
+            (requests.ReadTimeout("secret"), "timeout", "unknown"),
+            (requests.Timeout("secret"), "timeout", "unknown"),
+            (requests.ConnectionError("secret"), "connection_error", "unknown"),
+            (requests.RequestException("secret"), "connection_error", "unknown"),
+            (RuntimeError("secret"), "transport_error", "unknown"),
+            (_Response({"status": "ok", "data": {"message_id": 7}}, status_code=503), "http_error", "unknown"),
+            (_Response({}, status_code=400), "http_error", "unknown"),
+            (BadJSON(), "invalid_json", "unknown"),
+            (_Response([]), "invalid_response", "unknown"),
+            (_Response({"retcode": 0}), "onebot_status_error", "unknown"),
+            (_Response({"status": "failed", "retcode": 0}), "onebot_status_error", "unknown"),
+            (_Response({}, status_code=401), "auth_failed", "failed"),
+        ]
+        for response, code, status in cases:
+            with self.subTest(code=code, status=status, response=type(response).__name__):
+                session = _Session([response])
+                transport = OneBotActionTransport(_config(url="http://127.0.0.1:3001", token="", bot_id="1"), session=session)
+                result = transport.call("send_private_msg", {"message": [{"type": "image", "data": {"file": "unused"}}]}).as_dict()
+                self.assertFalse(result["ok"])
+                self.assertEqual((result["code"], result["status"]), (code, status))
+                self.assertEqual(result["data"], {})
+                self.assertNotIn("secret", repr(result))
+                self.assertEqual(len(session.calls), 1)
+
+    def test_only_explicit_file_open_rejection_can_authorize_media_fallback(self) -> None:
+        diagnostic = "ENOENT: no such file or directory, open '/secret/private/file'"
+        cases = [
+            ({"status": "failed", "retcode": 1200, "message": diagnostic}, True),
+            ({"status": "failed", "retcode": 1200, "wording": diagnostic}, True),
+            ({"status": "failed", "retcode": 1200}, False),
+            ({"status": "failed", "retcode": 1200, "message": "timeout while sending"}, False),
+            ({"status": "failed", "retcode": 1200, "message": "send failed: " + diagnostic}, False),
+            ({"status": "failed", "retcode": 1200, "message": "ENOENT: no such file or directory, unlink '/secret'"}, False),
+            ({"status": "failed", "retcode": 0, "message": diagnostic}, False),
+            ({"retcode": 1200, "message": diagnostic}, False),
+            ({"status": "ok", "retcode": 1200, "message": diagnostic}, False),
+            ({"status": "failed", "retcode": "bad", "message": diagnostic}, False),
+            ({"status": "failed", "retcode": True, "message": diagnostic}, False),
+        ]
+        for body, allowed in cases:
+            with self.subTest(body=body):
+                transport = OneBotActionTransport(
+                    _config(url="http://127.0.0.1:3001", token="", bot_id="1"), session=_Session([_Response(body)])
+                )
+                result = transport.call("upload_group_file", {}).as_dict()
+                self.assertEqual(result["data"].get("media_fallback_allowed", False), allowed)
+                self.assertNotIn("/secret", repr(result))
+
+    def test_generic_onebot_failure_is_unknown_only_for_media_writes(self) -> None:
+        body = {"status": "failed", "retcode": 1200, "message": "QQ send timed out"}
+        cases = [
+            ("upload_group_file", {}, "unknown"),
+            ("upload_private_file", {}, "unknown"),
+            ("send_group_msg", {"message": [{"type": "image", "data": {}}]}, "unknown"),
+            ("send_private_msg", {"message": [{"type": "record", "data": {}}]}, "unknown"),
+            ("send_private_msg", {"message": [{"type": "text", "data": {"text": "hi"}}]}, "failed"),
+            ("get_file", {}, "failed"),
+            ("get_image", {}, "failed"),
+        ]
+        for action, params, status in cases:
+            with self.subTest(action=action, status=status):
+                transport = OneBotActionTransport(
+                    _config(url="http://127.0.0.1:3001", token="", bot_id="1"), session=_Session([_Response(body)])
+                )
+                result = transport.call(action, params)
+                self.assertEqual((result.ok, result.status, result.code), (False, status, "onebot_status_error"))
+                self.assertEqual(result.public_reason, "OneBot action was not successful.")
+                self.assertEqual(result.data, {})
 
     def test_model_chat_actions_are_allowed_by_the_bound_transport(self) -> None:
         session = _Session(

@@ -9,16 +9,16 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.bot_http_routes import build_bot_runtime_routers
-from companion_v01.bot_registry import BotRegistry
-from companion_v01.care_runtime import CareModulePort
-from companion_v01.deployment_security import AdminWriteAuth
-from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService
-from companion_v01.model_service_config import ModelServiceConfigStore
+from companion_v01.bots.http import build_bot_runtime_routers
+from companion_v01.host.registry import BotRegistry
+from companion_v01.care.runtime import CareModulePort
+from companion_v01.host.security.deployment import AdminWriteAuth
+from charpack_core.character_resources import DesktopPetCharacterResourceService
+from companion_v01.configuration.models.storage import ModelServiceConfigStore
 from companion_v01.routes.bots import build_bots_router
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.settings_overrides import SettingsOverrideStore
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.configuration.overrides import SettingsOverrideStore
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 
 
 class _GuardDecision:
@@ -68,6 +68,9 @@ class _Engine:
         self.calls: list[dict[str, Any]] = []
         self.timeline_events: list[dict[str, Any]] = []
 
+    def _resolve_payload_character_pack_id(self, payload):
+        return str(payload.get("character_pack_id") or "akane_v1")
+
     def process_turn(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(dict(payload))
         return {"status": "ok", "speech": self.marker, "runtime": self.marker}
@@ -85,7 +88,7 @@ class _Engine:
 
 class _Runtime:
     def __init__(self, root: Path, bot_id: str, display_name: str) -> None:
-        from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
+        from companion_v01.conversation.references import ConversationReferenceAuthority
         users_data = root / "users_data"
         characters = root / "characters"
         users_data.mkdir(parents=True)
@@ -111,8 +114,19 @@ class _Runtime:
         self.runtime_metrics = _Metrics()
         self.public_guard = _Guard()
         self.turn_coordinator = TurnCoordinator()
-        self.session_work_queue = None
-        self.plugin_conversation_refs = PluginConversationReferenceAuthority(root / "conversation.key", instance_id=bot_id)
+        from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+        from companion_v01.conversation.inbox.service import SessionInboxStore
+        from companion_v01.conversation.agent_messages import AgentReplySenders
+        from companion_v01.jobs.store.service import HostJobStore
+        from companion_v01.store import MemoryStore
+        self.engine.store = MemoryStore(users_data)
+        self.engine.job_store = HostJobStore(root / "jobs.db")
+        self.engine.session_inbox_store = SessionInboxStore(root / "inbox.db")
+        self.session_work_queue = DurableSessionWorkQueue(self.engine.session_inbox_store)
+        self.engine.agent_reply_senders = AgentReplySenders()
+        # This test never executes child jobs; keep its observer binding explicit.
+        self.engine.host_subagent_jobs = SimpleNamespace(bind_recovery_observer=lambda observer: None)
+        self.conversation_refs = ConversationReferenceAuthority(root / "conversation.key", instance_id=bot_id)
         self.admin_write_auth = AdminWriteAuth.local_compatibility()
         self.tts_client = None
         self.qq_gateway = None
@@ -121,8 +135,8 @@ class _Runtime:
         self.settings_override_store = SettingsOverrideStore(users_data / "settings-overrides.json")
         self.plugin_host = SimpleNamespace()
         self.plugin_event_broker = None
-        from companion_v01.plugin_turn_requests import HostTurnRequests
-        self.plugin_agent_event_router = HostTurnRequests(self.plugin_conversation_refs.resolve)
+        from companion_v01.conversation.requests import HostTurnRequests
+        self.turn_requests = HostTurnRequests(self.conversation_refs.resolve)
         self.desktop_satellite_service = SimpleNamespace(
             instance_id=bot_id,
             deliver_agent_frame=lambda _frame, *, bot_id: None,
@@ -172,6 +186,19 @@ class MultiBotDesktopRouteTests(unittest.TestCase):
                         app.include_router(router)
 
             client = TestClient(app)
+            for prefix in ("", "/api/bots/personal", "/api/bots/finance"):
+                for method, path in (
+                    ("GET", "/gifts"), ("GET", "/gifts/inventory"),
+                    ("POST", "/gifts/upload"), ("POST", "/gifts/action"), ("POST", "/gifts/observe"),
+                    ("GET", "/artifacts/containers"), ("GET", "/artifacts/container"),
+                    ("GET", "/user-assets/old-image.png"),
+                    ("GET", "/sessions"), ("GET", "/sessions/messages"),
+                    ("POST", "/sessions/ensure"), ("POST", "/sessions/rename"),
+                ):
+                    with self.subTest(prefix=prefix, path=path):
+                        # Core's OPTIONS wildcard can produce 405 for an
+                        # unregistered path; neither response serves old gifts.
+                        self.assertIn(client.request(method, prefix + path).status_code, (404, 405))
             personal_response = client.post(
                 "/api/bots/personal/think_once",
                 json={"message": "personal", "user_id": "desktop", "real_user_id": "master"},
@@ -196,6 +223,7 @@ class MultiBotDesktopRouteTests(unittest.TestCase):
             self.assertEqual(finance_health["endpoints"]["think"], "/api/bots/finance/think")
             self.assertEqual(finance_health["tts"]["endpoint"], "/api/bots/finance/tts")
             paths = set(app.openapi().get("paths", {}))
+            self.assertFalse(any("/gifts" in path or "/artifacts/container" in path for path in paths))
             self.assertIn("/api/bots/finance/desktop-pet/vision/clip", paths)
             self.assertIn("/api/bots/finance/pet/turn", paths)
             self.assertIn("/api/bots/finance/capabilities", paths)

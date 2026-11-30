@@ -5,17 +5,19 @@ import unittest
 from collections.abc import Mapping
 from typing import Any
 
-from companion_v01.voice_runtime import (
-    AkaneVoiceRuntimeHost,
+from companion_v01.voice.host.runtime import AkaneVoiceRuntimeHost
+from companion_v01.voice.host.contracts import (
     VoiceCommandExecutionResult,
     VoiceCommandReceiptLoadResult,
     VoiceCommandReceiptRecord,
     VoiceHostPortResult,
     VoiceProjectionOutboxLoadResult,
+)
+from companion_v01.voice.thinking.stream_bridge import (
     VoiceResponseStreamBridge,
     VoiceTextArtifactResult,
 )
-from companion_v01.llm_runtime import _TopLevelJSONStreamTap
+from companion_v01.replies.streaming.markup import LineMarkupStream
 from voicecore import (
     InputTurnStatus,
     ResponseStatus,
@@ -404,8 +406,8 @@ class VoiceRuntimeHostTests(unittest.TestCase):
         )
 
     def test_bilingual_voice_keeps_display_out_of_tts_and_memory_in_chinese(self) -> None:
-        from companion_v01.speech_units import voice_segments, project_speech_units
-        from companion_v01.voice_runtime.speech_artifact import MEDIA_TYPE
+        from companion_v01.replies.utterances import voice_segments, project_speech_units
+        from companion_v01.voice.storage.speech import MEDIA_TYPE
         bridge = self._start_fake_response()
         payload = project_speech_units({"utterances": [{"style": "calm", "text": "你好。回来啦。",
                                                         "say": "こんにちは。おかえり。"}]})
@@ -426,14 +428,15 @@ class VoiceRuntimeHostTests(unittest.TestCase):
         self.assertEqual(self.host.snapshot.responses["response-1"].full_text, "你好。回来啦。")
 
     def test_recovery_final_keeps_both_stages_without_replaying_audio(self) -> None:
-        from companion_v01.speech_units import voice_segments
-        from tests.test_reply_voice_recovery import recovered_reply, UNITS, TAIL_UNITS
+        from companion_v01.replies.utterances import voice_segments
+        from tests.test_reply_voice_recovery import TAIL_UNITS, UNITS, merged_reply, streamed_reply
         bridge = self._start_fake_response()
-        _llm, events, payload = recovered_reply()
-        for event in events:
-            if event["type"] in {"speech_mode", "voice_segment"}:
-                result = bridge.accept_stream_event(event)
-                self.assertIn(result.status, {"accepted", "ignored", "duplicate"})
+        payload = merged_reply()
+        for units in ([UNITS[0]], TAIL_UNITS):
+            for event in streamed_reply(units)["stream_events"]:
+                if event["type"] in {"speech_mode", "voice_segment"}:
+                    result = bridge.accept_stream_event(event)
+                    self.assertIn(result.status, {"accepted", "ignored"})
         count = len(voice_segments([UNITS[0], *TAIL_UNITS]))
         self.assertEqual(len(self.text_artifacts.records), count)
         self.assertTrue(bridge.accept_stream_event({"type": "final", "payload": payload}).accepted)
@@ -500,44 +503,32 @@ class VoiceRuntimeHostTests(unittest.TestCase):
 
     def test_stream_bridge_preserves_many_segments_and_punctuation_without_duplicate_memory(self) -> None:
         bridge = self._start_fake_response()
-        tap = _TopLevelJSONStreamTap()
-        speech = "哈啊？！真的吗。\n？\n第一句。第二句！第三句？第四句。第五句。"
-        stream_events = tap.feed(json.dumps({"emotion": "happy", "speech": speech}, ensure_ascii=False))
+        tap = LineMarkupStream(expect_voice=True)
+        speech = "（兴奋地讲）"
+        say = "哈啊？！真的吗。\n？\n第一句。第二句！第三句？第四句。第五句。"
+        stream_events = tap.feed(f'<line emotion="happy">{speech}<say>{say}</say></line>')
+        stream_events.extend(tap.feed('<meta>{"memory_metadata":{"keywords":["流式语音"]}}</meta>'))
         stream_events.extend(tap.finish())
-        segments = [event for event in stream_events if event.get("type") == "speech_segment"]
+        segments = [event for event in stream_events if event["type"] == "voice_segment"]
 
         self.assertEqual(
             [event["text"] for event in segments],
             ["哈啊？！", "真的吗。", "？", "第一句。", "第二句！", "第三句？", "第四句。", "第五句。"],
         )
         for event in stream_events:
-            result = bridge.accept_stream_event(event)
-            self.assertIn(result.status, {"accepted", "ignored"}, result)
+            if event["type"] in {"speech_mode", "speech_segment", "voice_segment"}:
+                result = bridge.accept_stream_event(event)
+                self.assertIn(result.status, {"accepted", "ignored"}, result)
 
         self.assertGreater(len(self.host.snapshot.speech_units), 5)
         duplicate_segment = bridge.accept_stream_event(segments[0])
         self.assertEqual(duplicate_segment.status, "duplicate")
         self.assertEqual(len(self.text_artifacts.records), len(segments))
         self.assertFalse([record for record in self.projections.records if record["kind"] == "message.assistant.voice"])
-        final = bridge.accept_stream_event(
-            {
-                "type": "final",
-                "payload": {
-                    "speech": speech,
-                    "memory_metadata": {"keywords": ["流式语音"]},
-                },
-            }
-        )
+        final_event = {"type": "final", "payload": tap.to_payload()}
+        final = bridge.accept_stream_event(final_event)
         self.assertTrue(final.accepted, final)
-        duplicate = bridge.accept_stream_event(
-            {
-                "type": "final",
-                "payload": {
-                    "speech": speech,
-                    "memory_metadata": {"keywords": ["流式语音"]},
-                },
-            }
-        )
+        duplicate = bridge.accept_stream_event(final_event)
         self.assertEqual(duplicate.status, "duplicate")
 
         assistant_records = [
@@ -545,28 +536,30 @@ class VoiceRuntimeHostTests(unittest.TestCase):
         ]
         self.assertEqual(len(assistant_records), 1)
         self.assertEqual(assistant_records[0]["payload"]["full_text"], speech)
+        self.assertEqual(assistant_records[0]["payload"]["memory_metadata"], {"keywords": ["流式语音"]})
         self.assertEqual(
-            [record["text"] for record in self.text_artifacts.records.values()],
+            [json.loads(record["text"])["say"] for record in self.text_artifacts.records.values()],
             [event["text"] for event in segments],
         )
 
     def test_interrupted_stream_does_not_flush_incomplete_tail_into_speech_unit(self) -> None:
         bridge = self._start_fake_response()
-        tap = _TopLevelJSONStreamTap()
-        stream_events = tap.feed('{"speech":"第一句。这个残句还没有生成完')
+        tap = LineMarkupStream(expect_voice=True)
+        stream_events = tap.feed('<line>第一句。<say>最初の文です。これは未完成')
         stream_events.extend(tap.finish())
 
         self.assertEqual(
-            [event["text"] for event in stream_events if event.get("type") == "speech_segment"],
-            ["第一句。"],
+            [event["text"] for event in stream_events if event["type"] == "voice_segment"],
+            ["最初の文です。"],
         )
         self.assertFalse([event for event in stream_events if event.get("type") == "final"])
         for event in stream_events:
-            result = bridge.accept_stream_event(event)
-            self.assertIn(result.status, {"accepted", "ignored"}, result)
+            if event["type"] in {"speech_mode", "speech_segment", "voice_segment"}:
+                result = bridge.accept_stream_event(event)
+                self.assertIn(result.status, {"accepted", "ignored"}, result)
         self.assertEqual(
-            [record["text"] for record in self.text_artifacts.records.values()],
-            ["第一句。"],
+            [json.loads(record["text"])["say"] for record in self.text_artifacts.records.values()],
+            ["最初の文です。"],
         )
         self.assertFalse([record for record in self.projections.records if record["kind"] == "message.assistant.voice"])
 

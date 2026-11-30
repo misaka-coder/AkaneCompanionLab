@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 import config
 from memcore import Actor
-from companion_v01.capability_registry import OPEN_MEMORY_TOOL_SPEC
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.memcore_integration.timeline import MemcoreTimelineToolService
-from companion_v01.tool_handlers.memory import BrowseMemoryToolHandler, OpenMemoryToolHandler
+from companion_v01.tools.definitions.memory import OPEN_MEMORY_TOOL_SPEC
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.memcore_integration.retrieval.navigation import MemcoreTimelineToolService
+from companion_v01.tools.handlers.memory import BrowseMemoryToolHandler, OpenMemoryToolHandler
 from tests import test_memory_conversation_selection as selection
 
 

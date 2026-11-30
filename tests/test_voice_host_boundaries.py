@@ -7,12 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from companion_v01.voice_runtime.durable_ports import SqliteVoiceRuntimeJournal
-from companion_v01.voice_runtime.host import (
-    AkaneVoiceRuntimeHost,
-    VoiceCommandExecutionResult,
-    VoiceHostPortResult,
-)
+from companion_v01.voice.storage.journal import SqliteVoiceRuntimeJournal
+from companion_v01.voice.host.runtime import AkaneVoiceRuntimeHost
+from companion_v01.voice.host.contracts import VoiceCommandExecutionResult, VoiceHostPortResult
 from tests.test_voice_runtime_host import _FakeAudioCommandExecutor, _FakeProjectionPort
 from voicecore import initial_snapshot
 from voicecore.testing import EventFactory

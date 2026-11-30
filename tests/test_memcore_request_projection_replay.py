@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services.response_projection import _build_memcore_provider_history
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.prompts.context.memory_projection import _build_memcore_provider_history
+from companion_v01.memcore_integration.runtime import MemcoreManager
 
 
 class _NoModel:
@@ -137,7 +138,7 @@ class MemcoreRequestProjectionReplayTests(unittest.TestCase):
         self.assertEqual(context["memcore_request_projection"]["turn_status"], "closed")
         self.assertEqual(context["memcore_request_projection"]["recorded"], False)
 
-    def test_open_turn_retry_after_manager_restore_freezes_only_new_suffix(self):
+    def test_interrupted_turn_after_manager_restore_keeps_evidence_read_only(self):
         self.freeze()
         frozen_user = self.snapshot()[0]
         self.append_tool()
@@ -146,10 +147,11 @@ class MemcoreRequestProjectionReplayTests(unittest.TestCase):
         restored = self.projection()
         self.assertEqual(len(restored), 3)
         result, _, _ = self.observe(restored)
-        self.assertEqual(result["status"], "recorded")
+        self.assertEqual(result["status"], "skipped")
         self.assertEqual(self.snapshot()[0], frozen_user)
-        self.assertTrue(all(item[1] == "request_frozen" for item in self.snapshot()))
-        self.assertEqual([audit.attempt for audit in self.audits()], [1, 2])
+        self.assertEqual([audit.attempt for audit in self.audits()], [1])
+        system = self.manager._get_system(**self.scope)
+        self.assertEqual(str(system.store.get_turn(namespace=system.namespace, turn_id=self.turn_id).status), "aborted")
 
     def test_closed_turn_after_manager_restore_is_read_only(self):
         self.freeze()
@@ -342,6 +344,315 @@ class MemcoreRequestProjectionReplayTests(unittest.TestCase):
         self.assertEqual(result["reason"], "projection_immutable_conflict")
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(len(self.audits()), 0)
+
+    def publish_tool_cards_and_close(self):
+        from tests.test_memcore_chat_prefix import measure_main, runtime
+
+        self.llm = runtime()
+        self.llm.settings = replace(self.llm.settings, llm_auto_compact_token_limit=0)
+        self.engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        self.engine.memcore_manager, self.engine.llm = self.manager, self.llm
+        self.llm.supports_request_observer = True
+        self.system = self.manager._get_system(**self.scope)
+        exchanges = [
+            {"tool_name": "lookup", "tool_call_id": f"parallel-{i}", "tool_input": {"q": f"item-{i}"},
+             "result": (f"verified parallel observation {i} " * 600).strip(), "source": "fixture",
+             "timestamp": 101, "source_id_prefix": f"parallel-{i}", "result_status": "success"}
+            for i in range(2)
+        ]
+        appended = self.manager.record_tool_batch(turn_id=self.turn_id, exchanges=exchanges, **self.scope)
+        self.assertTrue(appended["ok"], appended)
+
+        def read_surface():
+            with patch("config.MEMORY_BACKEND", "memcore"):
+                result = _build_memcore_provider_history(
+                    self.engine, current_source_id="fixture-input", chat_model_override="", **self.scope,
+                )
+            self.assertTrue(result["ok"], result)
+            return result
+
+        surface = read_surface()
+        context = {"memcore_projection_read": surface, "history_turns": surface["history_turns"],
+                   "memcore_history_start_index": 0}
+        measured = measure_main(self, context, [m["payload"] for m in surface["current_turn_messages"]],
+                               tokens=self.system.config.tool_card_input_token_trigger)
+        self.assertEqual([item["content"] for item in measured.messages if item["role"] == "tool"],
+                         [item["result"] for item in exchanges])
+        self.system.config.compaction_request_mode = "independent"
+        with patch.object(self.manager.llm, "call_memcore_json", create=True,
+                          return_value={"tool_card_handoff": "Both parallel observations were verified."}) as summary:
+            result = self.manager.compact_due_sync(provider_profile=self.profile, **self.scope)
+        self.assertEqual(result["stats"]["status"], "compacted", result)
+        self.assertEqual(result["stats"]["compaction_stage"], "tool_cards", result)
+        self.assertEqual(result["stats"]["summary_request_mode"], "independent", result)
+        summary.assert_called_once()
+        self.llm._create_completion.assert_not_called()
+        self.complete()
+
+        messages = read_surface()["current_turn_messages"]
+        self.assertEqual([m["payload"]["role"] for m in messages], ["user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual([m["projection_index"] for m in messages], [0, 1, 2, 3, 4])
+        self.assertEqual([m["turn_id"] for m in messages], [self.turn_id] * len(messages))
+        self.assertEqual([m["projection_status"] for m in messages],
+                         ["request_frozen", "request_frozen", "settled", "settled", "complete"])
+        self.assertTrue(all("compact_reloadable" in m["payload"]["content"] for m in messages[2:4]))
+        return messages, self.system
+
+    def test_closed_turn_with_published_tool_cards_replays_the_original_slots_read_only(self):
+        messages, system = self.publish_tool_cards_and_close()
+        before = system.store.get_turn_projections(
+            namespace=system.namespace, turn_id=self.turn_id, provider_profile=self.profile,
+        )
+        audits = self.audits()
+        replayed, context, _ = self.observe(messages)
+        self.assertTrue(replayed["ok"], context)
+        self.assertEqual(replayed["status"], "skipped", context)
+        self.assertFalse(replayed["recorded"])
+        self.assertEqual(replayed["turn_status"], "closed")
+        self.assertNotIn("memcore_request_projection_failure", context)
+        # A replay of an earlier request need not include any later card batch.
+        earlier = self.record(messages[:1])
+        self.assertEqual(earlier["status"], "skipped", earlier)
+        self.assertFalse(earlier["recorded"])
+        self.assertEqual(self.audits(), audits)
+        self.assertEqual(system.store.get_turn_projections(
+            namespace=system.namespace, turn_id=self.turn_id, provider_profile=self.profile,
+        ), before)
+
+    def test_closed_turn_rejects_changed_or_partial_published_tool_card_batch_without_audit(self):
+        messages, system = self.publish_tool_cards_and_close()
+        before = system.store.get_turn_projections(
+            namespace=system.namespace, turn_id=self.turn_id, provider_profile=self.profile,
+        )
+        audits = self.audits()
+
+        changed_payload = deepcopy(messages)
+        changed_payload[3]["payload"]["content"] += "\nchanged fixture text"
+        wrong_slot = deepcopy(messages)
+        wrong_slot[3]["projection_index"] = 2  # card-group ordinal, not the real slot
+        implicit_slot = deepcopy(messages)
+        implicit_slot[2]["projection_index"] = -1  # matches only if inferred from request ordinal
+        wrong_source = deepcopy(messages)
+        wrong_source[3]["source_ids"] = messages[2]["source_ids"]
+        reordered_sources = deepcopy(messages)
+        reordered_sources[1]["source_ids"].reverse()
+        wrong_version = deepcopy(messages)
+        wrong_version[3]["projection_version"] += 1
+        wrong_status = deepcopy(messages)
+        wrong_status[3]["projection_status"] = "complete"
+        mixed_preimage = deepcopy(messages)
+        mixed_preimage[3]["payload"] = deepcopy(before[3].payload)
+        mixed_preimage[3]["projection_status"] = str(before[3].projection_status)
+        changed_wire = [deepcopy(item["payload"]) for item in messages]
+        changed_wire[3]["content"] += "\nnot what was declared"
+
+        for kind, request in {
+            "changed_payload": changed_payload,
+            "wrong_slot": wrong_slot,
+            "implicit_slot": implicit_slot,
+            "wrong_source": wrong_source,
+            "reordered_sources": reordered_sources,
+            "wrong_version": wrong_version,
+            "wrong_status": wrong_status,
+            "mixed_preimage": mixed_preimage,
+            "reordered_results": [*messages[:2], messages[3], messages[2], messages[4]],
+            # No unfrozen final to conceal an accidental write in the underlying store.
+            "missing_sibling_result": messages[:3],
+            "bare_card": messages[2:3],
+            "call_without_its_results": messages[1:2],
+            "mismatched_actual_history": messages,
+        }.items():
+            with self.subTest(kind=kind):
+                receipt = self.record(request, changed_wire if kind == "mismatched_actual_history" else None)
+                self.assertFalse(receipt["ok"], receipt)
+                self.assertEqual(receipt["status"], "failed", receipt)
+                self.assertEqual(receipt["reason"], "projection_actual_history_mismatch"
+                                 if kind == "mismatched_actual_history" else "projection_immutable_conflict", receipt)
+                self.assertEqual(self.audits(), audits)
+                self.assertEqual(system.store.get_turn_projections(
+                    namespace=system.namespace, turn_id=self.turn_id, provider_profile=self.profile,
+                ), before)
+
+    def test_closed_turn_with_historical_overlay_replays_read_only_and_rejects_tampering(self):
+        from memcore.compaction.models import WorkingSegmentInput
+
+        self.freeze()
+        result = self.manager.record_tool_batch(
+            turn_id=self.turn_id,
+            exchanges=[{
+                "tool_name": "project_inspect", "tool_call_id": "fixture-long",
+                "tool_input": {"path": "fixture.py"}, "result": "verified long output " * 400,
+                "source": "fixture", "timestamp": 101, "source_id_prefix": "fixture-long",
+                "result_status": "success",
+            }],
+            **self.scope,
+        )
+        self.assertTrue(result["ok"], result)
+        system = self.manager._get_system(**self.scope)
+        # Model an on-disk overlay from a version which condensed working turns.
+        # Current finals and measured compaction must not be asked to generate it.
+        source_projection = self.projection()
+        stimulus, call, result = source_projection
+        self.assertEqual([row["payload"]["role"] for row in source_projection], ["user", "assistant", "tool"])
+        source_ids = {sid for row in source_projection for sid in row["source_ids"]}
+        entries = [entry for entry in system.get_turn_entries(self.turn_id) if entry.source_id in source_ids]
+        summary = (
+            "[working summary; this turn's reasoning condensed, its tool trace above is kept, not a user message]\n"
+            "Closed overlay verified."
+        )
+        written = system.store.commit_working_segments(
+            namespace=system.namespace,
+            provider_profile=self.profile,
+            segments=(WorkingSegmentInput(
+                turn_id=self.turn_id,
+                source_versions=tuple((entry.source_id, entry.row_version) for entry in entries),
+                projection_hashes=tuple(
+                    (entry.source_id, tuple(row["payload_hash"] for row in source_projection
+                                            if entry.source_id in row["source_ids"]))
+                    for entry in entries
+                ),
+                messages=[
+                    {"payload": call["payload"], "source_ids": call["source_ids"]},
+                    {"payload": result["payload"], "source_ids": result["source_ids"]},
+                    {"payload": {"role": "user", "content": summary}, "source_ids": stimulus["source_ids"]},
+                ],
+                policy="full_until_raw_compaction",
+            ),),
+        )
+        self.assertEqual(written["status"], "committed", written)
+        self.complete()
+
+        engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.memcore_manager = self.manager
+        engine.llm = SimpleNamespace(supports_request_observer=True, chat_provider_protocol=lambda **_: "openai")
+        with patch("config.MEMORY_BACKEND", "memcore"):
+            projection = _build_memcore_provider_history(
+                engine, current_source_id="fixture-input", chat_model_override="", **self.scope
+            )
+        self.assertTrue(projection["ok"], projection)
+        messages = projection["current_turn_messages"]
+        overlay = next(message for message in messages if message["payload"].get("content") == summary)
+        self.assertEqual(overlay["source_ids"], stimulus["source_ids"])
+        self.assertEqual(overlay["projection_status"], "settled")
+        raw_rows = system.store.get_turn_projections(
+            namespace=system.namespace, turn_id=self.turn_id, provider_profile=self.profile,
+        )
+        audit_count = len(self.audits())
+        replayed, context, _ = self.observe(messages)
+        self.assertEqual(replayed["status"], "skipped", context)
+        self.assertFalse(replayed["recorded"])
+        self.assertEqual(replayed["turn_status"], "closed")
+
+        tampered = deepcopy(messages)
+        changed = next(message for message in tampered if message["payload"].get("content") == summary)
+        changed["payload"]["content"] += "\ntampered"
+        bad = self.record(tampered)
+        self.assertFalse(bad["ok"])
+        self.assertIn(bad["reason"], {"projection_source_already_mapped", "projection_immutable_conflict"})
+        self.assertEqual(len(self.audits()), audit_count)
+        self.assertEqual(system.store.get_turn_projections(
+            namespace=system.namespace, turn_id=self.turn_id, provider_profile=self.profile,
+        ), raw_rows)
+
+    def test_multimodal_user_turn_freezes_original_prompt_without_duplicating_image_labels(self):
+        from companion_v01.model_runtime.runtime import LLMRuntime
+
+        runtime = LLMRuntime.__new__(LLMRuntime)
+        bundle = SimpleNamespace(
+            client=SimpleNamespace(_akane_protocol="openai", base_url="https://gateway.example/v1"),
+            model="gpt-6.2-sol",
+        )
+        engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.memcore_manager = self.manager
+        engine.llm = SimpleNamespace(supports_request_observer=True)
+        image_items = [
+            {"data_url": "data:image/png;base64,AAAA", "label": '【图片来源】handle="img_082"'},
+            {"data_url": "data:image/png;base64,BBBB", "label": '【图片来源】handle="img_083"'},
+        ]
+        descriptors = self.projection()
+        context = {
+            "memcore_projection_read": {
+                "current_turn_id": self.turn_id,
+                "current_turn_messages": descriptors,
+            }
+        }
+        state: dict[str, object] = {}
+        observer = engine._build_memcore_request_observer(
+            generation_context=context,
+            request_projection_state=state,
+            **self.scope,
+        )
+
+        # Round 1: build real multimodal completion payload and observe it.
+        payload_r1 = runtime._build_completion_kwargs(
+            bundle=bundle,
+            system_prompt="stable system",
+            user_prompt="请你看看这两张图",
+            temperature=0.2,
+            user_images=image_items,
+        )
+        self.assertEqual(payload_r1.current_user_prompt, "请你看看这两张图")
+        runtime._observe_completion_request(
+            bundle=bundle,
+            payload=payload_r1,
+            observer=observer,
+            persistent_turn_messages=[
+                dict(payload_r1["messages"][index]) for index in payload_r1.persistent_message_indexes
+            ],
+        )
+        self.assertEqual(state.get("current_user_prompt"), "请你看看这两张图")
+        self.assertNotIn("【图片来源】", str(state.get("current_user_prompt")))
+        self.assertEqual(context["memcore_request_projection"]["status"], "recorded")
+
+        # Record a tool exchange and run Round 2 reusing the frozen current_user_prompt.
+        recorded = self.manager.record_tool_batch(
+            turn_id=self.turn_id,
+            exchanges=[{
+                "tool_name": "project_inspect", "tool_call_id": "call_img_1",
+                "tool_input": {"path": "README.md"}, "result": "ok",
+                "source": "fixture", "timestamp": 101, "source_id_prefix": "img-tool",
+                "result_status": "success",
+            }],
+            **self.scope,
+        )
+        self.assertTrue(recorded["ok"], recorded)
+        descriptors_r2 = self.projection()
+        context["memcore_projection_read"] = {
+            "current_turn_id": self.turn_id,
+            "current_turn_messages": descriptors_r2,
+        }
+        post_user_turns = [deepcopy(item["payload"]) for item in descriptors_r2[1:]]
+        payload_r2 = runtime._build_completion_kwargs(
+            bundle=bundle,
+            system_prompt="stable system",
+            user_prompt=str(state["current_user_prompt"]),
+            temperature=0.2,
+            user_images=image_items,
+            post_user_turns=post_user_turns,
+        )
+        # Strict append-only: current user multimodal message must remain byte-identical across rounds.
+        self.assertEqual(payload_r2["messages"][1], payload_r1["messages"][1])
+        observer_r2 = engine._build_memcore_request_observer(
+            generation_context=context,
+            request_projection_state=state,
+            **self.scope,
+        )
+        runtime._observe_completion_request(
+            bundle=bundle,
+            payload=payload_r2,
+            observer=observer_r2,
+            persistent_turn_messages=[
+                dict(payload_r2["messages"][index]) for index in payload_r2.persistent_message_indexes
+            ],
+        )
+        self.assertEqual(context["memcore_request_projection"]["status"], "recorded")
+        self.assertEqual(state.get("current_user_prompt"), "请你看看这两张图")
+
+        # Fallback path: _provider_message_text also stops before image blocks / synthetic image labels.
+        self.assertEqual(
+            engine._provider_message_text(payload_r1["messages"][1]["content"]),
+            "请你看看这两张图",
+        )
 
 
 if __name__ == "__main__":

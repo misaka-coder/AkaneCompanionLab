@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from akane_media_convert import CAPABILITY_ID, MediaConverter, dependencies, stop_process
 from akane_media_convert.conversion import ConversionError, FORMATS, Options, command, seconds
-from companion_v01.plugin_api import PluginResourceResult
+from akane_plugin import PluginResourceResult
 
 
 def write_audio(path: Path, *, silence: bool = False, duration: float = 4, sample_rate: int = 16000):

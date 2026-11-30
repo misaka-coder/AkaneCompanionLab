@@ -155,6 +155,8 @@ SDK 可下载
 
 F7d0 产物：
 
+当前仓库中的 AkShare fixture 仅保留接口字段与单位；两组标的、日期、价格与成交量均为手写合成，不能用作上游观察记录。Yahoo fixture 仅记录 schema，不含行情行。公开副本不随附实录行情。
+
 ~~~text
 requirements-finance-public.txt
 tests/fixtures/public_market_yahoo_v1.json
@@ -832,7 +834,7 @@ feat(finance): cache delayed public market quotes
 - 多代码任一缺失时整次返回 empty，不返回不完整成功；
 - schema、重复代码、非法 OHLC、负成交量/成交额、超时和限流均结构化失败；
 - 复用共享 TTL cache 和失败负缓存；
-- live smoke：513000 快照成功，返回 2026-07-10 的真实观察时间与 114,530,800 份规范化成交量；同轮 history 遇到上游 `ConnectionError`，返回 `unavailable`，没有使用 fixture 或 Mock 顶替。
+- live smoke：快照成功，使用上游观察时间并完成成交量单位转换；同轮 history 遇到上游 `ConnectionError`，返回 `unavailable`，没有使用 fixture 或 Mock 顶替。
 
 建议提交：
 
@@ -905,7 +907,7 @@ F7d0-F7d4 完成必须同时满足：
 
 - provider health 为 `ready`，Yahoo 与 AkShare 两个可选依赖均可导入；
 - Yahoo `NIKKEI225.INDEX` 曾成功返回 20 个日线观察，最后交易日为 `2026-07-10`，source 为 `Yahoo Finance`，时区为 `Asia/Tokyo`，币种为 `JPY`，delay 为 `end_of_day`；
-- AkShare `513000.SH` 快照成功，最后价 `2.403`，交易日为 `2026-07-10`，source 为 `AkShare/Eastmoney public web data`；
+- AkShare ETF 快照成功，保留上游交易日与来源 `AkShare/Eastmoney public web data`，不在此归档报价；
 - AkShare `513000.SH` history 曾被远端断开：异常链为 `ConnectionError -> ProtocolError -> RemoteDisconnected`；当前 adapter 对同类瞬态传输错误最多执行 3 次总尝试，随后仍会返回结构化 `unavailable`，不会伪造行情；
 - Yahoo 在后续重复 smoke 中出现 `upstream_timeout:yahoo`，即使只为本次 smoke 把单次 timeout 提高到 30 秒仍可能失败，说明当前免费上游可达性确有波动；
 - 行情失败时 `render_market_chart` 返回结构化 `unavailable`，没有登记空 PNG；报告链也不会在缺少可信图表/series 时伪造成功；

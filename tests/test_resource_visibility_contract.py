@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from tests.generated_artifact_fixtures import register_text_artifact
-from companion_v01.generated_files import GeneratedFileService
+from companion_v01.materials.generated.service import GeneratedFileService
 from companion_v01.store import MemoryStore
 
 
@@ -317,10 +317,8 @@ class ResourceVisibilityContractTests(unittest.TestCase):
             self.assertIn("file_001", attachment_prompt)
             self.assertIn("原始第80行", attachment_prompt)
 
-            from companion_v01.tool_runtime import (
-                SendFileToolHandler,
-                ToolExecutionContext,
-            )
+            from companion_v01.tools.handlers.generated_media import SendFileToolHandler
+            from companion_v01.tools.contracts import ToolExecutionContext
 
             def tool_context(now_ts: int) -> ToolExecutionContext:
                 return ToolExecutionContext(

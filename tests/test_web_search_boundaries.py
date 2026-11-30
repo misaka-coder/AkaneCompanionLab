@@ -5,10 +5,12 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import config
 from companion_v01.anysearch_rest_client import AnySearchRestError
-from companion_v01.mcp_stdio_discoverer import McpStdioDiscoveryError
+from companion_v01.capabilities.configuration.mcp import McpServerConfigResolution
+from companion_v01.mcp.contracts import McpStdioDiscoveryError
 from companion_v01.paged_reading import json_payload, make_paged_cursor
-from companion_v01.tool_handlers.web_browser import WebSearchToolHandler
+from companion_v01.tools.handlers.web_browser import WebSearchToolHandler
 from tests.test_web_browser_boundaries import context
 from tests.test_web_search_paged_results import FakeSearchRestClient
 
@@ -18,9 +20,16 @@ class WebSearchBoundaryTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = directory.name
+        # AnySearch-path cases must not depend on the ambient .env provider.
+        provider = patch.object(config, "WEB_SEARCH_PROVIDER", "anysearch")
+        provider.start()
+        self.addCleanup(provider.stop)
+        key = patch.object(config, "DEEPSEEK_SEARCH_API_KEY", "")
+        key.start()
+        self.addCleanup(key.stop)
 
     def handler(self, client):
-        return WebSearchToolHandler(config_base_dir=self.directory, anysearch_rest_client=client,
+        return WebSearchToolHandler(config_base_dir=self.directory, search_rest_client=client,
                                     mcp_tool_caller=object(), readiness_probe_in_background=False)
 
     def test_single_huge_entry_is_bounded_and_lossless_across_pages(self):
@@ -92,6 +101,14 @@ class WebSearchBoundaryTests(unittest.TestCase):
 class WebSearchReadinessBoundaryTests(unittest.TestCase):
     server = {"enabled": True, "command": "fixture-search", "args": []}
 
+    def setUp(self) -> None:
+        provider = patch.object(config, "WEB_SEARCH_PROVIDER", "anysearch")
+        provider.start()
+        self.addCleanup(provider.stop)
+        key = patch.object(config, "DEEPSEEK_SEARCH_API_KEY", "")
+        key.start()
+        self.addCleanup(key.stop)
+
     def test_mcp_error_probe_uses_the_same_available_rest_fallback_as_execution(self):
         class Caller:
             async def __call__(self, **kwargs):
@@ -99,8 +116,8 @@ class WebSearchReadinessBoundaryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             handler = WebSearchToolHandler(config_base_dir=directory, mcp_tool_caller=Caller(),
-                                           anysearch_rest_client=FakeSearchRestClient({}), readiness_probe_in_background=False)
-            with patch("companion_v01.tool_handlers.web_browser_runtime.search_readiness.get_mcp_server_runtime_config", return_value=self.server):
+                                           search_rest_client=FakeSearchRestClient({}), readiness_probe_in_background=False)
+            with patch('companion_v01.tools.handlers.web_browser_runtime.search_readiness.resolve_mcp_server_runtime_config', return_value=McpServerConfigResolution(self.server)):
                 result = handler.capability_status(profile_user_id="p1")
         self.assertEqual(result["status"], "ready")
         self.assertTrue(result["healthy"])
@@ -129,27 +146,27 @@ class WebSearchReadinessBoundaryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             handler = WebSearchToolHandler(config_base_dir=directory, mcp_tool_caller=Caller(),
-                                           readiness_mcp_tool_caller=ProbeCaller(), anysearch_rest_client=Rest(),
+                                           readiness_mcp_tool_caller=ProbeCaller(), search_rest_client=Rest(),
                                            readiness_probe_in_background=False)
             key = ("p1", handler._server_readiness_fingerprint(self.server))
             worker = threading.Thread(target=handler._probe_readiness, kwargs={"cache_key": key, "server": self.server})
             worker.start()
             try:
                 self.assertTrue(entered.wait(timeout=2))
-                with patch("companion_v01.tool_handlers.web_browser_runtime.search_execution.get_mcp_server_runtime_config", return_value=self.server):
+                with patch('companion_v01.tools.handlers.web_browser_runtime.search_execution.resolve_mcp_server_runtime_config', return_value=McpServerConfigResolution(self.server)):
                     result = handler.execute(call={"type": "web_search", "query": "q"}, context=context())
                 self.assertEqual(result.state_updates["web_search_status"], "ok")
             finally:
                 release.set()
                 worker.join(timeout=5)
             self.assertFalse(worker.is_alive())
-            with patch("companion_v01.tool_handlers.web_browser_runtime.search_readiness.get_mcp_server_runtime_config", return_value=self.server):
+            with patch('companion_v01.tools.handlers.web_browser_runtime.search_readiness.resolve_mcp_server_runtime_config', return_value=McpServerConfigResolution(self.server)):
                 status = handler.capability_status(profile_user_id="p1")
             self.assertEqual(status["status"], "ready")
             self.assertTrue(status["healthy"])
 
     def test_readiness_cache_has_a_hard_bound_even_when_entries_are_fresh(self):
-        handler = WebSearchToolHandler(config_base_dir="unused", anysearch_rest_client=FakeSearchRestClient({}),
+        handler = WebSearchToolHandler(config_base_dir="unused", search_rest_client=FakeSearchRestClient({}),
                                        mcp_tool_caller=object(), readiness_probe_in_background=False)
         for i in range(40):
             handler.capability_status(profile_user_id=f"fixture{i}")
@@ -162,6 +179,78 @@ class WebSearchReadinessBoundaryTests(unittest.TestCase):
                                                result={"text": "echo: fixture-header-secret"}, redaction_terms=terms,
                                                start_offset=0, expected_fingerprint="", owner_binding="p1", profile_user_id="p1")
         self.assertNotIn("fixture-header-secret", result.followup_context)
+
+
+class DeepSeekWebSearchRuntimeTests(unittest.TestCase):
+    class Client:
+        label = "deepseek"
+        endpoint = "https://api.deepseek.com/v1/tools/search"
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        def api_key(self) -> str:
+            return "fixture-deepseek-key"
+
+        def call(self, *, action, arguments):
+            self.calls.append((action, dict(arguments)))
+            if action == "search":
+                return {"results": [{"title": "标题", "url": "https://example.com/a", "snippet": "摘要"}]}
+            if action == "extract":
+                return {"url": "https://example.com/a", "title": "文章", "content": "正文 fixture-deepseek-key"}
+            return {}
+
+    def handler(self, client, directory):
+        return WebSearchToolHandler(
+            config_base_dir=directory,
+            search_rest_client=client,
+            search_provider="deepseek",
+            mcp_tool_caller=object(),
+            readiness_probe_in_background=False,
+        )
+
+    def test_selected_provider_labels_results_and_skips_mcp_configuration(self):
+        client = self.Client()
+        with tempfile.TemporaryDirectory() as directory:
+            handler = self.handler(client, directory)
+            with patch(
+                'companion_v01.tools.handlers.web_browser_runtime.search_execution.resolve_mcp_server_runtime_config',
+                side_effect=AssertionError("DeepSeek provider must not read AnySearch MCP config"),
+            ):
+                result = handler.execute(call=handler.normalize_call({"type": "web_search", "query": "q"}), context=context())
+        self.assertIn("【DeepSeek 联网搜索结果】", result.followup_context)
+        self.assertIn("https://example.com/a", result.followup_context)
+        self.assertEqual(result.state_updates["web_search_provider"], "deepseek")
+        self.assertEqual(result.stream_events[0]["provider"], "deepseek")
+        self.assertEqual([action for action, _ in client.calls], ["search"])
+
+    def test_deepseek_extract_redacts_its_key_and_domain_capability_is_rejected(self):
+        client = self.Client()
+        with tempfile.TemporaryDirectory() as directory:
+            handler = self.handler(client, directory)
+            extracted = handler.execute(
+                call=handler.normalize_call({"type": "web_search", "url": "https://example.com/a"}),
+                context=context(),
+            )
+            rejected = handler.execute(
+                call=handler.normalize_call({"type": "web_search", "action": "get_sub_domains", "domains": ["example.com"]}),
+                context=context(),
+            )
+        self.assertIn("【DeepSeek 网页内容提取结果】", extracted.followup_context)
+        self.assertIn("正文", extracted.followup_context)
+        self.assertNotIn("fixture-deepseek-key", extracted.followup_context)
+        self.assertEqual(rejected.state_updates["web_search_status"], "unavailable")
+        self.assertEqual(rejected.state_updates["web_search_reason"], "unsupported_action")
+        self.assertEqual([action for action, _ in client.calls], ["extract"])
+
+    def test_deepseek_readiness_probes_the_selected_rest_client(self):
+        client = self.Client()
+        with tempfile.TemporaryDirectory() as directory:
+            handler = self.handler(client, directory)
+            status = handler.capability_status(profile_user_id="p1")
+        self.assertTrue(status["offered"])
+        self.assertEqual(status["status"], "ready")
+        self.assertEqual(client.calls[0][0], "search")
 
 
 if __name__ == "__main__":

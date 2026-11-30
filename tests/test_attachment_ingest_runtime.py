@@ -11,20 +11,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.attachment_ingest import AttachmentIngestService
-from companion_v01 import attachment_ingest
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.ingest.service import AttachmentIngestService
+from companion_v01.materials.ingest import contracts as attachment_ingest
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.store import MemoryStore
 
 
-ROOT = Path(__file__).resolve().parents[1] / 'companion_v01'
-ENTRY = ROOT / 'attachment_ingest.py'
-PACKAGE = ROOT / 'attachment_ingest_runtime'
+ROOT = Path(__file__).resolve().parents[1] / 'companion_v01/materials'
+ENTRY = ROOT / 'ingest/service.py'
+PACKAGE = ROOT / 'ingest'
 
 
 class AttachmentIngestBoundaryTests(unittest.TestCase):
     def test_modules_have_no_unbound_global_dependencies(self):
-        for path in PACKAGE.glob('*.py'):
+        for path in ROOT.rglob('*.py'):
             table = symtable.symtable(path.read_text(encoding='utf-8'), str(path), 'exec')
             bound = {symbol.get_name() for symbol in table.get_symbols()
                      if symbol.is_imported() or symbol.is_assigned() or symbol.is_namespace()}
@@ -54,16 +54,22 @@ class AttachmentIngestBoundaryTests(unittest.TestCase):
                 for _ in range(node.level - 1):
                     base = base.parent
                 dependency = base.joinpath(*(node.module or '').split('.')).with_suffix('.py')
-                if path.is_relative_to(PACKAGE):
+                if path != ENTRY:
                     self.assertNotEqual(dependency, ENTRY, f'{path.name} imports the service entry')
-                if dependency.is_relative_to(PACKAGE) and dependency.exists():
+                if dependency.is_relative_to(ROOT) and dependency.exists():
                     graph[path].add(dependency)
                     visit(dependency)
 
         visit(ENTRY)
-        expected = set(PACKAGE.glob('*.py')) - {PACKAGE / '__init__.py'}
+        # Local path collection and explicit-link intake have separate callers;
+        # they are shared entry helpers, not this service's method composition.
+        expected = set(PACKAGE.glob('*.py')) - {
+            ENTRY, PACKAGE / '__init__.py', PACKAGE / 'local_sources.py', PACKAGE / 'links.py',
+        }
         self.assertTrue(expected)
-        self.assertEqual(set(graph) - {ENTRY}, expected, 'an implementation is disconnected')
+        self.assertEqual({path for path in graph if path.parent == PACKAGE} - {ENTRY}, expected,
+                         'an implementation is disconnected')
+        self.assertTrue(any(path.parent == ROOT / 'reading' for path in graph))
         active, complete = set(), set()
 
         def check(path):
@@ -78,12 +84,16 @@ class AttachmentIngestBoundaryTests(unittest.TestCase):
 
         check(ENTRY)
 
-    def test_entry_contracts_keep_their_identity_and_private_urls_stay_out_of_repr(self):
-        from companion_v01.attachment_ingest_runtime import definitions
+    def test_explicit_link_intake_is_connected_to_the_real_host_entry(self):
+        from companion_v01.engine_services.materials import MaterialInputsMixin
+        from companion_v01.materials.ingest import links
 
-        for name in ('AttachmentMaterializationError', 'RemoteMediaDescriptor', 'TEXT_SUFFIXES',
-                     'DOCUMENT_SUFFIXES', 'MEDIA_SUFFIXES', 'AUDIO_MEDIA_SUFFIXES', 'IMAGE_SUFFIXES'):
-            self.assertIs(getattr(attachment_ingest, name), getattr(definitions, name))
+        self.assertIs(MaterialInputsMixin.prefetch_remote_media_links_for_message,
+                      links.prefetch_remote_media_links_for_message)
+        self.assertIs(MaterialInputsMixin._recent_prefetchable_remote_media_urls,
+                      links.recent_prefetchable_remote_media_urls)
+
+    def test_remote_source_contract_keeps_private_urls_out_of_repr(self):
         private_url = 'https://example.com/media?token=private-fixture'
         descriptor = attachment_ingest.RemoteMediaDescriptor(
             source_url=private_url, webpage_url=private_url, thumbnail_url=private_url,
@@ -96,7 +106,7 @@ class AttachmentIngestBoundaryTests(unittest.TestCase):
     def test_service_methods_have_one_owner(self):
         owners = {}
         for owner in AttachmentIngestService.__mro__:
-            if not owner.__module__.startswith('companion_v01.attachment_ingest'):
+            if not owner.__module__.startswith('companion_v01.materials.'):
                 continue
             for name, value in vars(owner).items():
                 if name.startswith('__') or not callable(value):
@@ -112,7 +122,7 @@ class AttachmentIngestResourceTests(unittest.TestCase):
             source = Path(temporary) / 'large.txt'
             source.write_bytes(b'row ' * 2048)
             runtime = object.__new__(AttachmentIngestService)
-            with patch('companion_v01.attachment_ingest.config.QQ_TEXT_ATTACHMENT_MAX_READ_BYTES', 1024):
+            with patch('companion_v01.materials.ingest.service.config.QQ_TEXT_ATTACHMENT_MAX_READ_BYTES', 1024):
                 card = runtime._build_file_card(
                     source_path=source, item={'kind': 'document', 'origin_name': source.name},
                     mime_type='text/plain',
@@ -150,7 +160,7 @@ class AttachmentIngestResourceTests(unittest.TestCase):
                 return ObservedReader(stream) if path == source else stream
 
             runtime = object.__new__(AttachmentIngestService)
-            with patch('companion_v01.attachment_ingest.config.QQ_TEXT_ATTACHMENT_MAX_READ_BYTES', 16), patch.object(
+            with patch('companion_v01.materials.ingest.service.config.QQ_TEXT_ATTACHMENT_MAX_READ_BYTES', 16), patch.object(
                 Path, 'open', observe_open,
             ):
                 text, encoding = runtime._read_text_preview(source)
@@ -199,7 +209,7 @@ class AttachmentIngestResourceTests(unittest.TestCase):
         provider.load_workbook = lambda **kwargs: workbook
         runtime = object.__new__(AttachmentIngestService)
         with patch.dict(sys.modules, {'openpyxl': provider}), patch(
-            'companion_v01.attachment_ingest.importlib.util.find_spec', return_value=object(),
+            'importlib.util.find_spec', return_value=object(),
         ):
             card = runtime._build_xlsx_card(
                 source_path=Path('broken.xlsx'), title='broken.xlsx', mime_type='', file_size=0,

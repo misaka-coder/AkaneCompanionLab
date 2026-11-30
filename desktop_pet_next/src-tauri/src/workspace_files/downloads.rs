@@ -24,6 +24,9 @@ pub(crate) async fn open_workspace_item(
     session_id: String,
     real_user_id: String,
     file_name: String,
+    workbench: Option<bool>,
+    character_pack_id: Option<String>,
+    agent_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let handle = handle.trim().to_string();
     let route_type = match item_type.trim() {
@@ -47,25 +50,32 @@ pub(crate) async fn open_workspace_item(
             .path_segments_mut()
             .map_err(|_| "backend_url_invalid".to_string())?;
         segments.pop_if_empty();
-        segments.extend([
-            "desktop-pet",
-            "workspace",
-            route_type,
-            handle.as_str(),
-            "content",
-        ]);
+        if workbench.unwrap_or(false) {
+            segments.extend(["workbench", "resources", handle.as_str(), "content"]);
+        } else {
+            segments.extend(["desktop-pet", "workspace", route_type, handle.as_str(), "content"]);
+        }
     }
     content_url
         .query_pairs_mut()
         .append_pair("user_id", &user_id)
         .append_pair("session_id", &session_id)
         .append_pair("real_user_id", &real_user_id);
+    if workbench.unwrap_or(false) {
+        content_url.query_pairs_mut().append_pair("character_pack_id", character_pack_id.as_deref().unwrap_or(""))
+            .append_pair("agent_id", agent_id.as_deref().unwrap_or(""));
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| format!("reqwest_build: {}", e))?;
-    let response = client
-        .get(content_url)
+    let mut request = client.get(content_url);
+    if workbench.unwrap_or(false) {
+        let token = crate::backend::policy::resolve_admin_token(&runtime_instance_id()?,
+            std::env::var(crate::runtime::config::ADMIN_TOKEN_ENV).ok()).map_err(str::to_string)?;
+        if let Some(value) = token { request = request.bearer_auth(value); }
+    }
+    let response = request
         .send()
         .await
         .map_err(|e| format!("content_fetch: {}", e))?;

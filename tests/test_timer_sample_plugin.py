@@ -13,10 +13,11 @@ import unittest
 from typing import Any
 
 from akane_plugin import PluginInvocationContext, TurnReceipt
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_storage import InstancePluginStorageService
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.storage import InstancePluginStorageService
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

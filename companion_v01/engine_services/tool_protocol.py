@@ -4,18 +4,13 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any
-from ..client_protocol import ClientProtocolContext
-from ..tool_invocation import (
-    NATIVE_TOOL_CALL_FIELD,
-    NATIVE_TOOL_CALLS_FIELD,
-    TOOL_CAPABILITY_SELECTION_FIELD,
-    TOOL_EXECUTION_RECEIPT_FIELD,
-    TOOL_EXECUTION_RECEIPTS_FIELD,
-    TOOL_MODEL_NAME_FIELD,
-    TOOL_PARSE_ERROR_FIELD,
-    invocation_to_legacy_tool_call,
-)
-from .. import tool_orchestration_engine
+from companion_v01.channels.protocol import ClientProtocolContext
+from ..tools.protocol.invocation import NATIVE_TOOL_CALL_FIELD, NATIVE_TOOL_CALLS_FIELD, TOOL_CAPABILITY_SELECTION_FIELD, TOOL_EXECUTION_RECEIPT_FIELD, TOOL_EXECUTION_RECEIPTS_FIELD, TOOL_MODEL_NAME_FIELD, TOOL_PARSE_ERROR_FIELD, invocation_to_call
+
+
+
+from ..tools.protocol import parsing as tool_parsing
+from ..tools.execution import preparation as tool_preparation
 
 logger = logging.getLogger("akane.engine")
 
@@ -49,12 +44,12 @@ class ToolProtocolMixin:
         return enriched
 
     def _max_tool_rounds(self, *, domain_profile_id: str = "") -> int:
-        from .tool_rounds import max_tool_rounds as _fn
+        from ..tools.scheduling.budget import max_tool_rounds as _fn
 
         return _fn(domain_profile_id=domain_profile_id)
 
     def _tool_round_warning_remaining(self, *, hard_limit: int) -> int:
-        from .tool_rounds import tool_round_warning_remaining as _fn
+        from ..tools.scheduling.budget import tool_round_warning_remaining as _fn
 
         return _fn(hard_limit=hard_limit)
 
@@ -64,7 +59,7 @@ class ToolProtocolMixin:
         used_rounds: int,
         hard_limit: int,
     ) -> str:
-        from .tool_rounds import build_tool_round_warning as _fn
+        from ..tools.scheduling.budget import build_tool_round_warning as _fn
 
         manager = getattr(self, "memcore_manager", None)
         return _fn(
@@ -74,17 +69,17 @@ class ToolProtocolMixin:
         )
 
     def _tool_call_signature(self, tool_call: dict[str, Any]) -> str:
-        from .tool_rounds import tool_call_signature as _fn
+        from ..tools.results.feedback import tool_call_signature as _fn
 
         return _fn(tool_call)
 
     def _describe_tool_call_for_prompt(self, tool_call: dict[str, Any]) -> str:
-        from .tool_rounds import describe_tool_call_for_prompt as _fn
+        from ..tools.results.feedback import describe_tool_call_for_prompt as _fn
 
         return _fn(tool_call)
 
     def _build_tool_working_stream_event(self, tool_call: dict[str, Any]) -> dict[str, Any]:
-        from .tool_rounds import build_tool_working_stream_event as _fn
+        from ..tools.results.events import build_tool_working_stream_event as _fn
 
         return _fn(tool_call)
 
@@ -123,6 +118,7 @@ class ToolProtocolMixin:
         domain_profile_id: str = "",
     ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
         execution_receipts = final_output.pop(TOOL_EXECUTION_RECEIPTS_FIELD, None)
+        final_output.pop("tool_call", None)
         # M66-C frozen round: retrieve the CapabilitySelection resolved in
         # prepare_context() so normalize does not re-resolve handlers.
         frozen_capability_selection = final_output.pop(TOOL_CAPABILITY_SELECTION_FIELD, None)
@@ -139,19 +135,6 @@ class ToolProtocolMixin:
         )
         if not raw_tool_calls and isinstance(native_tool_call, dict) and native_tool_call:
             raw_tool_calls = [native_tool_call]
-        if not raw_tool_calls:
-            final_output = self._promote_narrated_tool_call(
-                final_output,
-                user_message=user_message,
-                client_context=client_context,
-                profile_user_id=profile_user_id,
-                session_id=session_id,
-            )
-            raw_tool_call = final_output.get("tool_call")
-            if isinstance(raw_tool_call, dict) and raw_tool_call:
-                raw_tool_calls = [raw_tool_call]
-        else:
-            final_output["tool_call"] = None
         tool_calls: list[dict[str, Any]] = []
         rejections: list[str] = []
         resolved_round_handlers = getattr(frozen_capability_selection, "resolved_handlers", {}) or {}
@@ -168,7 +151,7 @@ class ToolProtocolMixin:
         direct_mcp_aliases: dict[str, str] = {}
         direct_mcp_selection = frozen_capability_selection
         if native_carrier_present and native_model_names:
-            from .tool_rounds import resolve_unloaded_mcp_native_aliases
+            from ..tools.exposure.providers import resolve_unloaded_mcp_native_aliases
 
             direct_mcp_aliases, direct_mcp_selection = resolve_unloaded_mcp_native_aliases(
                 self,
@@ -197,7 +180,7 @@ class ToolProtocolMixin:
                 and not str(raw_tool_call.get(TOOL_PARSE_ERROR_FIELD) or "").strip()
             ):
                 if recovered_native_aliases is None:
-                    from ..native_tool_schema import build_openai_native_tool_specs, native_tool_model_name_map
+                    from ..tools.protocol.schema import build_openai_native_tool_specs, native_tool_model_name_map
 
                     selected_native_names = set(declared_native_names)
                     alias_handlers = dict(resolved_round_handlers)
@@ -240,12 +223,12 @@ class ToolProtocolMixin:
                 raw_tool_call.setdefault(TOOL_MODEL_NAME_FIELD, raw_tool_name)
                 raw_tool_name = canonical_native_name
             if raw_tool_name == "capability_invoke":
-                from ..capability_exposure import route_invocation
+                from ..tools.exposure.projection import route_invocation
                 raw_tool_call, call_capability_selection = route_invocation(
                     raw_tool_call, frozen_capability_selection,
                 )
             if raw_tool_name == "invoke_mcp":
-                from ..capability_exposure import route_mcp_invocation
+                from ..tools.exposure.projection import route_mcp_invocation
                 raw_tool_call, call_capability_selection = route_mcp_invocation(
                     raw_tool_call, frozen_capability_selection,
                 )
@@ -259,12 +242,12 @@ class ToolProtocolMixin:
             if isinstance(receipt, dict):
                 raw_tool_call = dict(raw_tool_call)
                 raw_tool_call[TOOL_EXECUTION_RECEIPT_FIELD] = dict(receipt)
-            parsed_call = tool_orchestration_engine.parse_tool_call(
+            parsed_call = tool_parsing.parse_tool_call(
                 raw_tool_call,
                 capability_selection=call_capability_selection,
             )
             tool_call = (
-                invocation_to_legacy_tool_call(parsed_call, include_metadata=True)
+                invocation_to_call(parsed_call, include_metadata=True)
                 if parsed_call is not None
                 else None
             )
@@ -285,13 +268,11 @@ class ToolProtocolMixin:
     def _record_tool_call_rejection(
         self,
         *,
-        final_output: dict[str, Any],
         rejection: str,
         tool_followups: list[str],
         session_id: str,
     ) -> None:
         reason_tool, reason_code = self._tool_call_rejection_log_fields(
-            final_output=final_output,
             rejection=rejection,
         )
         logger.warning(
@@ -324,7 +305,6 @@ class ToolProtocolMixin:
     @staticmethod
     def _tool_call_rejection_log_fields(
         *,
-        final_output: dict[str, Any],
         rejection: str,
     ) -> tuple[str, str]:
         """Return bounded diagnostic labels without logging model arguments.
@@ -335,7 +315,7 @@ class ToolProtocolMixin:
         the active tool round and MemCore rather than crossing the log boundary.
         """
 
-        reason_tool = str((final_output.get("tool_call") or {}).get("type") or "").strip()
+        reason_tool = ""
         text = str(rejection or "")
         if not reason_tool:
             match = re.search(r"工具(?:「\s*|\s+)([A-Za-z][A-Za-z0-9_.:-]{0,79})(?:」)?", text)
@@ -343,8 +323,6 @@ class ToolProtocolMixin:
                 reason_tool = match.group(1)
         if not text.strip():
             reason_code = "rejection_detail_missing"
-        elif "兼容 JSON tool_call" in text or "歧义调用" in text:
-            reason_code = "native_tool_wrong_carrier"
         elif "参数不完整" in text or "格式不对" in text or "参数不符合" in text:
             reason_code = "bad_args"
         elif "执行器不可用" in text or "当前不在线" in text or "没有提供" in text:
@@ -365,7 +343,7 @@ class ToolProtocolMixin:
         domain_profile_id: str = "",
         capability_selection: Any = None,
     ) -> dict[str, Any] | None:
-        return tool_orchestration_engine.normalize_tool_call(
+        return tool_parsing.normalize_tool_call(
             self,
             value,
             client_context=client_context,
@@ -384,29 +362,11 @@ class ToolProtocolMixin:
         session_id: str = "",
         domain_profile_id: str = "",
     ) -> str:
-        return tool_orchestration_engine.classify_tool_call_rejection(
+        return tool_preparation.classify_tool_call_rejection(
             self,
             value,
             client_context=client_context,
             profile_user_id=profile_user_id,
             session_id=session_id,
             domain_profile_id=domain_profile_id,
-        )
-
-    def _promote_narrated_tool_call(
-        self,
-        final_output: dict[str, Any],
-        *,
-        user_message: str,
-        client_context: ClientProtocolContext | None = None,
-        profile_user_id: str = "",
-        session_id: str = "",
-    ) -> dict[str, Any]:
-        return tool_orchestration_engine.promote_narrated_tool_call(
-            self,
-            final_output,
-            user_message=user_message,
-            client_context=client_context,
-            profile_user_id=profile_user_id,
-            session_id=session_id,
         )

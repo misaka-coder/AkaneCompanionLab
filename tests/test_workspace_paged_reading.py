@@ -1,4 +1,4 @@
-"""Phase 2: paged workspace/file reading contract (read_workspace / list_workspace)."""
+"""Phase 2: paged workspace/file reading contract (read_material_files / list_material_directory)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.workspace import ListWorkspaceToolHandler, ReadWorkspaceToolHandler
-from companion_v01.workspace_files import WorkspaceFileService
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.workspace import ListWorkspaceToolHandler, ReadWorkspaceToolHandler
+from companion_v01.materials.workspace.service import WorkspaceFileService
 
 
 def _context(profile_user_id: str = "p1", session_id: str = "s1") -> ToolExecutionContext:
@@ -41,7 +41,7 @@ class WorkspacePagedReadingTests(unittest.TestCase):
         self.assertGreater(len(text), 100_000)
         self._write("Inbox/report.md", text)
 
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/report.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/report.md"]}, context=_context())
         envelope = first.followup_envelope
         self.assertIsNotNone(envelope)
         self.assertTrue(envelope.producer_bounded)
@@ -56,7 +56,7 @@ class WorkspacePagedReadingTests(unittest.TestCase):
                 result = first
             else:
                 result = self.handler.execute(
-                    call={"type": "read_workspace", "cursor": cursor}, context=_context()
+                    call={"type": "read_material_files", "cursor": cursor}, context=_context()
                 )
                 self.assertIsNotNone(result.followup_envelope)
             service_page = self.service.read_items_paged(
@@ -83,10 +83,10 @@ class WorkspacePagedReadingTests(unittest.TestCase):
 
     def test_cross_session_cursor_is_rejected(self) -> None:
         self._write("Inbox/a.md", "x" * 60_000)
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
         cursor = first.followup_envelope.continuation["cursor"]
         foreign = self.handler.execute(
-            call={"type": "read_workspace", "cursor": cursor},
+            call={"type": "read_material_files", "cursor": cursor},
             context=_context(session_id="other-session"),
         )
         self.assertEqual(foreign.followup_envelope.diagnostics["status"], "cursor_invalid")
@@ -94,10 +94,10 @@ class WorkspacePagedReadingTests(unittest.TestCase):
 
     def test_changed_file_returns_stale_cursor(self) -> None:
         self._write("Inbox/a.md", "A" * 80_000)
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
         cursor = first.followup_envelope.continuation["cursor"]
         self._write("Inbox/a.md", "B" * 80_000)
-        continuation = self.handler.execute(call={"type": "read_workspace", "cursor": cursor}, context=_context())
+        continuation = self.handler.execute(call={"type": "read_material_files", "cursor": cursor}, context=_context())
         self.assertEqual(continuation.followup_envelope.diagnostics["status"], "stale_cursor")
         self.assertIn("stale_cursor", str(continuation.followup_context))
 
@@ -105,21 +105,21 @@ class WorkspacePagedReadingTests(unittest.TestCase):
         import os
 
         self._write("Inbox/a.md", "A" * 80_000)
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
         cursor = first.followup_envelope.continuation["cursor"]
         target = self.tmp / "ws" / "Inbox" / "a.md"
         stat = target.stat()
         target.write_bytes(("B" * 80_000).encode("utf-8"))
         os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        continuation = self.handler.execute(call={"type": "read_workspace", "cursor": cursor}, context=_context())
+        continuation = self.handler.execute(call={"type": "read_material_files", "cursor": cursor}, context=_context())
         self.assertEqual(continuation.followup_envelope.diagnostics["status"], "stale_cursor")
 
     def test_deleted_file_returns_source_missing(self) -> None:
         self._write("Inbox/a.md", "A" * 80_000)
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
         cursor = first.followup_envelope.continuation["cursor"]
         (self.tmp / "ws" / "Inbox" / "a.md").unlink()
-        continuation = self.handler.execute(call={"type": "read_workspace", "cursor": cursor}, context=_context())
+        continuation = self.handler.execute(call={"type": "read_material_files", "cursor": cursor}, context=_context())
         self.assertEqual(continuation.followup_envelope.diagnostics["status"], "source_missing")
 
     def test_multi_file_order_is_stable_and_complete(self) -> None:
@@ -127,13 +127,13 @@ class WorkspacePagedReadingTests(unittest.TestCase):
         self._write("Inbox/b.md", "B" * 70_000)
         seen_uris: list[str] = []
         first = self.handler.execute(
-            call={"type": "read_workspace", "targets": ["workspace:/Inbox/a.md", "workspace:/Inbox/b.md"]},
+            call={"type": "read_material_files", "targets": ["workspace:/Inbox/a.md", "workspace:/Inbox/b.md"]},
             context=_context(),
         )
         seen_uris.extend(self._uris(first))
         cursor = first.followup_envelope.continuation["cursor"]
         while cursor:
-            continuation = self.handler.execute(call={"type": "read_workspace", "cursor": cursor}, context=_context())
+            continuation = self.handler.execute(call={"type": "read_material_files", "cursor": cursor}, context=_context())
             seen_uris.extend(self._uris(continuation))
             next_cont = continuation.followup_envelope.continuation
             cursor = next_cont["cursor"] if next_cont else None
@@ -154,7 +154,7 @@ class WorkspacePagedReadingTests(unittest.TestCase):
 
     def test_small_file_is_complete_on_first_page(self) -> None:
         self._write("Inbox/small.md", "只有一小段。\n" * 10)
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/small.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/small.md"]}, context=_context())
         self.assertTrue(first.followup_envelope.complete)
         self.assertIsNone(first.followup_envelope.continuation)
         self.assertIn("只有一小段", str(first.followup_context))
@@ -163,20 +163,20 @@ class WorkspacePagedReadingTests(unittest.TestCase):
         text = "\n".join(f"第{i}行" + "长" * 30 for i in range(700))
         self.assertGreater(len(text), 8000)
         self._write("Inbox/long.md", text)
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/long.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/long.md"]}, context=_context())
         self.assertNotIn("已截断", str(first.followup_context))
 
     def test_cursor_call_ignores_conflicting_targets(self) -> None:
         self._write("Inbox/a.md", "A" * 60_000)
-        first = self.handler.execute(call={"type": "read_workspace", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "targets": ["workspace:/Inbox/a.md"]}, context=_context())
         cursor = first.followup_envelope.continuation["cursor"]
         normalized = self.handler.normalize_call(
-            {"type": "read_workspace", "cursor": cursor, "targets": ["workspace:/Inbox/other.md"]}
+            {"type": "read_material_files", "cursor": cursor, "targets": ["workspace:/Inbox/other.md"]}
         )
         self.assertEqual(set(normalized.keys()), {"type", "cursor"})
 
     def test_failure_pages_are_producer_bounded_and_complete(self) -> None:
-        first = self.handler.execute(call={"type": "read_workspace", "cursor": "p1.ws.deadbeefdeadbeef.303a30"}, context=_context())
+        first = self.handler.execute(call={"type": "read_material_files", "cursor": "p1.ws.deadbeefdeadbeef.303a30"}, context=_context())
         envelope = first.followup_envelope
         self.assertTrue(envelope.producer_bounded)
         self.assertTrue(envelope.complete)
@@ -196,7 +196,7 @@ class ListWorkspacePagedTests(unittest.TestCase):
 
     def test_listing_pages_by_complete_entries(self) -> None:
         first = self.handler.execute(
-            call={"type": "list_workspace", "paths": ["workspace:/Many"], "depth": 1},
+            call={"type": "list_material_directory", "paths": ["workspace:/Many"], "depth": 1},
             context=_context(),
         )
         envelope = first.followup_envelope
@@ -206,7 +206,7 @@ class ListWorkspacePagedTests(unittest.TestCase):
         cursor = envelope.continuation["cursor"]
         seen = shown_first
         while cursor:
-            continuation = self.handler.execute(call={"type": "list_workspace", "cursor": cursor}, context=_context())
+            continuation = self.handler.execute(call={"type": "list_material_directory", "cursor": cursor}, context=_context())
             next_cont = continuation.followup_envelope.continuation
             seen = continuation.followup_envelope.diagnostics["shown_entries"]
             cursor = next_cont["cursor"] if next_cont else None
@@ -215,10 +215,10 @@ class ListWorkspacePagedTests(unittest.TestCase):
 
     def test_listing_cursor_rejected_cross_session(self) -> None:
         first = self.handler.execute(
-            call={"type": "list_workspace", "paths": ["workspace:/Many"]}, context=_context()
+            call={"type": "list_material_directory", "paths": ["workspace:/Many"]}, context=_context()
         )
         cursor = first.followup_envelope.continuation["cursor"]
-        foreign = self.handler.execute(call={"type": "list_workspace", "cursor": cursor}, context=_context(session_id="s9"))
+        foreign = self.handler.execute(call={"type": "list_material_directory", "cursor": cursor}, context=_context(session_id="s9"))
         self.assertEqual(foreign.followup_envelope.diagnostics["status"], "cursor_invalid")
 
 

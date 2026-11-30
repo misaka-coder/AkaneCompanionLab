@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { loadPetRuntime } from "./pet-runtime-harness.mjs";
 import { createDesktopConversationFetch } from "../src/desktop-conversation-transport.js";
+import { createLifecycle } from "../src/pet/lifecycle.js";
 
 const runtime = await loadPetRuntime();
 const { createChatController } = await runtime.load("/src/pet/chat.js");
@@ -9,14 +10,14 @@ const { createBackendController } = await runtime.load("/src/pet/backend.js");
 after(() => runtime.close());
 
 function harness({ fetch, frames, lyrics } = {}) {
-  const statuses = [], requests = [], timers = new Map();
+  const statuses = [], bubbles = [], requests = [], timers = new Map();
   let revision = 1, elapsed = 0;
-  const window = { performance, localStorage: { getItem: () => null } };
-  const scope = { capture: () => revision, isCurrent: value => value === revision };
-  const state = { sessionId: "isolated" };
-  const lifecycle = { disposed: false,
+  const window = { performance, localStorage: { getItem: () => null },
     setTimeout(fn, ms) { const id = Symbol(); timers.set(id, { fn, ms, due: elapsed + ms }); return id; },
     clearTimeout(id) { timers.delete(id); } };
+  const scope = { capture: () => revision, isCurrent: value => value === revision };
+  const state = { sessionId: "isolated" };
+  const lifecycle = createLifecycle(window);
   const platform = { window, isTauriRuntime: true, backendFetch: async (url, init) => {
     requests.push({ url, init });
     return fetch ? fetch(url, init) : new Response('{"type":"turn_start"}\n');
@@ -25,7 +26,7 @@ function harness({ fetch, frames, lyrics } = {}) {
   const chat = createChatController({ state, resourceState: {}, els: {}, scope, platform, lifecycle,
     perception: { latestDesktopScreenFramesForThink: () => frames || Promise.resolve([]) },
     character: { getCurrentCharacterPackId: () => "test", buildCurrentVisual: () => ({}) },
-    bubble: { buildClientCapabilities: () => [], resetStreamedReplySegments() {}, showThinking() {}, showBubbleText() {}, hideBubble() {} },
+    bubble: { buildClientCapabilities: () => [], resetStreamedReplySegments() {}, showThinking() {}, showBubbleText(text) { bubbles.push(text); }, hideBubble() {} },
     persistence: { getProfileUserId: () => "master" },
     backend: { buildBackendEndpointUrl: () => "http://127.0.0.1:9999/think", readNdjsonEvents: backend.readNdjsonEvents },
     music: { buildDesktopMusicActivity: () => ({}) },
@@ -36,7 +37,7 @@ function harness({ fetch, frames, lyrics } = {}) {
     status: { setRuntimeStatus: text => statuses.push(text) },
     tts: { flushSpeechUnitAudio() {}, flushStreamingTtsPending() {} }
   });
-  return { chat, backend, statuses, requests, timers, switchSession() { revision++; },
+  return { chat, backend, statuses, bubbles, requests, timers, switchSession() { revision++; },
     advance(ms) {
       elapsed += ms;
       for (const [id, timer] of [...timers]) {
@@ -174,6 +175,7 @@ test("receipt, model wait and retries remain distinct during a slow reply", asyn
   assert.ok(h.statuses.some(text => text.includes("消息已收到")));
   assert.ok(h.statuses.some(text => text.includes("等待模型回复") && text.includes("5 秒")));
   assert.ok(h.statuses.at(-1).includes("正在重试") && h.statuses.at(-1).includes("15 秒"));
+  assert.deepEqual(h.bubbles, [], "transport progress stays out of the dialogue bubble");
   const before = h.statuses.length;
   h.switchSession();
   await h.chat.processThinkStream(events(), token);

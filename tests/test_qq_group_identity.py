@@ -1,5 +1,6 @@
 """QQ admission and current identity through the real V6/request builders."""
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import tempfile
 import time
@@ -15,15 +16,15 @@ from channelcore_onebot import MentionRef
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.desktop_context_engine import build_turn_extra_user_context
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.prompts.context.desktop import build_turn_extra_user_context
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services import response_builder
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.persona_config import load_persona_config
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.prompt_profiles import PromptModule
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.characters.profiles import load_persona_config
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.prompts.profiles import PromptModule
 from tests import test_memcore_integration as memory_fixtures
 from tests.test_qq_rich_materials import card_segment
 from tests.test_qq_voice_delivery import FakeQQGateway
@@ -175,8 +176,7 @@ class QQGroupIdentityTests(unittest.TestCase):
         frozen_before, scope = self.open_projection(manager, context)
         prompt_engine = memory_fixtures._PromptContextEngine(memcore_manager=manager)
         prompt_engine.prompt_builder = PromptBuilder(load_persona_config())
-        profile = memory_fixtures._FinalPromptProfile()
-        profile.includes = lambda module: module == PromptModule.EXTRA_CONTEXT
+        profile = memory_fixtures._FinalPromptProfile(modules=(PromptModule.EXTRA_CONTEXT.value,))
         prompt_engine._get_prompt_profile_registry = lambda: SimpleNamespace(resolve=lambda *_args, **_kwargs: profile)
         client = ClientProtocolContext(requested_mode=ClientMode.QQ_TEXT, effective_mode=ClientMode.QQ_TEXT)
         captures = []
@@ -185,13 +185,21 @@ class QQGroupIdentityTests(unittest.TestCase):
             desktop_pet_character_resources = None
 
             def process_turn_stream(_self, payload):
-                extra = build_turn_extra_user_context(prompt_engine, payload, client)
+                extra = build_turn_extra_user_context(payload, client)
                 with patch("config.MEMORY_BACKEND", "memcore"):
                     prepared = response_builder.prepare_context(
-                        prompt_engine, **scope, user_message=payload["message"],
-                        recent_raw=[], recent_episodic_summaries=[], recent_semantic_summaries=[],
-                        confirmed_snippets=[], now_ts=1788834534, extra_user_context=extra,
-                        client_context=client, current_user_source_id="current",
+                        prompt_engine,
+                        request=ContextRequest(
+                            **scope,
+                            user_message=payload["message"],
+                            recent_raw=[],
+                            confirmed_snippets=[],
+                            now_ts=1788834534,
+                            extra_user_context=extra,
+                            stable_extra_context=str(payload.get("stable_extra_context") or ""),
+                            client_context=client,
+                            current_user_source_id="current",
+                        ),
                     )
                 captures.append(prepared)
                 yield {"type": "final_ui", "payload": {"speech": "收到", "tool_events": []}}
@@ -211,6 +219,10 @@ class QQGroupIdentityTests(unittest.TestCase):
             )
             prepared = captures[-1]
             self.assertNotIn("memcore_projection_failure", prepared)
+            self.assertEqual(prepared.get("ephemeral_turns", []), [])
+            history_text = "\n".join(str(m.get("content") or "") for m in prepared["history_turns"])
+            self.assertEqual(history_text.count("你在本群的显示名："), 1)
+            self.assertIn("你在本群的显示名：" + name, history_text)
             messages = [*prepared["history_turns"], {"role": "user", "content": prepared["user_prompt"]},
                         *prepared.get("ephemeral_turns", [])]
             text = "\n".join(str(m.get("content") or "") for m in messages)

@@ -8,6 +8,7 @@ from channelcore_onebot import OneBotEventAdmission, normalize_inbound_event
 
 import config
 from companion_v01.channels.qq.context import QQMessageContext
+from companion_v01.channels.qq.identity import build_qq_stable_context
 from companion_v01.channels.qq.inbound.notices import normalize_qq_notice
 
 
@@ -157,6 +158,7 @@ class QQInboundRuntime:
                 chat_model_override=chat_model_override,
                 session_id=session_id,
             ),
+            stable_extra_context=build_qq_stable_context(master_qq=self.gateway.master_qq),
         )
 
     def build_notice_context(self, event: dict[str, Any]) -> QQMessageContext:
@@ -214,17 +216,24 @@ class QQInboundRuntime:
             attachments=[],
             source_message_id=inbound.event_id if passive_poke else "",
             addressed_to_assistant=not passive_poke,
-            extra_context="" if passive_poke else self.gateway.build_extra_context(
-                event=event,
-                is_group=is_group,
-                user_id=user_id,
-                group_id=group_id,
-                sender_label=sender_label,
-                reply_mode=reply_mode,
-                chat_model_override=chat_model_override,
-                session_id=session_id,
-            )
-            + f"\n本轮 QQ 事件：{actor_label}双击头像戳了戳你；{actor_label}就是本轮戳一戳的发送者。",
+            extra_context="" if passive_poke else "\n".join(
+                part
+                for part in (
+                    self.gateway.build_extra_context(
+                        event=event,
+                        is_group=is_group,
+                        user_id=user_id,
+                        group_id=group_id,
+                        sender_label=sender_label,
+                        reply_mode=reply_mode,
+                        chat_model_override=chat_model_override,
+                        session_id=session_id,
+                    ),
+                    f"本轮 QQ 事件：{actor_label}双击头像戳了戳你；{actor_label}就是本轮戳一戳的发送者。",
+                )
+                if part
+            ),
+            stable_extra_context="" if passive_poke else build_qq_stable_context(master_qq=self.gateway.master_qq),
         )
 
 

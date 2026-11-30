@@ -7,13 +7,11 @@ import unittest
 from pathlib import Path
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_subagent_jobs import HostSubagentJobRuntime
-from companion_v01.subagent_runtime import (
-    InProcessSubagentProvider,
-    SubagentProviderRegistry,
-    SubagentRunResult,
-)
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.agent.subagents.jobs import HostSubagentJobRuntime
+from companion_v01.agent.subagents.providers import InProcessSubagentProvider, SubagentProviderRegistry
+from companion_v01.agent.subagents.contracts import SubagentRunResult
 
 
 class _HoldingBackgroundTasks:
@@ -80,8 +78,8 @@ class HostSubagentJobRuntimeTests(unittest.TestCase):
             self.assertIn("verification still needs", job.result_summary)
             self.assertEqual(job.artifacts[0]["handle"], "gen_partial")
             self.assertEqual(job.last_error, "test_runner_missing")
-            from companion_v01.host_tool_job_runtime.results import completion_result
-            from companion_v01.bot_runtime_components.completion import _host_job_completion_request
+            from companion_v01.jobs.results import completion_result
+            from companion_v01.conversation.job_completions import host_job_completion_request as _host_job_completion_request
             result = completion_result(job)
             self.assertIn("agent_id=" + started["agent_id"], result.followup_context)
             self.assertIn("gen_partial", result.followup_context)
@@ -167,6 +165,25 @@ class HostSubagentJobRuntimeTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["reason"], "subagent_provider_unavailable")
             self.assertEqual(store.pending_job_ids(capability_source="subagent"), [])
+
+    def test_retired_activity_options_cannot_admit_a_new_child_run(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = HostJobStore(Path(temp_dir) / "jobs.db")
+            holding = _HoldingBackgroundTasks()
+            runtime = HostSubagentJobRuntime(store=store, background_tasks=holding,
+                providers=_providers(lambda *_args, **_kwargs: None), provider_name="in_process")
+            for options, reason in (
+                ({"origin": "activity"}, "subagent_origin_invalid"),
+                *[({"execution_context": {key: "old-value"}}, "subagent_execution_context_invalid")
+                  for key in ("activity_id", "activity_trigger", "activity_read_only", "activity_duration_seconds",
+                              "activity_request_key", "initiative_decision_id")],
+            ):
+                with self.subTest(options=options):
+                    result = runtime.submit(owner=self.owner, task="A new run", conversation_ref="parent-ref", **options)
+                    self.assertFalse(result["ok"], result)
+                    self.assertEqual(result["reason"], reason)
+            self.assertEqual(store.pending_job_ids(capability_source="subagent"), [])
+            self.assertEqual(holding.calls, [])
 
     def test_scheduler_failure_is_terminal_without_later_duplicate_notification(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

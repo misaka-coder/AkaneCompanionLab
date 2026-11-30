@@ -7,11 +7,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from companion_v01.voice_runtime.realtime_transport import (
-    VoiceRealtimeCallWebSocketSession,
-    VoiceRealtimeOpenRequest,
-    VoiceRealtimeWebSocketSession,
-)
+from companion_v01.voice.realtime.call import VoiceRealtimeCallWebSocketSession
+from companion_v01.voice.realtime.protocol import VoiceRealtimeOpenRequest
+from companion_v01.voice.realtime.turn import VoiceRealtimeWebSocketSession
 
 
 def open_request(voice_turn_id="turn-one"):

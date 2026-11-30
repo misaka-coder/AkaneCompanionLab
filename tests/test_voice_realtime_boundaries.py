@@ -16,13 +16,13 @@ class VoiceRealtimeBoundaryTests(unittest.TestCase):
     def test_wire_types_are_lazy_and_keep_public_aliases_identical(self):
         code = """
 import sys
-from companion_v01.voice_runtime import VoiceRealtimeOpenRequest, VoiceRealtimeCoordinatorResolution
-from companion_v01.voice_runtime.realtime_protocol import VoiceRealtimeOpenRequest as Direct
+from companion_v01.voice import VoiceRealtimeOpenRequest, VoiceRealtimeCoordinatorResolution
+from companion_v01.voice.realtime.protocol import VoiceRealtimeOpenRequest as Direct
 assert VoiceRealtimeOpenRequest is Direct
-for name in ('realtime_transport', 'production', 'asr_provider'):
-    assert 'companion_v01.voice_runtime.' + name not in sys.modules, name
-from companion_v01.voice_runtime.realtime_transport import VoiceRealtimeOpenRequest as Legacy
-assert Legacy is Direct
+for name in ('realtime.dispatch', 'runtime.service', 'asr.providers'):
+    assert 'companion_v01.voice.' + name not in sys.modules, name
+from companion_v01.voice.realtime.protocol import VoiceRealtimeOpenRequest as Protocol
+assert Protocol is Direct
 """
         result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0)
@@ -30,31 +30,31 @@ assert Legacy is Direct
     def test_session_and_dispatch_exports_use_their_implementations_directly(self):
         code = """
 import sys
-from companion_v01.voice_runtime import (
+from companion_v01.voice import (
     VoiceRealtimeWebSocketSession, VoiceRealtimeCallWebSocketSession, handle_voice_realtime_websocket,
 )
-from companion_v01.voice_runtime.realtime_turn import VoiceRealtimeWebSocketSession as Turn
-from companion_v01.voice_runtime.realtime_call import VoiceRealtimeCallWebSocketSession as Call
-from companion_v01.voice_runtime.realtime_dispatch import handle_voice_realtime_websocket as Dispatch
+from companion_v01.voice.realtime.turn import VoiceRealtimeWebSocketSession as Turn
+from companion_v01.voice.realtime.call import VoiceRealtimeCallWebSocketSession as Call
+from companion_v01.voice.realtime.dispatch import handle_voice_realtime_websocket as Dispatch
 assert VoiceRealtimeWebSocketSession is Turn
 assert VoiceRealtimeCallWebSocketSession is Call
 assert handle_voice_realtime_websocket is Dispatch
-for name in ('realtime_transport', 'production', 'asr_provider'):
-    assert 'companion_v01.voice_runtime.' + name not in sys.modules, name
-from companion_v01.voice_runtime import realtime_transport as legacy
-assert legacy.VoiceRealtimeWebSocketSession is Turn
-assert legacy.VoiceRealtimeCallWebSocketSession is Call
-assert legacy.handle_voice_realtime_websocket is Dispatch
+for name in ('runtime.service', 'asr.providers'):
+    assert 'companion_v01.voice.' + name not in sys.modules, name
+import companion_v01.voice.realtime.dispatch as dispatcher
+assert dispatcher.VoiceRealtimeWebSocketSession is Turn
+assert dispatcher.VoiceRealtimeCallWebSocketSession is Call
+assert dispatcher.handle_voice_realtime_websocket is Dispatch
 """
         result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0)
 
-    def test_compatibility_entrypoint_has_no_implementation_or_reverse_dependencies(self):
-        runtime = ROOT / "companion_v01" / "voice_runtime"
-        facade = ast.parse((runtime / "realtime_transport.py").read_text(encoding="utf-8"))
+    def test_package_marker_has_no_implementation_or_reverse_facade_dependencies(self):
+        runtime = ROOT / "companion_v01" / "voice" / "realtime"
+        facade = ast.parse((runtime / "__init__.py").read_text(encoding="utf-8"))
         self.assertTrue(all(isinstance(node, (ast.Expr, ast.ImportFrom)) for node in facade.body))
-        for path in runtime.glob("realtime_*.py"):
-            if path.name == "realtime_transport.py":
+        for path in runtime.glob("*.py"):
+            if path.name == "__init__.py":
                 continue
             with self.subTest(module=path.stem):
                 tree = ast.parse(path.read_text(encoding="utf-8"))

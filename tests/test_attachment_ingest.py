@@ -12,12 +12,9 @@ from typing import Any
 from unittest.mock import patch
 import sys
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.attachment_ingest import (
-    AttachmentIngestService,
-    AttachmentMaterializationError,
-    RemoteMediaDescriptor,
-)
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.channels.qq.inbound.attachment_ingest import QQAttachmentIngestService
+from companion_v01.materials.ingest.contracts import AttachmentMaterializationError, RemoteMediaDescriptor
 from companion_v01.store import MemoryStore
 
 
@@ -131,7 +128,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -147,7 +144,7 @@ class AttachmentIngestTests(unittest.TestCase):
                 timestamp=100,
             )
 
-            with patch("companion_v01.attachment_ingest.config.QQ_ATTACHMENT_MAX_BYTES", 20_971_520):
+            with patch("config.QQ_ATTACHMENT_MAX_BYTES", 20_971_520):
                 service._mark_failed(item, "attachment_too_large", timestamp=101)
 
             stored = store.get_attachment_inbox_item(
@@ -171,7 +168,7 @@ class AttachmentIngestTests(unittest.TestCase):
 
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -222,7 +219,7 @@ class AttachmentIngestTests(unittest.TestCase):
 
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -262,7 +259,7 @@ class AttachmentIngestTests(unittest.TestCase):
 
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -295,7 +292,7 @@ class AttachmentIngestTests(unittest.TestCase):
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
             fake_vision = FakeVisionService(store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -334,7 +331,7 @@ class AttachmentIngestTests(unittest.TestCase):
 
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -405,7 +402,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -458,7 +455,7 @@ class AttachmentIngestTests(unittest.TestCase):
             cached.write_bytes(b"cache payload")
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -482,7 +479,7 @@ class AttachmentIngestTests(unittest.TestCase):
                     }
 
             with (
-                patch("companion_v01.attachment_ingest.config.QQ_ONEBOT_CACHE_ROOTS", ""),
+                patch("config.QQ_ONEBOT_CACHE_ROOTS", ""),
                 patch(
                     "companion_v01.channels.qq.onebot.transport.requests.Session.request",
                     return_value=FakeResponse(status="ok", retcode=0),
@@ -495,7 +492,7 @@ class AttachmentIngestTests(unittest.TestCase):
                     origin_name="cat.jpg",
                 )
             with (
-                patch("companion_v01.attachment_ingest.config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
+                patch("config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
                 patch(
                     "companion_v01.channels.qq.onebot.transport.requests.Session.request",
                     return_value=FakeResponse(status="failed", retcode=0),
@@ -520,7 +517,7 @@ class AttachmentIngestTests(unittest.TestCase):
             cached.write_bytes(b"too large")
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -536,8 +533,8 @@ class AttachmentIngestTests(unittest.TestCase):
                     return {"status": "ok", "retcode": 0, "data": {"path": str(cached)}}
 
             with (
-                patch("companion_v01.attachment_ingest.config.QQ_ATTACHMENT_MAX_BYTES", 4),
-                patch("companion_v01.attachment_ingest.config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
+                patch("config.QQ_ATTACHMENT_MAX_BYTES", 4),
+                patch("config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
                 patch("companion_v01.channels.qq.onebot.transport.requests.Session.request", return_value=FakeResponse()),
             ):
                 with self.assertRaisesRegex(AttachmentMaterializationError, "attachment_too_large"):
@@ -561,7 +558,7 @@ class AttachmentIngestTests(unittest.TestCase):
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
             fake_vision = FakeVisionService(store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -569,13 +566,13 @@ class AttachmentIngestTests(unittest.TestCase):
             )
 
             with (
-                patch("companion_v01.attachment_ingest.config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
+                patch("config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
                 patch.object(
                     service._onebot_transport,
                     "call",
                     return_value=types.SimpleNamespace(ok=True, data={"file": str(cached)}),
                 ) as post_mock,
-                patch("companion_v01.attachment_ingest.requests.Session") as session_mock,
+                patch("companion_v01.materials.ingest.downloads.requests.Session") as session_mock,
             ):
                 created = service.ingest_qq_attachments(
                     profile_user_id="master",
@@ -612,7 +609,7 @@ class AttachmentIngestTests(unittest.TestCase):
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
             fake_vision = FakeVisionService(store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -627,7 +624,7 @@ class AttachmentIngestTests(unittest.TestCase):
                     data={"base64": base64.b64encode(payload_bytes).decode("ascii")},
                 ),
             ) as post_mock:
-                with patch("companion_v01.attachment_ingest.requests.Session") as session_mock:
+                with patch("companion_v01.materials.ingest.downloads.requests.Session") as session_mock:
                     created = service.ingest_qq_attachments(
                         profile_user_id="master",
                         session_id="qq_pri_1",
@@ -655,12 +652,12 @@ class AttachmentIngestTests(unittest.TestCase):
             content = b"# Character card\nA complete readable local document.\n"
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments", store=store,
                 attachment_service=inbox, vision_service=None,
             )
             with (
-                patch("companion_v01.attachment_ingest.config.QQ_ONEBOT_CACHE_ROOTS", ""),
+                patch("config.QQ_ONEBOT_CACHE_ROOTS", ""),
                 patch.object(service._onebot_transport, "call", return_value=types.SimpleNamespace(
                     ok=True, data={"base64": base64.b64encode(content).decode("ascii")},
                 )) as onebot,
@@ -693,7 +690,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -728,7 +725,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -747,7 +744,7 @@ class AttachmentIngestTests(unittest.TestCase):
                         "data": {"base64": base64.b64encode(b"too large").decode("ascii")},
                     }
 
-            with patch("companion_v01.attachment_ingest.config.QQ_ATTACHMENT_MAX_BYTES", 4):
+            with patch("config.QQ_ATTACHMENT_MAX_BYTES", 4):
                 with patch("companion_v01.channels.qq.onebot.transport.requests.Session.request", return_value=FakeResponse()):
                     result = service._copy_from_onebot_cache(
                         item={"kind": "file", "origin_name": "rejected.bin"},
@@ -769,7 +766,7 @@ class AttachmentIngestTests(unittest.TestCase):
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
             fake_vision = FakeVisionService(store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -800,7 +797,7 @@ class AttachmentIngestTests(unittest.TestCase):
                     return {"status": "ok", "retcode": 0, "data": {"file": str(cached)}}
 
             with (
-                patch("companion_v01.attachment_ingest.config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
+                patch("config.QQ_ONEBOT_CACHE_ROOTS", str(cached.parent)),
                 patch("companion_v01.channels.qq.onebot.transport.requests.Session.request", return_value=FakeResponse()),
             ):
                 result = service.retry_attachment(
@@ -830,7 +827,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -899,7 +896,7 @@ class AttachmentIngestTests(unittest.TestCase):
             self.assertIn("私有来源定位", inspected["followup_context"])
 
             restarted_inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            restarted = AttachmentIngestService(
+            restarted = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=restarted_inbox,
@@ -953,7 +950,7 @@ class AttachmentIngestTests(unittest.TestCase):
 
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -982,9 +979,9 @@ class AttachmentIngestTests(unittest.TestCase):
                 return Result()
 
             with (
-                patch("companion_v01.attachment_ingest.shutil.which", return_value="ffprobe"),
+                patch("shutil.which", return_value="ffprobe"),
                 patch(
-                    "companion_v01.attachment_ingest.subprocess.run",
+                    "subprocess.run",
                     side_effect=fake_run,
                 ),
             ):
@@ -1019,7 +1016,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1107,7 +1104,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1178,7 +1175,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1215,7 +1212,7 @@ class AttachmentIngestTests(unittest.TestCase):
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
             vision = FakeVisionService(store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1229,7 +1226,7 @@ class AttachmentIngestTests(unittest.TestCase):
                     "call",
                     return_value=types.SimpleNamespace(ok=False, data={}),
                 ) as post_mock,
-                patch("companion_v01.attachment_ingest.requests.Session") as session_mock,
+                patch("companion_v01.materials.ingest.downloads.requests.Session") as session_mock,
             ):
                 created = service.ingest_qq_attachments(
                     profile_user_id="master",
@@ -1266,7 +1263,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1286,8 +1283,8 @@ class AttachmentIngestTests(unittest.TestCase):
                     "call",
                     return_value=types.SimpleNamespace(ok=False, data={}),
                 ) as post_mock,
-                patch("companion_v01.attachment_ingest.requests.Session", return_value=session),
-                patch("companion_v01.attachment_ingest.shutil.which", return_value=None),
+                patch("companion_v01.materials.ingest.downloads.requests.Session", return_value=session),
+                patch("shutil.which", return_value=None),
             ):
                 service.ingest_qq_attachments(
                     profile_user_id="master",
@@ -1321,7 +1318,7 @@ class AttachmentIngestTests(unittest.TestCase):
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
             vision = FakeVisionService(store)
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1347,7 +1344,7 @@ class AttachmentIngestTests(unittest.TestCase):
                     "companion_v01.channels.qq.onebot.transport.requests.Session.request",
                     return_value=FakeOneBotResponse(),
                 ),
-                patch("companion_v01.attachment_ingest.requests.Session", return_value=session),
+                patch("companion_v01.materials.ingest.downloads.requests.Session", return_value=session),
             ):
                 created = service.ingest_qq_attachments(
                     profile_user_id="master",
@@ -1386,7 +1383,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1394,7 +1391,7 @@ class AttachmentIngestTests(unittest.TestCase):
                 public_host_resolver=lambda *_args: ("93.184.216.34",),
             )
 
-            with patch("companion_v01.attachment_ingest.importlib.util.find_spec") as find_spec:
+            with patch("importlib.util.find_spec") as find_spec:
                 result = service.fetch_media_from_urls(
                     profile_user_id="master",
                     session_id="qq_pri_1",
@@ -1412,7 +1409,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1420,7 +1417,7 @@ class AttachmentIngestTests(unittest.TestCase):
                 public_host_resolver=lambda *_args: ("93.184.216.34",),
             )
 
-            with patch("companion_v01.attachment_ingest.importlib.util.find_spec") as find_spec:
+            with patch("importlib.util.find_spec") as find_spec:
                 descriptor = service._fetch_remote_media_descriptor(
                     url="https://unknown.example/media/clip.mp4?token=topsecret",
                 )
@@ -1438,7 +1435,7 @@ class AttachmentIngestTests(unittest.TestCase):
                 "media.example": ("93.184.216.34",),
                 "cdn.example": ("93.184.216.35",),
             }
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1458,7 +1455,7 @@ class AttachmentIngestTests(unittest.TestCase):
             session = FakeHttpSession([first, second])
             target = root / "attachments" / "download.mp4"
 
-            with patch("companion_v01.attachment_ingest.requests.Session", return_value=session):
+            with patch("companion_v01.materials.ingest.downloads.requests.Session", return_value=session):
                 service._download_to_path(
                     url="https://media.example/start",
                     target_path=target,
@@ -1499,7 +1496,7 @@ class AttachmentIngestTests(unittest.TestCase):
                 "media.example": ("93.184.216.34",),
                 "internal.example": ("10.0.0.8",),
             }
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1516,7 +1513,7 @@ class AttachmentIngestTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"existing")
 
-            with patch("companion_v01.attachment_ingest.requests.Session", return_value=session):
+            with patch("companion_v01.materials.ingest.downloads.requests.Session", return_value=session):
                 with self.assertRaisesRegex(AttachmentMaterializationError, "remote_url_private_address"):
                     service._download_to_path(
                         url="https://media.example/start",
@@ -1533,7 +1530,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1544,7 +1541,7 @@ class AttachmentIngestTests(unittest.TestCase):
 
             missing_session = FakeHttpSession([FakeStreamResponse(peer_ip="93.184.216.34", status_code=302)])
             with patch(
-                "companion_v01.attachment_ingest.requests.Session",
+                "companion_v01.materials.ingest.downloads.requests.Session",
                 return_value=missing_session,
             ):
                 with self.assertRaisesRegex(AttachmentMaterializationError, "remote_url_redirect_missing"):
@@ -1563,7 +1560,7 @@ class AttachmentIngestTests(unittest.TestCase):
             ]
             limit_session = FakeHttpSession(redirect_responses)
             with patch(
-                "companion_v01.attachment_ingest.requests.Session",
+                "companion_v01.materials.ingest.downloads.requests.Session",
                 return_value=limit_session,
             ):
                 with self.assertRaisesRegex(AttachmentMaterializationError, "remote_url_redirect_limit"):
@@ -1582,7 +1579,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1609,7 +1606,7 @@ class AttachmentIngestTests(unittest.TestCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(b"existing")
                     session = FakeHttpSession([response])
-                    with patch("companion_v01.attachment_ingest.requests.Session", return_value=session):
+                    with patch("companion_v01.materials.ingest.downloads.requests.Session", return_value=session):
                         with self.assertRaisesRegex(AttachmentMaterializationError, "attachment_too_large"):
                             service._download_to_path(
                                 url="https://media.example/file.mp4",
@@ -1624,7 +1621,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1654,9 +1651,9 @@ class AttachmentIngestTests(unittest.TestCase):
             cookiefile = root / "bilibili-cookies.txt"
             cookiefile.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
             with patch.dict(sys.modules, {"yt_dlp": fake_module}):
-                with patch("companion_v01.attachment_ingest.config.REMOTE_MEDIA_YTDLP_COOKIEFILE", str(cookiefile)):
+                with patch("config.REMOTE_MEDIA_YTDLP_COOKIEFILE", str(cookiefile)):
                     with patch(
-                        "companion_v01.attachment_ingest.config.REMOTE_MEDIA_YTDLP_REFERER", "https://www.bilibili.com/"
+                        "config.REMOTE_MEDIA_YTDLP_REFERER", "https://www.bilibili.com/"
                     ):
                         with patch.object(
                             service, "_locate_downloaded_remote_media_file", return_value=downloaded_target
@@ -1697,7 +1694,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1717,7 +1714,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1777,7 +1774,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1813,7 +1810,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1837,7 +1834,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,
@@ -1852,7 +1849,7 @@ class AttachmentIngestTests(unittest.TestCase):
             )
 
             with patch(
-                "companion_v01.attachment_ingest.config.REMOTE_MEDIA_YTDLP_COOKIEFILE",
+                "config.REMOTE_MEDIA_YTDLP_COOKIEFILE",
                 str(cookiefile),
             ):
                 with self.assertRaisesRegex(
@@ -1866,7 +1863,7 @@ class AttachmentIngestTests(unittest.TestCase):
             root = Path(temp_dir)
             store = MemoryStore(root / "db")
             inbox = AttachmentInboxService(store=store, base_dir=root / "attachments")
-            service = AttachmentIngestService(
+            service = QQAttachmentIngestService(
                 base_dir=root / "attachments",
                 store=store,
                 attachment_service=inbox,

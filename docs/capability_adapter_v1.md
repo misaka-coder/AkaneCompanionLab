@@ -1,5 +1,7 @@
 # Capability Adapter v1 — 统一能力扩展抽象
 
+> 本篇保留 2026-06-16 的设计决议、阶段范围与当时实施记录；背景、协议草图、完成声称及“下一步”均按该时点理解。`uncommitted` 是原阶段记录，不描述当前工作区。现行配置与授权从 [capabilities 开发地图](../companion_v01/capabilities/README.md)进入，连接生命周期看 [MCP 地图](../companion_v01/mcp/README.md)，模型工具协议和展示看 [tools 地图](../companion_v01/tools/README.md)，语音选择与失败策略看 [voice 地图](../companion_v01/voice/README.md)。通用 CapCore/adapter 由独立依赖提供，正文旧路径和原方案不作为当前接口契约。
+
 Updated: 2026-06-16
 Status: M1-M5 implemented (uncommitted)
 
@@ -7,8 +9,8 @@ Status: M1-M5 implemented (uncommitted)
 
 项目已经有两份设计文档把"能力管理"的方向定下来：
 
-- `docs/capability_registry_v1.md`：轻提示 / 重指令双层 prompt 模型
-- `docs/local_capability_workflow_registry_v1.md`：声明式 provider config + 工作流脚手架（Phase 1 → Phase 6C 已落）
+- [CapabilityRegistry V1 历史设计](archive/capability_selection/capability_registry_v1.md)：原轻提示 / 重指令双层 prompt 提案；当前选择、展示与执行分离见[工具机制](../companion_v01/tools/docs/exposure.md)。
+- [Local Capability & Workflow Registry 阶段记录](archive/local_capabilities_20260606/local_capability_workflow_registry_v1.md)：声明式 provider config + 工作流脚手架（原时点记录为 Phase 1 → Phase 6C 已落）
 
 工程上也已经具备：
 
@@ -347,4 +349,4 @@ capability output `delivery: generated_file` 或 `workspace_attachment` 自动�
 
 ---
 
-**下一步**：按 `docs/capability_adapter_v1_m2_ticket.md` 执行 M2（MCP 闭环），优先复用现有 `McpStdioToolCaller`，把通用 MCP discovered tools 接入 Adapter v1 的 prompt/tool/approval 路径。
+**原稿阶段安排（2026-06-16）**：当时按 [M2 实施资料](capability_adapter_v1_m2_ticket.md)推进 MCP 闭环，优先复用 `McpStdioToolCaller`，把 discovered tools 接入 Adapter v1 的 prompt/tool/approval 路径。此处保留设计推进顺序，阶段完成声称见 §8；当前开发从篇首模块地图进入。

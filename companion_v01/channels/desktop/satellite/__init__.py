@@ -1,0 +1,1 @@
+"""Desktop satellite implementations."""

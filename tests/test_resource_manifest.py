@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.resource_manifest import ResourceManifest
+from charpack_core.resource_manifest import ResourceManifest
 
 
 def write_bytes(path: Path, content: bytes = b"stub") -> None:

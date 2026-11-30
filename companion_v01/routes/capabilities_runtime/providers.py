@@ -5,12 +5,14 @@ import time
 from typing import Mapping
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from ...local_capability_config import (
+from companion_v01.capabilities.configuration.providers import (
     check_provider_health,
-    inspect_gpt_sovits_voice_model_folder,
     list_provider_configs,
-    list_voice_profile_configs,
     save_provider_config,
+)
+from companion_v01.capabilities.configuration.voice_profiles import (
+    inspect_gpt_sovits_voice_model_folder,
+    list_voice_profile_configs,
     save_voice_profile_config,
 )
 from .context import CapabilityRouteContext

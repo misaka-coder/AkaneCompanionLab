@@ -7,22 +7,37 @@ import json
 import unittest
 from unittest.mock import patch
 
-from companion_v01 import tool_orchestration_engine as orchestration
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.capability_registry import CapabilityDisclosure, ExecutorBroker
-from companion_v01.engine_services.tool_rounds import (
-    build_mcp_adapter_tool_handlers,
-    restrict_capability_selection,
-)
-from companion_v01.native_tool_schema import build_openai_native_tool_specs, native_tool_model_name_map
-from companion_v01.tool_handlers.mcp_management import InvokeMcpToolHandler
-from companion_v01.tool_invocation import (
-    NATIVE_OPENAI, NATIVE_TOOL_CALL_FIELD, TOOL_CAPABILITY_SELECTION_FIELD,
-    TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD,
-)
-from companion_v01.tool_runtime import TOOL_SPEC_BY_TYPE
-from tests.test_capability_adapter_mcp_orchestration import build_engine, context, write_profile_config
 
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.tools.exposure.models import CapabilityDisclosure
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.tools.exposure.providers import build_mcp_adapter_tool_handlers
+from companion_v01.tools.exposure.resolution import restrict_capability_selection
+from companion_v01.tools.protocol.schema import (
+    build_openai_native_tool_specs,
+    native_tool_model_name_map,
+)
+from companion_v01.tools.handlers.mcp_management import InvokeMcpToolHandler
+from companion_v01.tools.protocol.invocation import (
+    NATIVE_OPENAI,
+    NATIVE_TOOL_CALL_FIELD,
+    TOOL_CAPABILITY_SELECTION_FIELD,
+    TOOL_INVOCATION_ID_FIELD,
+    TOOL_SOURCE_FIELD,
+)
+from companion_v01.tools.definitions.builtins import TOOL_SPEC_BY_TYPE
+from tests.test_capability_adapter_mcp_orchestration import (
+    build_engine,
+    context,
+    write_profile_config,
+)
+
+
+
+from companion_v01.tools.execution.dispatch import execute_tool_call as _orchestration_execute_tool_call
+from companion_v01.tools.execution.preparation import (
+    validate_tool_call as _orchestration_validate_tool_call,
+)
 
 class RestrictedCapabilitySelectionTests(unittest.TestCase):
     def setUp(self):
@@ -61,7 +76,7 @@ class RestrictedCapabilitySelectionTests(unittest.TestCase):
         return calls[0]
 
     def execute(self, call):
-        return orchestration.execute_tool_call(
+        return _orchestration_execute_tool_call(
             self.engine, tool_call=call, profile_user_id="alice", session_id="s1",
             visual_payload={}, now_ts=1, client_context=context(),
         )
@@ -112,6 +127,10 @@ class RestrictedCapabilitySelectionTests(unittest.TestCase):
 
     def test_router_preserves_denial_as_paired_tool_result(self):
         child = restrict_capability_selection(self.parent, allowed_tool_names=("invoke_mcp",))
+        # Compatibility entry is on demand by default now. This case tests its
+        # native routing denial, not whether the shared baseline declares it.
+        from companion_v01.tools.exposure.projection import apply_exposure_modes
+        child = apply_exposure_modes(child, {"invoke_mcp": "resident"})
         call = self.prepare(child, "invoke_mcp", server_id="demo", tool_name="echo", arguments={"text": "hello"})
         self.assertEqual(call["type"], "invoke_mcp")
         self.assertNotIn("mcp.demo.echo", call[TOOL_CAPABILITY_SELECTION_FIELD].resolved_handlers)
@@ -146,7 +165,7 @@ class RestrictedCapabilitySelectionTests(unittest.TestCase):
         self.assertIn("mcp.demo.echo", routed.resolved_handlers)
         self.assertNotIn("mcp.demo.echo", routed.schema_tool_names)
         self.assertEqual(routed.execution_allowlist, child.execution_allowlist)
-        validation = orchestration.validate_legacy_tool_call(
+        validation = _orchestration_validate_tool_call(
             self.engine, call, client_context=context(), profile_user_id="alice", session_id="s1")
         self.assertTrue(validation.ok, validation.message)
         self.assertEqual(routed.resolved_handlers["mcp.demo.echo"].availability_error(), "")
@@ -188,14 +207,14 @@ class RestrictedCapabilitySelectionTests(unittest.TestCase):
         dispatch.assert_called_once()
 
     def test_task_broker_ledgers_are_separate_but_permission_owner_is_parent(self):
-        from companion_v01.tool_handlers.core import TaskExecutionScope
+        from companion_v01.tools.contracts import TaskExecutionScope
         child = restrict_capability_selection(self.parent, allowed_tool_names=("web_search",))
         call = self.prepare(child, "web_search", query="hello")
         self.engine.executor_broker = ExecutorBroker(None)
         handler = self.engine.tool_handlers["web_search"]
         with patch.object(handler, "execute", wraps=handler.execute) as dispatch:
             for task in ("child-a", "child-b", "child-a"):
-                orchestration.execute_tool_call(
+                _orchestration_execute_tool_call(
                     self.engine, tool_call=call, profile_user_id="alice", session_id="parent",
                     visual_payload={}, now_ts=1, client_context=context(),
                     request_context={"_task_execution_scope": TaskExecutionScope(str(self.root), task)},

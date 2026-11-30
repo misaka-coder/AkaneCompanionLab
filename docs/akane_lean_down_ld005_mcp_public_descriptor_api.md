@@ -3,6 +3,8 @@
 Status: implemented
 Date: 2026-07-09
 
+Current Host and transport implementation paths are listed in [MCP development map](../companion_v01/mcp/README.md). The decision and verification below remain a historical record.
+
 ## Decision
 
 Akane no longer calls private descriptor or capability-id methods on

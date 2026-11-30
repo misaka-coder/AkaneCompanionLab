@@ -14,6 +14,7 @@ from channelcore_onebot import (
 
 from companion_v01.channels.qq.constants import QQ_INLINE_FILE_MAX_BYTES, QQ_INLINE_IMAGE_MAX_BYTES
 from companion_v01.channels.qq.context import QQMessageContext
+from companion_v01.channels.qq.onebot.transport import StagedOneBotFile
 from companion_v01.channels.qq.validation import _safe_qq_file_name
 
 
@@ -68,6 +69,8 @@ class QQMediaDelivery:
                 result["transport"] = transport
                 return result
             last_result = result
+            if not _media_fallback_allowed(result):
+                break
         result = last_result or self.gateway._onebot_transport.call("unknown", {}).as_dict()
         result["inline_fallback_skipped"] = inline_fallback_skipped
         return result
@@ -114,6 +117,8 @@ class QQMediaDelivery:
                 result["transport"] = transport
                 return result
             last_result = result
+            if not _media_fallback_allowed(result):
+                return result
 
         staged = self.gateway._onebot_transport.stage_file(
             path_obj,
@@ -134,6 +139,10 @@ class QQMediaDelivery:
                 result["transport"] = "stream_upload"
                 return result
             last_result = streamed_result
+            if not _media_fallback_allowed(streamed_result):
+                return streamed_result
+        elif not staged.media_fallback_allowed or staged.status != "failed":
+            return _staging_result(staged)
 
         try:
             if path_obj.stat().st_size <= QQ_INLINE_FILE_MAX_BYTES:
@@ -207,6 +216,9 @@ class QQMediaDelivery:
                     direct_result["display_name"] = safe_name
                 return direct_result
 
+            if not _media_fallback_allowed(direct_result):
+                return direct_result
+
         staged = self.gateway._onebot_transport.stage_file(path_obj, filename=safe_name)
         if staged.ok:
             try:
@@ -225,6 +237,10 @@ class QQMediaDelivery:
                     staged_result["display_name"] = safe_name
                 return staged_result
             direct_result = staged_result
+            if not _media_fallback_allowed(staged_result):
+                return staged_result
+        elif not staged.media_fallback_allowed or staged.status != "failed":
+            return _staging_result(staged)
 
         try:
             if path_obj.stat().st_size <= QQ_INLINE_FILE_MAX_BYTES:
@@ -252,3 +268,26 @@ class QQMediaDelivery:
         if self.gateway._channel_config is None:
             return str(path)
         return self.gateway._channel_config.project_local_file(path)
+
+
+def _media_fallback_allowed(result: dict[str, Any]) -> bool:
+    """Only a verified pre-send file rejection can justify another representation."""
+    data = result.get("data")
+    return (
+        not result.get("ok")
+        and result.get("status") == "failed"
+        and isinstance(data, dict)
+        and data.get("media_fallback_allowed") is True
+    )
+
+
+def _staging_result(staged: StagedOneBotFile) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "status": staged.status,
+        "code": staged.code,
+        "action": "upload_file_stream",
+        "data": {},
+        "public_reason": staged.public_reason,
+        "staging_reason": staged.code,
+    }

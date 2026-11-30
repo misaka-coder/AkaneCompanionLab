@@ -26,6 +26,8 @@ class ContractTests(unittest.TestCase):
             await client.synthesize("こんにちは。", profile=profile, caption="親しい相手に自然に優しく話す。")
             await client.synthesize("こんにちは。", profile=profile)
             self.assertEqual(requests[0]["voice"], "cecilia")
+            self.assertEqual(requests[0]["irodori"]["num_steps"], 20)
+            self.assertEqual(requests[1]["irodori"]["num_steps"], 20)
             self.assertEqual(requests[0]["irodori"]["caption"], "親しい相手に自然に優しく話す。")
             self.assertEqual(requests[0]["irodori"]["cfg_scale_caption"], 2.0)
             self.assertNotIn("caption", requests[1]["irodori"])

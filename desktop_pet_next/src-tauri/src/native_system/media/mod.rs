@@ -1,5 +1,6 @@
 pub(crate) mod actions;
 pub(crate) mod commands;
+pub(crate) mod cover;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod models;

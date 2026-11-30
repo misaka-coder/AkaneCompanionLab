@@ -10,6 +10,7 @@ mod control_lease;
 mod desktop_capture;
 mod desktop_connection;
 mod device_control;
+mod device_operation_ledger;
 mod device_preferences;
 mod local_files;
 mod local_qq_setup;
@@ -37,12 +38,21 @@ fn main() {
                     api.prevent_close();
                     let _ = pet_windows::lifecycle::close_pet_app(window.app_handle().clone());
                 }
+            } else if window.label() == "workbench" {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                ) {
+                    pet_windows::lifecycle::release_pet_dock_if_needed(window.app_handle());
+                }
             }
         })
         .setup(startup::setup)
         .invoke_handler(tauri::generate_handler![
             personal_browser::configure_personal_browser,
             personal_browser::get_personal_browser_status,
+            personal_browser::check_personal_browser_connection,
+            personal_browser::disconnect_personal_browser,
             computer_use::stop_computer_use,
             computer_use::get_computer_use_status,
             computer_use::get_computer_use_targets,
@@ -64,6 +74,7 @@ fn main() {
             backend::plugin_picker::pick_local_plugin_path,
             pet_state::persistence::activate_character_pack,
             native_system::media::commands::get_current_system_media,
+            native_system::media::commands::get_system_media_cover,
             native_system::media::commands::control_system_media,
             audio_assets::prepare::prepare_audio_asset,
             character_packs::catalog::list_character_packs,
@@ -89,11 +100,14 @@ fn main() {
             pet_windows::geometry::move_window_by,
             pet_windows::lifecycle::close_window,
             pet_windows::lifecycle::close_pet_app,
+            pet_windows::lifecycle::get_pet_dock_state,
+            pet_windows::lifecycle::set_pet_docked,
             pet_windows::lifecycle::quit_akane,
             pet_windows::secondary::open_settings_window,
             pet_windows::panel::open_panel_window,
             pet_windows::gomoku::open_gomoku_window,
             pet_windows::secondary::open_workspace_window,
+            pet_windows::secondary::open_workbench_window,
             pet_windows::secondary::open_shop_window,
             scene_window::open_scene_window,
             scene_window::claim_scene_playback,
@@ -101,6 +115,7 @@ fn main() {
             scene_window::release_scene_playback,
             scene_window::scene_playback_active,
             pet_windows::secondary::open_workshop_window,
+            pet_windows::mesh_trial::open_mesh_trial_window,
             pet_windows::geometry::get_window_geometry,
             character_packs::authoring::save_character_pack,
             character_packs::voice::set_character_voice_profile,

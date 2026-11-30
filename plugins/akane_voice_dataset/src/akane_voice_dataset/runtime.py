@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 
-from companion_v01.plugin_subprocess import PluginProcessRunner
+from akane_plugin.processes import PluginProcessRunner
 from .options import DatasetError, MAX_DURATION, MAX_PCM_BYTES, Options
 
 

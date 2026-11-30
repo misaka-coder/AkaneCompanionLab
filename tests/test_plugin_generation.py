@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import tempfile
 import textwrap
@@ -9,11 +10,17 @@ import time
 import unittest
 from pathlib import Path
 
-from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, InvocationContext, build_tool_spec
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.plugin_api import (
+from capcore import (
+    CapabilityDescriptor,
+    CapabilityIOSlot,
+    CapabilityResult,
+    InvocationContext,
+    build_tool_spec,
+)
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from akane_plugin import (
     BEFORE_OUTBOUND_PLAN_HOOK,
     BEFORE_TOOL_CALL_HOOK,
     NotificationIntent,
@@ -28,12 +35,10 @@ from companion_v01.plugin_api import (
     PluginToolCallSnapshot,
     PluginToolResultSnapshot,
 )
-from companion_v01.plugin_generation import (
-    PLUGIN_GENERATION_PROTOCOL,
-    PluginGenerationError,
-    PluginGenerationProcess,
-)
-from companion_v01.plugin_generation_codec import (
+from companion_v01.plugins.process.transport import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.plugins.process.contracts import PluginGenerationError
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.process.codec import (
     PluginGenerationCodecError,
     capability_descriptor_from_wire,
     capability_descriptor_to_wire,
@@ -55,11 +60,11 @@ from companion_v01.plugin_generation_codec import (
     qq_command_dispatch_from_wire,
     qq_command_dispatch_to_wire,
 )
-from companion_v01.plugin_hooks import PluginHookDispatchResult
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_qq_commands import _PluginCommandRegistration
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.skill_runtime import SkillRegistry
+from companion_v01.plugins.contributions.hooks import PluginHookDispatchResult
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.contributions.qq_commands import _PluginCommandRegistration
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.skills.registry import SkillRegistry
 from companion_v01.store import MemoryStore
 
 
@@ -87,7 +92,7 @@ def _generation_hook_envelope(
             channel="qq_text",
             action="send_message",
             conversation_kind="group",
-            target_id="427674145",
+            target_id="800020002",
             segment_types=("text",),
             text="你好",
             reply_to_message_id="message-1",
@@ -154,7 +159,7 @@ def _write_capability_plugin_site(root: Path, *, typed_schema: bool = False, inv
             CapabilityResult,
             HealthStatus,
         )
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION,
             CAPABILITY_PROMPT_INVOKE_PERMISSION,
             MANAGED_ARTIFACT_WRITE_PERMISSION,
@@ -196,7 +201,7 @@ def _write_capability_plugin_site(root: Path, *, typed_schema: bool = False, inv
                 return (
                     CapabilityDescriptor(
                         id=CAPABILITY_ID,
-                        display_name="Generation echo",
+                        display_name="Generation echo · 回声",
                         short_hint="Echo public JSON values after an optional delay.",
                         visible_in=("diagnostics",),
                         prompt_exposed=True,
@@ -375,7 +380,7 @@ def _write_notification_job_plugin_site(root: Path) -> Path:
     dist_info.mkdir(parents=True)
     source = textwrap.dedent(
         """
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION,
             BACKGROUND_JOB_PERMISSION,
             NOTIFICATION_SEND_PERMISSION,
@@ -452,7 +457,7 @@ def _write_background_lifecycle_plugin_site(
         f"""
         import asyncio
 
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION,
             BACKGROUND_JOB_PERMISSION,
             PluginManifest,
@@ -518,7 +523,7 @@ def _write_hook_plugin_site(root: Path) -> Path:
         """
         import asyncio
 
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION,
             BEFORE_OUTBOUND_PLAN_HOOK,
             BEFORE_TOOL_CALL_HOOK,
@@ -582,7 +587,7 @@ def _write_qq_command_plugin_site(root: Path) -> Path:
         """
         import asyncio
 
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION,
             PLUGIN_QQ_COMMAND_PERMISSION,
             PluginManifest,
@@ -660,7 +665,7 @@ def _write_prompt_plugin_site(root: Path) -> Path:
     dist_info.mkdir(parents=True)
     source = textwrap.dedent(
         """
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION,
             SYSTEM_PROMPT_CONTRIBUTION_PERMISSION,
             PluginManifest,
@@ -712,7 +717,7 @@ def _write_skill_plugin_site(root: Path) -> tuple[Path, Path]:
         """
         from pathlib import Path
 
-        from companion_v01.plugin_api import (
+        from akane_plugin import (
             AKANE_PLUGIN_API_VERSION,
             SKILL_CONTRIBUTION_PERMISSION,
             PluginManifest,
@@ -741,7 +746,7 @@ def _write_skill_plugin_site(root: Path) -> tuple[Path, Path]:
         "name: sample-generation-skill\n"
         "description: A frozen workflow supplied by one plugin generation.\n"
         "metadata:\n"
-        "  required_tools: [exec_run]\n"
+        "  required_tools: [run_command]\n"
         "---\n"
         "Follow the generation-specific workflow.\n",
         encoding="utf-8",
@@ -765,7 +770,7 @@ def _write_skill_plugin_site(root: Path) -> tuple[Path, Path]:
 def _descriptor() -> CapabilityDescriptor:
     return CapabilityDescriptor(
         id="test.generation.echo.v1",
-        display_name="Generation echo",
+        display_name="Generation echo · 回声",
         short_hint="Echo one value.",
         visible_in=("diagnostics",),
         prompt_exposed=True,
@@ -831,7 +836,7 @@ class PluginGenerationCodecTests(unittest.TestCase):
                     channel="qq_text",
                     action="send_message",
                     conversation_kind="group",
-                    target_id="427674145",
+                    target_id="800020002",
                     segment_types=("text",),
                     status="delivered",
                     duration_ms=8.25,
@@ -956,7 +961,10 @@ class PluginGenerationProcessTests(unittest.TestCase):
                     descriptor = generation.capability_descriptors[capability_id]
                     spec = build_tool_spec(descriptor)
                     native = build_openai_native_tool_from_spec(spec)
-                    self.assertEqual(native["function"]["parameters"], descriptor.input_schema)
+                    parameters = copy.deepcopy(native["function"]["parameters"])
+                    self.assertEqual(parameters["properties"].pop("background")["type"], "boolean")
+                    self.assertNotIn("background", descriptor.input_schema["properties"])
+                    self.assertEqual(parameters, descriptor.input_schema)
                     self.assertEqual(spec.output_schema, descriptor.output_schema)
                     self.assertEqual(native["function"]["parameters"]["properties"]["rows"]["items"], {"$ref": "#/$defs/cell"})
                     descriptor.input_schema["$defs"]["cell"]["properties"]["count"]["minimum"] = 0
@@ -1105,7 +1113,7 @@ class PluginGenerationProcessTests(unittest.TestCase):
                     contributed_roots_provider=generation.skill_roots,
                 )
                 catalog = registry.prompt_catalog(
-                    available_tool_names={"exec_run", "load_skill"}
+                    available_tool_names={"run_command", "load_skill"}
                 )
                 self.assertIn("sample-generation-skill", catalog)
                 self.assertNotIn("Follow the generation-specific workflow", catalog)

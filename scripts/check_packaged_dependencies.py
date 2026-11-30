@@ -68,6 +68,8 @@ PACKAGES: tuple[PackageSpec, ...] = (
             "MemorySystem.import_completed_turn",
             "MemorySystem.get_turn",
             "MemorySystem.get_turn_entries",
+            "MemorySystem.resolve_human_input",
+            "MemorySystem.fork_before_input",
         ),
     ),
     PackageSpec(

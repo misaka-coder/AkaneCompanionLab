@@ -268,9 +268,9 @@ def create_backups(source_db: Path, memcore_db: Path, backup_dir: Path) -> dict[
 
 def build_timeline_facade(memcore_db: Path, *, enable_compaction: bool = False) -> TimelineFacade:
     import config
-    from companion_v01.embedding_provider import HashedEmbeddingProvider
-    from companion_v01.llm_runtime import LLMRuntime
-    from companion_v01.memcore_integration.manager import MemcoreManager
+    from companion_v01.embeddings.providers.hashed import HashedEmbeddingProvider
+    from companion_v01.model_runtime.runtime import LLMRuntime
+    from companion_v01.memcore_integration.runtime import MemcoreManager
 
     llm: Any = _UnavailableMigrationLLM()
     if enable_compaction:

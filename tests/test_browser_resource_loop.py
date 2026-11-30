@@ -7,11 +7,11 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from companion_v01.browser_page_runtime import ManagedBrowserPageRunner
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.local_capability_config import save_capability_approval_modes
-from companion_v01.tool_handlers.execution import ExecRunToolHandler, ExecStatusToolHandler
-from companion_v01.tool_handlers.web_browser import BrowserPageToolHandler
+from companion_v01.browser.managed.runner import ManagedBrowserPageRunner
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
+from companion_v01.tools.handlers.execution import ExecRunToolHandler, ExecStatusToolHandler
+from companion_v01.tools.handlers.web_browser import BrowserPageToolHandler
 from tests.test_execution_resources import _Harness, _context, _python_command
 
 
@@ -55,13 +55,13 @@ class BrowserResourceLoopTests(unittest.TestCase):
                 save_capability_approval_modes(base_dir=directory, profile_user_id="alice", modes={"ops":"trusted_auto_allow"})
                 execute = ExecRunToolHandler(execution_provider=provider, config_base_dir=directory, resource_bridge=harness.bridge)
                 command = _python_command("from pathlib import Path; Path('out.txt').write_bytes(Path('in.txt').read_bytes().upper())")
-                call = execute.normalize_call({"type":"exec_run", "command":command, "initial_wait_seconds":5,
+                call = execute.normalize_call({"type":"run_command", "command":command, "initial_wait_seconds":5,
                     "input_resources":[{"handle":download.attachment_handle,"as":"in.txt"}], "output_globs":["out.txt"]})
                 result = execute.execute(call=call, context=context)
                 state = result.state_updates["capability_execution"]
                 if state["status"] == "running":
                     status = ExecStatusToolHandler(execution_provider=provider, resource_bridge=harness.bridge)
-                    result = status.execute(call={"type":"exec_status", "run_id":state["run_id"], "wait_seconds":10}, context=context)
+                    result = status.execute(call={"type":"read_task_output", "run_id":state["run_id"], "wait_seconds":10}, context=context)
                     state = result.state_updates["capability_execution"]
                 self.assertEqual(state["status"], "completed", result.followup_context)
                 handle = state["generated_resources"][0]["handle"]

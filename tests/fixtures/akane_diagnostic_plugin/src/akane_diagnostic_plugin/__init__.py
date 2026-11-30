@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from capcore_adapter_python import PythonCapabilityAdapter, PythonCapabilitySpec
 
-from companion_v01.plugin_api import (
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     DIAGNOSTICS_INVOKE_PERMISSION,
     PluginManifest,

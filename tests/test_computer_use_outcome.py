@@ -6,12 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from companion_v01.computer_use.contracts import COMPUTER_USE_TOOL_SPEC
-from companion_v01.computer_use.dispatch import dispatch
+from companion_v01.execution.desktop.dispatch import dispatch
 from companion_v01.computer_use.outcome import complete_outcome
-from companion_v01.executor_broker import BrokerExecutionResult
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_orchestration_engine import _execute_satellite_with_broker
-from companion_v01.computer_use.media import sanitize_device_result
+from companion_v01.execution.broker.contracts import BrokerExecutionResult
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.execution.desktop import _execute_satellite_with_broker
+from companion_v01.execution.desktop.media import sanitize_device_result
 from tests.test_computer_use import ComputerUseTests
 
 
@@ -48,7 +48,7 @@ class ComputerUseOutcomeTests(unittest.TestCase):
             return BrokerExecutionResult(status="execution_unknown", reason="executor_result_timeout")
         invocation = ToolInvocation(id="effect", name="computer_use", arguments={"action": "run_actions"},
                                     execution_receipt={"lease_epoch": "epoch"})
-        with patch("companion_v01.capcore_runtime.approval_policy_for_capability",
+        with patch('companion_v01.capabilities.authorization.permissions.approval_policy_for_capability',
                    return_value=SimpleNamespace(default_mode="trusted_auto_allow")):
             result, stopped = dispatch(SimpleNamespace(), broker=SimpleNamespace(execute=execute),
                 spec=COMPUTER_USE_TOOL_SPEC, invocation=invocation, profile_user_id="p", session_id="s",
@@ -87,7 +87,7 @@ class ComputerUseOutcomeTests(unittest.TestCase):
         invocation = ToolInvocation(id="stale-input", name="computer_use",
             arguments={"action":"click", "context_ref":"ctx-old", "x":1, "y":1},
             execution_receipt={"lease_epoch":"epoch"})
-        with patch("companion_v01.capcore_runtime.approval_policy_for_capability",
+        with patch('companion_v01.capabilities.authorization.permissions.approval_policy_for_capability',
                    return_value=SimpleNamespace(default_mode="trusted_auto_allow")):
             result, envelope = _execute_satellite_with_broker(engine, spec=COMPUTER_USE_TOOL_SPEC,
                 invocation=invocation, profile_user_id="p", session_id="s",

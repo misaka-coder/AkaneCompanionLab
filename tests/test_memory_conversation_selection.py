@@ -7,17 +7,14 @@ import unittest
 from unittest.mock import patch
 
 import config
-from companion_v01.memory_read_policy import MemoryReadPolicy
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.memcore_integration.timeline import MemcoreTimelineToolService
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.retrieval_engine import execute_retrieve_memory_tool
+from companion_v01.memcore_integration.retrieval.access import MemoryReadPolicy
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.memcore_integration.retrieval.navigation import MemcoreTimelineToolService
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.tools.handlers.memory_results import execute_retrieve_memory_tool
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.memory import (
-    BrowseMemoryToolHandler, ListMemoryConversationsToolHandler,
-    OpenMemoryToolHandler, ReadMemoryTimelineToolHandler,
-)
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.memory import BrowseMemoryToolHandler, ListMemoryConversationsToolHandler, OpenMemoryToolHandler, ReadMemoryTimelineToolHandler
 
 
 class _Embedding:
@@ -35,7 +32,7 @@ class MemoryConversationSelectionTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         root = Path(self.temporary.name)
         self.store = MemoryStore(root)
-        self.authority = PluginConversationReferenceAuthority(root / "refs.key", instance_id="bot-a")
+        self.authority = ConversationReferenceAuthority(root / "refs.key", instance_id="bot-a")
         self.cross_enabled = True
         self.policy = MemoryReadPolicy(
             store=self.store, bot_id="bot-a", master_qq="12345",

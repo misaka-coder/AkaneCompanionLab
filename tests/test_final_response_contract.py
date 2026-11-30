@@ -1,23 +1,41 @@
 """Behavior contracts across final-response preparation and transports."""
 
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import unittest
 import json
+from functools import wraps
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import config
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.model_request_control import ModelRequestCancelled
-from companion_v01.tool_invocation import NATIVE_TOOL_CALLS_FIELD
+from companion_v01.model_runtime.contracts import ChatJSONResult, ChatJSONStreamResult
+from companion_v01.model_runtime.failures import ModelFailure
+from companion_v01.model_runtime.requests.cancellation import ModelRequestCancelled
+from companion_v01.tools.protocol.invocation import NATIVE_TOOL_CALLS_FIELD
 
 
 def build_engine(llm, *, context=None):
+    original_stream = getattr(llm, "stream_chat_json", None)
+    def stream_result(**kwargs):
+        result = yield from original_stream(**kwargs)
+        if isinstance(result, ChatJSONStreamResult):
+            return result
+        # This suite's scripted completion and stream bodies share data, but
+        # each public transport must return its real result contract.
+        return ChatJSONStreamResult(parsed=result.parsed, raw_text=result.raw_text,
+            elapsed_ms=0, error=result.error, latest_emotion="", latest_speech="",
+            failure=result.failure, fallback_used=result.fallback_used,
+            metadata_status=result.metadata_status, metadata_present=result.metadata_present,
+            finish_reason=result.finish_reason, native_finish_reason=result.native_finish_reason)
+    if callable(original_stream):
+        llm.stream_chat_json = wraps(original_stream)(stream_result)
     engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
     engine.llm = llm
-    engine._prepare_final_response_context = lambda **_kwargs: (
+    engine._prepare_generation_context = lambda **_kwargs: (
         context
         or {
             "system_prompt": "stable system",
@@ -30,10 +48,10 @@ def build_engine(llm, *, context=None):
     )
     engine._build_memcore_request_observer = lambda **_kwargs: None
     engine._resolve_turn_speaker_identity = lambda *_args: {"assistant_name": "Akane"}
-    engine._normalize_final_output = lambda *, result, **_kwargs: dict(result or {})
+    engine._normalize_model_output = lambda *, result, **_kwargs: dict(result or {})
     engine._attach_memory_annotation_truth = lambda *_args, **_kwargs: None
     engine._attach_tool_execution_receipts = lambda *_args: None
-    engine._final_response_max_attempts = lambda _context: 1
+    engine._generation_max_attempts = lambda: 1
     return engine
 
 
@@ -43,8 +61,6 @@ def generation_args():
         "profile_user_id": "owner",
         "user_message": "current input",
         "recent_raw": [],
-        "recent_episodic_summaries": [],
-        "recent_semantic_summaries": [],
         "confirmed_snippets": [],
         "now_ts": 0,
     }
@@ -70,7 +86,7 @@ class FinalResponseCancellationTests(unittest.TestCase):
                         self.text_calls = 0
 
                     def call_chat_json_result(self, **_kwargs):
-                        return SimpleNamespace(parsed={}, raw_text='{"speech":', fallback_used=True)
+                        return ChatJSONResult(parsed={}, raw_text='{"speech":', fallback_used=True)
 
                     def stream_chat_json(self, **kwargs):
                         yield from ()
@@ -87,9 +103,17 @@ class FinalResponseCancellationTests(unittest.TestCase):
                 engine = build_engine(llm)
                 with self.assertRaises(ModelRequestCancelled):
                     if mode == "stream":
-                        drain(engine._stream_final_response(**generation_args()))
+                        drain(engine._stream_model_response(
+                            inputs=ContextRequest(
+                                **generation_args(),
+                            ),
+                        ))
                     else:
-                        engine._build_final_response(**generation_args())
+                        engine._generate_model_response(
+                            inputs=ContextRequest(
+                                **generation_args(),
+                            ),
+                        )
                 self.assertEqual(llm.text_calls, 1)
                 self.assertNotIn("chat_final_service_failures", llm.metrics)
                 self.assertNotIn("chat_final_plain_text_recoveries", llm.metrics)
@@ -108,32 +132,39 @@ class FinalResponsePreparationTests(unittest.TestCase):
                             class LLM:
                                 def call_chat_json_result(self, **kwargs):
                                     requests.append(kwargs)
-                                    return SimpleNamespace(parsed={"speech": "done"}, fallback_used=False)
+                                    return ChatJSONResult(raw_text="", parsed={"speech": "done"}, fallback_used=False)
 
                                 def stream_chat_json(self, **kwargs):
-                                    kwargs.pop("early_tool_call_validator")
                                     yield from ()
                                     return self.call_chat_json_result(**kwargs)
 
                             engine = build_engine(LLM())
-                            context = engine._prepare_final_response_context()
+                            context = engine._prepare_generation_context()
                             # Keep the production request/context boundary. Only
                             # replace the downstream prompt stages and provider.
-                            del engine._prepare_final_response_context
+                            del engine._prepare_generation_context
                             with (
                                 patch.object(config, "MEMCORE_COMPACTION_REQUEST_MODE", request_mode),
-                                patch("companion_v01.engine_services.response_builder.prepare_context",
-                                      autospec=True, return_value=context) as prepare,
+                                patch.object(engine, "_prepare_generation_context",
+                                             autospec=True, return_value=context) as prepare,
                             ):
-                                args = {**generation_args(), "user_images": images,
+                                args = {**generation_args(), "native_user_images": images,
                                         "client_context": ClientProtocolContext(effective_mode=client_mode)}
                                 if transport == "sync":
-                                    output = engine._build_final_response(**args)
+                                    output = engine._generate_model_response(
+                                        inputs=ContextRequest(
+                                            **args,
+                                        ),
+                                    )
                                 else:
-                                    _, output = drain(engine._stream_final_response(**args))
+                                    _, output = drain(engine._stream_model_response(
+                                        inputs=ContextRequest(
+                                            **args,
+                                        ),
+                                    ))
                             self.assertEqual(output["speech"], "done")
                             prepare.assert_called_once()
-                            self.assertIs(prepare.call_args.kwargs["native_user_images"], images)
+                            self.assertIs(prepare.call_args.kwargs["request"].native_user_images, images)
                             self.assertEqual(len(requests), 1)
                             self.assertIs(requests[0]["user_images"], images)
 
@@ -154,27 +185,26 @@ class FinalResponsePreparationTests(unittest.TestCase):
         class LLM:
             def call_chat_json_result(self, **kwargs):
                 requests.append(kwargs)
-                return SimpleNamespace(parsed={"speech": "done"}, fallback_used=False)
+                return ChatJSONResult(raw_text="", parsed={"speech": "done"}, fallback_used=False)
 
             def stream_chat_json(self, **kwargs):
-                kwargs.pop("early_tool_call_validator")
                 yield from ()
                 return self.call_chat_json_result(**kwargs)
 
         for mode in ("sync", "stream"):
             engine = build_engine(LLM())
-            original_prepare = engine._prepare_final_response_context
+            original_prepare = engine._prepare_generation_context
 
             def prepare(**kwargs):
-                contexts.append(kwargs)
+                contexts.append(vars(kwargs["request"]).copy())
                 return original_prepare(**kwargs)
 
-            engine._prepare_final_response_context = prepare
+            engine._prepare_generation_context = prepare
             engine._build_memcore_request_observer = lambda **_kwargs: observer
             args = {
                 **generation_args(),
                 "request_projection_state": projection,
-                "user_images": [{"url": "test-image"}],
+                "native_user_images": [{"url": "test-image"}],
                 "chat_model_override": "test-model",
                 "execution_target": {"provider": "test"},
                 "character_pack_id": "character",
@@ -184,9 +214,17 @@ class FinalResponsePreparationTests(unittest.TestCase):
                 "prompt_exclude_source_ids": ["excluded-source"],
             }
             if mode == "sync":
-                engine._build_final_response(**args)
+                engine._generate_model_response(
+                    inputs=ContextRequest(
+                        **args,
+                    ),
+                )
             else:
-                drain(engine._stream_final_response(**args))
+                drain(engine._stream_model_response(
+                    inputs=ContextRequest(
+                        **args,
+                    ),
+                ))
         self.assertEqual(contexts[0], contexts[1])
         self.assertEqual(requests[0], requests[1])
         for name in projection:
@@ -209,10 +247,10 @@ class FinalResponsePreparationTests(unittest.TestCase):
             def stream_chat_json(self, **_kwargs):
                 trace.append("provider")
                 yield from ()
-                return SimpleNamespace(parsed={"speech": "done"}, fallback_used=False)
+                return ChatJSONResult(raw_text="", parsed={"speech": "done"}, fallback_used=False)
 
         engine = build_engine(LLM())
-        original_prepare = engine._prepare_final_response_context
+        original_prepare = engine._prepare_generation_context
 
         def prepare(**kwargs):
             trace.append("context")
@@ -222,9 +260,13 @@ class FinalResponsePreparationTests(unittest.TestCase):
             trace.append("observer")
             return None
 
-        engine._prepare_final_response_context = prepare
+        engine._prepare_generation_context = prepare
         engine._build_memcore_request_observer = observe
-        stream = engine._stream_final_response(**generation_args())
+        stream = engine._stream_model_response(
+            inputs=ContextRequest(
+                **generation_args(),
+            ),
+        )
         self.assertEqual(trace, [])
         self.assertEqual(next(stream), {"type": "turn_start", "speaker": "Akane"})
         self.assertEqual(trace, ["context", "observer"])
@@ -242,9 +284,17 @@ class FinalResponsePreparationTests(unittest.TestCase):
                 )
                 engine._build_memcore_request_observer = lambda **_kwargs: self.fail("unexpected observer")
                 if mode == "sync":
-                    output = engine._build_final_response(**generation_args())
+                    output = engine._generate_model_response(
+                        inputs=ContextRequest(
+                            **generation_args(),
+                        ),
+                    )
                 else:
-                    events, output = drain(engine._stream_final_response(**generation_args()))
+                    events, output = drain(engine._stream_model_response(
+                        inputs=ContextRequest(
+                            **generation_args(),
+                        ),
+                    ))
                     self.assertEqual(events, [])
                 self.assertEqual(output["_memcore_failure"]["reason"], "projection_unavailable")
                 self.assertTrue(output["_transient_final_failure"])
@@ -272,7 +322,11 @@ class FinalResponseStreamLifetimeTests(unittest.TestCase):
                         return self.iterator
 
                 llm = LLM()
-                stream = build_engine(llm)._stream_final_response(**generation_args())
+                stream = build_engine(llm)._stream_model_response(
+                    inputs=ContextRequest(
+                        **generation_args(),
+                    ),
+                )
                 self.assertEqual(next(stream)["type"], "turn_start")
                 self.assertEqual(next(stream)["type"], "ui_state")
                 self.assertFalse(llm.closed)
@@ -295,12 +349,13 @@ class FinalResponseFallbackProvenanceTests(unittest.TestCase):
 
             def stream_chat_json(self, **_kwargs):
                 yield from ()
-                return SimpleNamespace(parsed={}, error="connection closed", fallback_used=True)
+                return ChatJSONResult(raw_text="", parsed={}, error="connection closed", fallback_used=True)
 
             def call_chat_json_result(self, **kwargs):
                 self.calls.append(kwargs)
-                return SimpleNamespace(
+                return ChatJSONResult(
                     parsed={"speech": "host default", "tool_call": None},
+                    raw_text="",
                     error="502 Bad Gateway",
                     fallback_used=False,
                 )
@@ -309,13 +364,15 @@ class FinalResponseFallbackProvenanceTests(unittest.TestCase):
                 self.metrics.append(name)
 
         llm = LLM()
-        events, output = drain(build_engine(llm)._stream_final_response(**generation_args()))
+        events, output = drain(build_engine(llm)._stream_model_response(
+            inputs=ContextRequest(
+                **generation_args(),
+            ),
+        ))
         self.assertEqual(output["_service_failure"]["reason"], "provider_unreachable")
         self.assertNotEqual(output["speech"], "host default")
         self.assertEqual(events[-1]["type"], "stream_error")
-        self.assertEqual(len(llm.calls), 2)
-        self.assertNotEqual(llm.calls[0]["prompt_cache_key"], "")
-        self.assertEqual(llm.calls[1]["prompt_cache_key"], "")
+        self.assertEqual(len(llm.calls), 0)
         self.assertNotIn("chat_stream_nonstream_recoveries", llm.metrics)
         self.assertNotIn("chat_stream_uncached_recoveries", llm.metrics)
 
@@ -326,17 +383,22 @@ class FinalResponseFallbackProvenanceTests(unittest.TestCase):
 
             def stream_chat_json(self, **_kwargs):
                 yield from ()
-                return SimpleNamespace(parsed={}, error="connection closed", fallback_used=True)
+                return ChatJSONResult(raw_text="", parsed={}, error="stream unsupported", fallback_used=True,
+                    failure=ModelFailure("http_status", 400, compatibility="stream_unsupported"))
 
             def call_chat_json_result(self, **_kwargs):
                 self.calls += 1
                 parsed = {"speech": "short summary", "tool_call": None}
-                return SimpleNamespace(
+                return ChatJSONResult(
                     parsed=parsed, raw_text="complete report\n" + json.dumps(parsed), fallback_used=False
                 )
 
         llm = LLM()
-        events, output = drain(build_engine(llm)._stream_final_response(**generation_args()))
+        events, output = drain(build_engine(llm)._stream_model_response(
+            inputs=ContextRequest(
+                **generation_args(),
+            ),
+        ))
         self.assertTrue(output.get("_transient_final_failure"))
         self.assertNotIn("_provider_output_raw", output)
         self.assertEqual(events[-1]["type"], "stream_error")
@@ -361,16 +423,21 @@ class FinalResponseFallbackProvenanceTests(unittest.TestCase):
 
                     def stream_chat_json(self, **_kwargs):
                         yield from ()
-                        return SimpleNamespace(parsed={}, error="connection closed", fallback_used=True)
+                        return ChatJSONResult(raw_text="", parsed={}, error="stream unsupported", fallback_used=True,
+                            failure=ModelFailure("http_status", 400, compatibility="stream_unsupported"))
 
                     def call_chat_json_result(self, **_kwargs):
-                        return SimpleNamespace(parsed=parsed, raw_text=raw, fallback_used=parse_fallback)
+                        return ChatJSONResult(parsed=parsed, raw_text=raw, fallback_used=parse_fallback)
 
                     def record_metric(self, name):
                         self.metrics.append(name)
 
                 llm = LLM()
-                events, output = drain(build_engine(llm)._stream_final_response(**generation_args()))
+                events, output = drain(build_engine(llm)._stream_model_response(
+                    inputs=ContextRequest(
+                        **generation_args(),
+                    ),
+                ))
                 self.assertEqual(events, [
                     {"type": "turn_start", "speaker": "Akane"},
                     {"type": "turn_progress", "phase": "retrying_model", "transport": "nonstream"},
@@ -402,36 +469,34 @@ class FinalResponseStreamIsolationTests(unittest.TestCase):
                 prefix, tail = f"{identity} prefix.", f"{identity} tail."
                 yield {"type": "speech_segment", "text": prefix}
                 if attempt == 1:
-                    return SimpleNamespace(parsed={}, raw_text='{"speech":', fallback_used=True)
+                    return ChatJSONResult(parsed={}, raw_text='{"speech":', fallback_used=True)
                 yield {"type": "speech_segment", "text": tail}
-                return SimpleNamespace(parsed={"speech": prefix + "\n" + tail}, fallback_used=False)
+                return ChatJSONResult(raw_text="", parsed={"speech": prefix + "\n" + tail}, fallback_used=False)
 
         llm = LLM()
         engine = build_engine(llm)
-        original_prepare = engine._prepare_final_response_context
-        engine._prepare_final_response_context = lambda **kwargs: {
+        original_prepare = engine._prepare_generation_context
+        engine._prepare_generation_context = lambda **kwargs: {
             **original_prepare(**kwargs),
-            "user_prompt": kwargs["user_message"],
+            "user_prompt": kwargs["request"].user_message,
         }
-        engine._final_response_max_attempts = lambda _context: 2
+        engine._generation_max_attempts = lambda: 2
         streams = {
-            name: engine._stream_final_response(**{**generation_args(), "user_message": name}) for name in ("A", "B")
+            name: engine._stream_model_response(
+                inputs=ContextRequest(
+                    **{**generation_args(), "user_message": name},
+                ),
+            ) for name in ("A", "B")
         }
         for name, stream in streams.items():
             self.assertEqual(next(stream)["type"], "turn_start")
             self.assertEqual(next(stream), {"type": "speech_segment", "text": f"{name} prefix."})
         for name in ("B", "A"):
             events, output = drain(streams[name])
-            self.assertEqual(events, [
-                {"type": "turn_progress", "phase": "retrying_model", "attempt": 2},
-                {"type": "speech_segment", "text": f"{name} tail."},
-            ])
-            self.assertEqual(output["speech"], f"{name} prefix.\n{name} tail.")
-        for request in llm.requests[2:]:
-            name = request["user_prompt"][0]
-            other = "B" if name == "A" else "A"
-            self.assertIn(f"- {name} prefix.", request["user_prompt"])
-            self.assertNotIn(f"- {other} prefix.", request["user_prompt"])
+            self.assertEqual([event["type"] for event in events], ["stream_error"])
+            self.assertEqual(output["speech"], f"{name} prefix.")
+            self.assertFalse(output["_model_recovery"]["eligible_for_defer"])
+        self.assertEqual(len(llm.requests), 2)
 
 
 if __name__ == "__main__":

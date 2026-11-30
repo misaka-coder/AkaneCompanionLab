@@ -1,5 +1,7 @@
 # Petdesk Release Bundle Audit M59
 
+历史实施记录（2026-07-08，M59）；2026-11-08第108组独立全文核验后原位保全，真实测试及bundle导出/审计直接读取本路径。历史24项与source/in-bundle真实审计保留为当时成绩，不代表当前或外机已验。当前audit只读核schema、所列相对路径、大小/哈希、实际文件及有限禁项，忽略命名缓存段；不是作者签名、全内容秘密扫描、安全沙箱或fresh源码证明，也不启动/HTTP探测。当前见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)和[同组入口](archive/README.md#petdesk-操作与发布工具链)，旧产物不因治理重验。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

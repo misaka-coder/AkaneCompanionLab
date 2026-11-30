@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from companion_v01.routes.voice import run_asr_transcription
+from companion_v01.voice.asr.local import LocalTranscriptionService
 from scripts.akane_local_capability_host import LocalAsrRuntime, create_app
-from tests.test_plugin_resources import services
+from tests.support.plugin_resources import services
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,7 +55,8 @@ class AsrConsumerTests(unittest.TestCase):
     def test_existing_realtime_voice_entry_uses_shared_model_and_pcm_authority(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, _, files = services(Path(tmp))
-            engine = SimpleNamespace(local_media_executor=None, _get_generated_file_service=lambda: files)
+            transcription = LocalTranscriptionService()
+            engine = SimpleNamespace(local_media_executor=None, _get_local_transcription_service=lambda: transcription)
             config = SimpleNamespace(
                 ASR_WHISPER_MODEL_SIZE="tiny",
                 WHISPER_MODEL_SIZE="tiny",
@@ -86,8 +88,8 @@ class AsrConsumerTests(unittest.TestCase):
             self.assertIn("hello world", result["text"].lower())
             self.assertIn("speech recognition", result["text"].lower())
             self.assertNotIn(str(Path(tmp)), str(result))
-            first = files._load_faster_whisper_model(model_size="tiny", device="cpu", compute_type="int8")
-            second = files._load_faster_whisper_model(model_size="tiny", device="cpu", compute_type="int8")
+            first = transcription._load_faster_whisper_model(model_size="tiny", device="cpu", compute_type="int8")
+            second = transcription._load_faster_whisper_model(model_size="tiny", device="cpu", compute_type="int8")
             self.assertIs(first, second)
             self.assertEqual(self.speech.read_bytes(), before)
             self.assertFalse(hasattr(files, "transcribe_media"))

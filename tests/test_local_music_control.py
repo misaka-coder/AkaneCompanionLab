@@ -3,8 +3,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
-from companion_v01.local_music_control import LocalMusicControlService
-from companion_v01.tool_handlers.local_music import LocalMusicControlToolHandler
+from companion_v01.channels.desktop.music_control import LocalMusicControlService
+from companion_v01.tools.handlers.local_music import LocalMusicControlToolHandler
 
 
 class LocalMusicControlTests(unittest.TestCase):

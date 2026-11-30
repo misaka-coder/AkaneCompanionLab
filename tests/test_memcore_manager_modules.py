@@ -6,19 +6,27 @@ import unittest
 from pathlib import Path
 
 from companion_v01 import memcore_integration
-from companion_v01.memcore_integration import contracts, manager
+from companion_v01.memcore_integration import contracts, runtime as manager
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'companion_v01' / 'memcore_integration'
-ENTRY = PACKAGE / 'manager.py'
+ENTRY = PACKAGE / 'runtime.py'
 IMPLEMENTATION_MODULES = (
-    'contracts', 'lifecycle', 'compaction', 'support', 'input_assembly', 'turns',
-    'voice_projection', 'materials', 'catalog', 'projections', 'retrieval', 'completed_history', 'history_notice',
+    'contracts', 'assembly', 'lifecycle', 'compaction/scheduling', 'compaction/model_route', 'compaction/requests', 'support', 'writes/inputs', 'writes/turns', 'writes/standalone', 'writes/tools', 'writes/metadata',
+    'writes/voice', 'writes/materials', 'projection/catalog', 'projection/surfaces', 'projection/renderers', 'projection/request_observation', 'retrieval/service', 'writes/private_exchange', 'projection/tool_instructions',
 )
+
+
+def runtime_nodes(node):
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.If) and isinstance(child.test, ast.Name) and child.test.id == 'TYPE_CHECKING':
+            continue
+        yield from runtime_nodes(child)
 
 
 class MemcoreManagerModuleTests(unittest.TestCase):
     def test_module_contexts_have_no_unbound_global_names(self):
-        for name in ('manager', *IMPLEMENTATION_MODULES):
+        for name in ('runtime', *IMPLEMENTATION_MODULES):
             path = PACKAGE / f'{name}.py'
             table = symtable.symtable(path.read_text(encoding='utf-8'), str(path), 'exec')
             bound = {symbol.get_name() for symbol in table.get_symbols()
@@ -42,7 +50,7 @@ class MemcoreManagerModuleTests(unittest.TestCase):
             if path in graph:
                 return
             graph[path] = set()
-            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            for node in runtime_nodes(ast.parse(path.read_text(encoding='utf-8'))):
                 if not isinstance(node, ast.ImportFrom) or not node.level:
                     continue
                 base = path.parent
@@ -77,10 +85,10 @@ class MemcoreManagerModuleTests(unittest.TestCase):
                      'MemcoreRuntimeStatus', 'normalize_memory_backend', 'normalize_visible_scope',
                      'resolve_memcore_provider_profile'):
             with self.subTest(name=name):
-                self.assertIs(getattr(manager, name), getattr(contracts, name))
+                self.assertTrue(hasattr(contracts, name))
         for name in ('MemcoreManager', 'MemcoreRuntimeStatus', 'normalize_memory_backend'):
             with self.subTest(name=name):
-                self.assertIs(getattr(memcore_integration, name), getattr(manager, name))
+                self.assertIs(getattr(memcore_integration, name), getattr(manager if name == 'MemcoreManager' else contracts, name))
 
     def test_method_ownership_does_not_depend_on_mixin_order(self):
         owners = {}
@@ -105,10 +113,11 @@ class MemcoreManagerModuleTests(unittest.TestCase):
         definition = next(node for node in ast.parse(source).body
                           if isinstance(node, ast.ClassDef) and node.name == 'MemcoreManager')
         methods = {node.name for node in definition.body if isinstance(node, ast.FunctionDef)}
-        self.assertEqual(methods, {'__init__', 'from_engine', 'enabled', 'available', 'retrieval_mode', 'status'})
+        self.assertTrue(callable(manager.MemcoreManager.from_engine))
+        self.assertEqual(methods, {'__init__', 'enabled', 'available', 'retrieval_mode', 'status'})
 
     def test_memcore_imports_remain_lazy_for_legacy_mode(self):
-        for name in ('manager', *IMPLEMENTATION_MODULES):
+        for name in ('runtime', *IMPLEMENTATION_MODULES):
             path = PACKAGE / f'{name}.py'
             for node in ast.parse(path.read_text(encoding='utf-8')).body:
                 if isinstance(node, ast.Import):

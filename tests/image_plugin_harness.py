@@ -6,20 +6,21 @@ import asyncio
 import json
 from pathlib import Path
 
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.local_capability_config import save_capability_approval_mode
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_market import StaticPluginMarket
-from companion_v01.plugin_resources import GeneratedFileResourceProvider
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.management.market import StaticPluginMarket
+from companion_v01.plugins.host_services.resources import GeneratedFileResourceProvider
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.tools.contracts import ToolExecutionContext
 from scripts.build_plugin_market import build_market
-from tests.test_plugin_resources import services
+from tests.support.plugin_resources import services
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ID = "akane.image-generation"
@@ -68,7 +69,7 @@ class ImageHarness:
             self.runtime.bind_connection_provider(self.connection_provider)
         engine_factory = getattr(self, "engine_factory", None)
         if engine_factory is None:
-            from tests.test_plugin_engine_bridge import EngineFacade
+            from tests.support.plugin_engine import EngineFacade
             engine_factory = EngineFacade
         self.engine = engine_factory(PluginCapabilityToolBridge(self.runtime, config_base_dir=root))
         self.engine.store, self.engine.capability_config_base_dir = self.files.store, root
@@ -107,7 +108,7 @@ class ImageHarness:
         )
 
     def handlers(self):
-        from companion_v01.mode_profiles import ModeProfileRegistry
+        from companion_v01.channels.modes import ModeProfileRegistry
         return self.engine._resolve_tool_handlers(
             client_context=ModeProfileRegistry().resolve_from_payload({"client_mode": "desktop_pet"}),
             profile_user_id="owner",

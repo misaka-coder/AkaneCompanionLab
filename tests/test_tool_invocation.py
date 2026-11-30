@@ -9,10 +9,9 @@ from unittest.mock import patch
 
 from capcore import CapabilityDescriptor, CapabilityResult, CapabilityToolSpec
 
-from companion_v01 import tool_orchestration_engine
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.tool_invocation import (
-    LEGACY_JSON,
+
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.tools.protocol.invocation import (
     NATIVE_OPENAI,
     NATIVE_TOOL_CALL_FIELD,
     TOOL_CAPABILITY_SELECTION_FIELD,
@@ -25,36 +24,67 @@ from companion_v01.tool_invocation import (
     ToolResultEnvelope,
     ToolInvocation,
     ValidationResult,
-    invocation_to_legacy_tool_call,
-    legacy_tool_call_to_invocation,
-    round_trip_legacy_tool_call,
+    invocation_to_call,
+    invocation_from_call,
 )
-from companion_v01.tool_runtime import (
-    TOOL_METADATA_BY_TYPE,
-    ToolExecutionResult,
-    ToolFollowupEnvelope,
-    ToolMetadata,
-)
+from companion_v01.tools.definitions.builtins import TOOL_METADATA_BY_TYPE
+from companion_v01.tools.contracts import ToolExecutionResult, ToolFollowupEnvelope, ToolMetadata
 
+
+
+from companion_v01.tools.protocol.parsing import parse_tool_call as _tool_orchestration_engine_parse_tool_call
+from companion_v01.tools.execution.preparation import (
+    validate_tool_invocation as _tool_orchestration_engine_validate_tool_invocation,
+)
+from companion_v01.tools.execution.dispatch import (
+    execute_tool_invocation as _tool_orchestration_engine_execute_tool_invocation,
+)
+from companion_v01.tools.protocol.parsing import (
+    normalize_tool_call as _tool_orchestration_engine_normalize_tool_call,
+)
+from companion_v01.tools.results.feedback import (
+    tool_metadata_dict as _tool_orchestration_engine_tool_metadata_dict,
+)
+from companion_v01.tools.execution.dispatch import (
+    execute_tool_call as _tool_orchestration_engine_execute_tool_call,
+)
+from companion_v01.tools.execution.preparation import (
+    validate_tool_call as _tool_orchestration_engine_validate_tool_call,
+)
+from companion_v01.tools.execution.preparation import (
+    classify_tool_call_rejection as _tool_orchestration_engine_classify_tool_call_rejection,
+)
+from companion_v01.tools.results.envelopes import (
+    validation_result_to_envelope as _tool_orchestration_engine_validation_result_to_envelope,
+)
+from companion_v01.tools.results.feedback import (
+    shape_tool_followup as _tool_orchestration_engine_shape_tool_followup,
+)
+from companion_v01.tools.results.feedback import (
+    append_structured_artifact_receipts as _tool_orchestration_engine_append_structured_artifact_receipts,
+)
+from companion_v01.tools.execution.preparation import (
+    prepare_tool_invocation as _tool_orchestration_engine_prepare_tool_invocation,
+)
 
 class ToolInvocationTests(unittest.TestCase):
-    def test_legacy_dict_becomes_invocation(self) -> None:
-        inv = legacy_tool_call_to_invocation({"type": "web_search", "action": "search", "query": "天气"})
+    def test_explicit_origin_business_mapping_becomes_invocation(self) -> None:
+        inv = invocation_from_call({"type": "web_search", "action": "search", "query": "天气"}, source=NATIVE_OPENAI)
         assert inv is not None
         self.assertEqual(inv.name, "web_search")
         self.assertEqual(inv.arguments, {"action": "search", "query": "天气"})
-        self.assertEqual(inv.source, LEGACY_JSON)
+        self.assertEqual(inv.source, NATIVE_OPENAI)
         self.assertTrue(inv.id)  # auto-generated
 
     def test_non_dict_or_empty_type_is_none(self) -> None:
         # Must behave exactly like "no tool call" so the live path is unaffected.
-        self.assertIsNone(legacy_tool_call_to_invocation(None))
-        self.assertIsNone(legacy_tool_call_to_invocation("web_search"))
-        self.assertIsNone(legacy_tool_call_to_invocation({}))
-        self.assertIsNone(legacy_tool_call_to_invocation({"type": ""}))
-        self.assertIsNone(legacy_tool_call_to_invocation({"type": "   "}))
+        self.assertIsNone(invocation_from_call(None, source=NATIVE_OPENAI))
+        self.assertIsNone(invocation_from_call("web_search", source=NATIVE_OPENAI))
+        self.assertIsNone(invocation_from_call({}, source=NATIVE_OPENAI))
+        self.assertIsNone(invocation_from_call({"type": ""}, source=NATIVE_OPENAI))
+        self.assertIsNone(invocation_from_call({"type": "   "}, source=NATIVE_OPENAI))
 
-    def test_round_trip_is_identity(self) -> None:
+    def test_internal_business_mapping_round_trip_is_identity(self) -> None:
         # The safety property that makes live-path wiring behaviour-preserving
         # for already-normalized legacy tool calls.
         for tc in [
@@ -63,26 +93,26 @@ class ToolInvocationTests(unittest.TestCase):
             {"type": "send_sticker", "sticker": "haoxingfu"},
             {"type": "manage_project_workspace", "action": "inspect", "workspace_id": "project_1"},
         ]:
-            inv = legacy_tool_call_to_invocation(tc)
+            inv = invocation_from_call(tc, source=NATIVE_OPENAI)
             assert inv is not None
-            self.assertEqual(invocation_to_legacy_tool_call(inv), tc)
+            self.assertEqual(invocation_to_call(inv), tc)
 
-    def test_native_metadata_can_cross_legacy_bridge(self) -> None:
-        inv = legacy_tool_call_to_invocation(
+    def test_native_identity_survives_internal_mapping(self) -> None:
+        inv = invocation_from_call(
             {
                 "type": "web_search",
                 "action": "search",
                 "query": "天气",
                 TOOL_SOURCE_FIELD: NATIVE_OPENAI,
                 TOOL_INVOCATION_ID_FIELD: "call_native_1",
-            }
+            }, source=NATIVE_OPENAI
         )
         assert inv is not None
         self.assertEqual(inv.source, NATIVE_OPENAI)
         self.assertEqual(inv.id, "call_native_1")
         self.assertEqual(inv.arguments, {"action": "search", "query": "天气"})
         self.assertEqual(
-            invocation_to_legacy_tool_call(inv, include_metadata=True),
+            invocation_to_call(inv, include_metadata=True),
             {
                 "type": "web_search",
                 "action": "search",
@@ -92,7 +122,7 @@ class ToolInvocationTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            invocation_to_legacy_tool_call(inv),
+            invocation_to_call(inv),
             {"type": "web_search", "action": "search", "query": "天气"},
         )
 
@@ -110,31 +140,31 @@ class ToolInvocationTests(unittest.TestCase):
             "_tool_background": True,
         }
 
-        invocation = tool_orchestration_engine.parse_tool_call(raw_call)
+        invocation = _tool_orchestration_engine_parse_tool_call(raw_call)
         assert invocation is not None
 
         self.assertEqual(invocation.model_name, "mcp_demo_echo")
         self.assertEqual(invocation.model_arguments, raw_call[TOOL_MODEL_ARGUMENTS_FIELD])
         self.assertEqual(
-            invocation_to_legacy_tool_call(invocation, include_metadata=True),
+            invocation_to_call(invocation, include_metadata=True),
             raw_call,
         )
 
     def test_malformed_provider_arguments_survive_bridge_and_become_tool_error(self) -> None:
         raw_arguments = '{"query":"weather"'
-        inv = legacy_tool_call_to_invocation(
+        inv = invocation_from_call(
             {
                 "type": "web_search",
                 TOOL_SOURCE_FIELD: NATIVE_OPENAI,
                 TOOL_INVOCATION_ID_FIELD: "call_bad_json",
                 TOOL_PARSE_ERROR_FIELD: "invalid_tool_arguments_json",
                 TOOL_RAW_ARGUMENTS_FIELD: raw_arguments,
-            }
+            }, source=NATIVE_OPENAI
         )
         assert inv is not None
 
-        bridged = invocation_to_legacy_tool_call(inv, include_metadata=True)
-        validation = tool_orchestration_engine.validate_tool_invocation(
+        bridged = invocation_to_call(inv, include_metadata=True)
+        validation = _tool_orchestration_engine_validate_tool_invocation(
             object(),
             inv,
         )
@@ -146,7 +176,7 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertIn(raw_arguments, validation.message)
         self.assertIn("工具仍然可用", validation.message)
 
-        result, envelope = tool_orchestration_engine.execute_tool_invocation(
+        result, envelope = _tool_orchestration_engine_execute_tool_invocation(
             object(),
             invocation=inv,
             profile_user_id="alice",
@@ -161,7 +191,7 @@ class ToolInvocationTests(unittest.TestCase):
 
     def test_unknown_named_call_becomes_result_instead_of_disappearing(self) -> None:
         engine = FakeEngine(RecordingHandler())
-        normalized = tool_orchestration_engine.normalize_tool_call(
+        normalized = _tool_orchestration_engine_normalize_tool_call(
             engine,
             {
                 "type": "not_installed_tool",
@@ -173,10 +203,10 @@ class ToolInvocationTests(unittest.TestCase):
             session_id="s1",
         )
         assert normalized is not None
-        invocation = legacy_tool_call_to_invocation(normalized)
+        invocation = invocation_from_call(normalized, source=NATIVE_OPENAI)
         assert invocation is not None
 
-        result, envelope = tool_orchestration_engine.execute_tool_invocation(
+        result, envelope = _tool_orchestration_engine_execute_tool_invocation(
             engine,
             invocation=invocation,
             profile_user_id="alice",
@@ -190,19 +220,7 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertEqual(envelope.status, "error")
         self.assertIn("not_installed_tool", envelope.model_feedback)
 
-    def test_round_trip_bridge_returns_legacy_shape(self) -> None:
-        self.assertEqual(
-            round_trip_legacy_tool_call({"type": "web_search", "query": "天气"}),
-            {"type": "web_search", "query": "天气"},
-        )
-        self.assertIsNone(round_trip_legacy_tool_call({"type": ""}))
 
-    def test_dirty_type_is_normalized_not_identity(self) -> None:
-        # Callers should use the identity guarantee after handler.normalize_call.
-        self.assertEqual(
-            round_trip_legacy_tool_call({"type": " web_search ", "query": "天气"}),
-            {"type": "web_search", "query": "天气"},
-        )
 
     def test_explicit_id_preserved(self) -> None:
         inv = ToolInvocation(name="x", id="call_fixed")
@@ -246,7 +264,7 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertEqual(ToolMetadata().aliases, ())
         self.assertIsNone(ToolMetadata().input_schema)
 
-        metadata_dict = tool_orchestration_engine.tool_metadata_dict(
+        metadata_dict = _tool_orchestration_engine_tool_metadata_dict(
             SimpleMetadataHandler(write_metadata),
             tool_type="manage_generated_file",
         )
@@ -255,27 +273,47 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertNotIn("input_schema", metadata_dict)
         self.assertNotIn("aliases", metadata_dict)
 
-    def test_live_legacy_normalize_path_crosses_invocation_boundary(self) -> None:
+    def test_live_normalize_rejects_unattributed_dict_without_resolving_handler(self) -> None:
         handler = RecordingHandler()
         engine = FakeEngine(handler)
 
-        normalized = tool_orchestration_engine.normalize_tool_call(
+        normalized = _tool_orchestration_engine_normalize_tool_call(
             engine,
             {"type": "web_search", "query": "天气", "ignored": ""},
             profile_user_id="alice",
             session_id="s1",
         )
 
-        self.assertTrue(normalized[TOOL_INVOCATION_ID_FIELD].startswith("call_"))
-        self.assertEqual({key: value for key, value in normalized.items() if not key.startswith("_tool_")},
-            {"type": "web_search", "query": "天气", "limit": 2})
-        self.assertEqual(handler.normalized_inputs, [{"type": "web_search", "query": "天气", "ignored": ""}])
+        self.assertIsNone(normalized)
+        self.assertEqual(handler.normalized_inputs, [])
+
+    def test_internal_typed_call_normalizes_without_claiming_native_origin(self) -> None:
+        handler = RecordingHandler()
+        engine = FakeEngine(handler)
+        invocation = ToolInvocation(name="web_search", arguments={"query": "天气"}, id="host-internal")
+        normalized = _tool_orchestration_engine_normalize_tool_call(engine, invocation)
+        self.assertEqual(normalized[TOOL_INVOCATION_ID_FIELD], "host-internal")
+        self.assertNotIn(TOOL_SOURCE_FIELD, normalized)
+        self.assertIs(_tool_orchestration_engine_parse_tool_call(invocation), invocation)
+        self.assertEqual(handler.normalized_inputs[0]["query"], "天气")
+
+    def test_parse_and_validate_reject_missing_or_unknown_native_identity(self) -> None:
+        for metadata in ({}, {TOOL_SOURCE_FIELD: NATIVE_OPENAI},
+                         {TOOL_INVOCATION_ID_FIELD: "id-only"},
+                         {TOOL_SOURCE_FIELD: "legacy_json", TOOL_INVOCATION_ID_FIELD: "old"},
+                         {TOOL_SOURCE_FIELD: "unknown", TOOL_INVOCATION_ID_FIELD: "unknown"}):
+            with self.subTest(metadata=metadata):
+                value = {"type": "web_search", "query": "天气", **metadata}
+                self.assertIsNone(_tool_orchestration_engine_parse_tool_call(value))
+                validation = _tool_orchestration_engine_validate_tool_call(object(), value)
+                self.assertFalse(validation.ok)
+                self.assertEqual(validation.code, "invalid_tool_carrier")
 
     def test_live_native_source_survives_normalize_but_not_execute_args(self) -> None:
         handler = RecordingHandler()
         engine = FakeEngine(handler)
 
-        normalized = tool_orchestration_engine.normalize_tool_call(
+        normalized = _tool_orchestration_engine_normalize_tool_call(
             engine,
             {
                 "type": "web_search",
@@ -290,7 +328,7 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertEqual(normalized[TOOL_SOURCE_FIELD], NATIVE_OPENAI)
         self.assertEqual(normalized[TOOL_INVOCATION_ID_FIELD], "call_native_1")
 
-        result = tool_orchestration_engine.execute_tool_call(
+        result = _tool_orchestration_engine_execute_tool_call(
             engine,
             profile_user_id="alice",
             session_id="s1",
@@ -302,11 +340,11 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertIsInstance(result, ToolExecutionResult)
         self.assertEqual(handler.executed_call, {"type": "web_search", "query": "天气", "limit": 2})
 
-    def test_live_execute_path_still_executes_legacy_dict(self) -> None:
+    def test_live_execute_path_rejects_legacy_dict_without_business_call(self) -> None:
         handler = RecordingHandler()
         engine = FakeEngine(handler)
 
-        result = tool_orchestration_engine.execute_tool_call(
+        result = _tool_orchestration_engine_execute_tool_call(
             engine,
             profile_user_id="alice",
             session_id="s1",
@@ -315,15 +353,12 @@ class ToolInvocationTests(unittest.TestCase):
             now_ts=123,
         )
 
-        self.assertIsInstance(result, ToolExecutionResult)
-        self.assertEqual(result.tool_type, "web_search")
-        self.assertEqual(handler.executed_call, {"type": "web_search", "query": "天气", "limit": 2})
-        self.assertEqual(len(handler.normalized_inputs), 1)
-        self.assertEqual(handler.normalized_inputs[0]["query"], "天气")
-        self.assertEqual(handler.normalized_inputs[0]["type"], "web_search")
+        self.assertIsNone(result)
+        self.assertEqual(handler.normalized_inputs, [])
+        self.assertIsNone(handler.executed_call)
 
     def test_model_round_parses_wire_then_prepares_once_for_execution(self) -> None:
-        from companion_v01.capability_registry import CapabilitySelection
+        from companion_v01.tools.exposure.models import CapabilitySelection
         from companion_v01.engine import AkaneMemoryEngine
 
         class Handler:
@@ -391,7 +426,7 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertEqual(rejections, [])
         self.assertEqual(handler.normalized_inputs, [])
         self.assertEqual(calls[0][TOOL_MODEL_ARGUMENTS_FIELD], wire_arguments)
-        result = tool_orchestration_engine.execute_tool_call(
+        result = _tool_orchestration_engine_execute_tool_call(
             engine,
             profile_user_id="u",
             session_id="s",
@@ -411,9 +446,9 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertIsInstance(result, ToolExecutionResult)
 
     def test_native_adapter_business_keys_survive_preparation_and_execution(self) -> None:
-        from companion_v01.capability_contracts import ContractBoundHandler, contract_snapshot
-        from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
-        from companion_v01.tool_handlers.adapters import AdapterCapabilityToolHandler
+        from companion_v01.tools.exposure.contracts import ContractBoundHandler, contract_snapshot
+        from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
+        from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
 
         class Adapter:
             def __init__(self):
@@ -456,14 +491,14 @@ class ToolInvocationTests(unittest.TestCase):
                         raw = {**arguments, "type": name, TOOL_SOURCE_FIELD: NATIVE_OPENAI,
                                TOOL_INVOCATION_ID_FIELD: "call-business-keys", TOOL_MODEL_NAME_FIELD: "demo_echo",
                                TOOL_MODEL_ARGUMENTS_FIELD: arguments}
-                        invocation = tool_orchestration_engine.parse_tool_call(raw)
+                        invocation = _tool_orchestration_engine_parse_tool_call(raw)
                         with patch.object(handler, "normalize_call", wraps=handler.normalize_call) as normalizer:
-                            prepared = tool_orchestration_engine.prepare_tool_invocation(engine, invocation,
+                            prepared = _tool_orchestration_engine_prepare_tool_invocation(engine, invocation,
                                                                                        raw_tool_call=raw, for_execution=True)
                             self.assertTrue(prepared.invocation.background)
                             self.assertEqual(prepared.normalized_call["arguments"],
                                              {key: value for key, value in arguments.items() if key != "host_background"})
-                            result, envelope = tool_orchestration_engine.execute_tool_invocation(
+                            result, envelope = _tool_orchestration_engine_execute_tool_invocation(
                                 engine, invocation=invocation, prepared=prepared, profile_user_id="owner",
                                 session_id="test", visual_payload={}, now_ts=1,
                             )
@@ -481,9 +516,9 @@ class ToolInvocationTests(unittest.TestCase):
     def test_validation_reports_unknown_tool(self) -> None:
         engine = FakeEngine(RecordingHandler())
 
-        validation = tool_orchestration_engine.validate_legacy_tool_call(
+        validation = _tool_orchestration_engine_validate_tool_call(
             engine,
-            {"type": "make_coffee", "size": "large"},
+            ToolInvocation(name="make_coffee", arguments={"size": "large"}),
             profile_user_id="alice",
             session_id="s1",
         )
@@ -496,9 +531,9 @@ class ToolInvocationTests(unittest.TestCase):
     def test_validation_reports_bad_args(self) -> None:
         engine = FakeEngine(RecordingHandler())
 
-        validation = tool_orchestration_engine.validate_legacy_tool_call(
+        validation = _tool_orchestration_engine_validate_tool_call(
             engine,
-            {"type": "web_search"},
+            ToolInvocation(name="web_search"),
             profile_user_id="alice",
             session_id="s1",
         )
@@ -544,14 +579,14 @@ class ToolInvocationTests(unittest.TestCase):
         engine = FakeEngine(RecordingHandler())
         engine._resolve_tool_handlers = lambda **_kwargs: {handler.tool_type: handler}
 
-        validation = tool_orchestration_engine.validate_legacy_tool_call(
+        validation = _tool_orchestration_engine_validate_tool_call(
             engine,
-            {
+            invocation_from_call({
                 "type": handler.tool_type,
                 "action": "create",
                 "name": "Demo",
                 "goal": "build it",
-            },
+            }, source=""),
             profile_user_id="alice",
             session_id="s1",
         )
@@ -595,9 +630,9 @@ class ToolInvocationTests(unittest.TestCase):
         engine = FakeEngine(RecordingHandler())
         engine._resolve_tool_handlers = lambda **_kwargs: {handler.tool_type: handler}
 
-        validation = tool_orchestration_engine.validate_legacy_tool_call(
+        validation = _tool_orchestration_engine_validate_tool_call(
             engine,
-            {"type": handler.tool_type, "action": "create"},
+            ToolInvocation(name=handler.tool_type, arguments={"action": "create"}),
             profile_user_id="alice",
             session_id="s1",
         )
@@ -605,7 +640,9 @@ class ToolInvocationTests(unittest.TestCase):
         self.assertFalse(validation.ok)
         self.assertIn('"reason":"conditional_fields_invalid"', validation.message)
         diagnostic = json.JSONDecoder().raw_decode(validation.message.split("结构化诊断：", 1)[1])[0]
-        self.assertEqual(diagnostic["input_schema"], handler.tool_spec().input_schema)
+        self.assertFalse(diagnostic["executed"])
+        self.assertNotIn("input_schema", diagnostic)
+        self.assertNotIn("errors", diagnostic)
 
     def test_rejected_call_retains_complete_schema_and_all_field_errors(self) -> None:
         schema = {
@@ -631,7 +668,7 @@ class ToolInvocationTests(unittest.TestCase):
         handler = Handler()
         engine = FakeEngine(RecordingHandler())
         engine._resolve_tool_handlers = lambda **_kwargs: {handler.tool_type: handler}
-        validation = tool_orchestration_engine.validate_legacy_tool_call(engine, {"type": handler.tool_type})
+        validation = _tool_orchestration_engine_validate_tool_call(engine, ToolInvocation(name=handler.tool_type))
         self.assertFalse(validation.ok)
         diagnostic = json.JSONDecoder().raw_decode(validation.message.split("结构化诊断：", 1)[1])[0]
         self.assertEqual(diagnostic["input_schema"], schema)
@@ -641,9 +678,9 @@ class ToolInvocationTests(unittest.TestCase):
     def test_rejection_message_still_comes_from_validation(self) -> None:
         engine = FakeEngine(RecordingHandler())
 
-        reason = tool_orchestration_engine.classify_tool_call_rejection(
+        reason = _tool_orchestration_engine_classify_tool_call_rejection(
             engine,
-            {"type": "web_search"},
+            {"type": "web_search", TOOL_SOURCE_FIELD: NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD: "bad-args"},
             profile_user_id="alice",
             session_id="s1",
         )
@@ -656,7 +693,7 @@ class ToolInvocationTests(unittest.TestCase):
         engine = FakeEngine(handler)
         invocation = ToolInvocation(name="web_search", arguments={"query": "天气", "limit": 2}, id="call_fixed")
 
-        result, envelope = tool_orchestration_engine.execute_tool_invocation(
+        result, envelope = _tool_orchestration_engine_execute_tool_invocation(
             engine,
             invocation=invocation,
             profile_user_id="alice",
@@ -686,6 +723,7 @@ class ToolInvocationTests(unittest.TestCase):
                     risk="low",
                     confirm="never",
                     effects=("test",),
+                    visible_in=("desktop",),
                 )
 
             @staticmethod
@@ -717,7 +755,7 @@ class ToolInvocationTests(unittest.TestCase):
         engine._resolve_tool_handlers = lambda **_kwargs: {handler.tool_type: handler}
         engine.host_tool_jobs = JobRuntime()
 
-        result, envelope = tool_orchestration_engine.execute_tool_invocation(
+        result, envelope = _tool_orchestration_engine_execute_tool_invocation(
             engine,
             invocation=ToolInvocation(
                 name="generate_image",
@@ -739,7 +777,7 @@ class ToolInvocationTests(unittest.TestCase):
         invocation = ToolInvocation(name="make_coffee", id="call_bad")
         validation = ValidationResult.fail("unknown_tool", "工具不存在")
 
-        envelope = tool_orchestration_engine.validation_result_to_envelope(
+        envelope = _tool_orchestration_engine_validation_result_to_envelope(
             invocation=invocation,
             validation=validation,
         )
@@ -755,20 +793,20 @@ class ShapeToolFollowupTests(unittest.TestCase):
         # Claude Code's empty-tool-result guard: a successful-but-silent tool
         # must still feed the model something, never an empty result.
         for empty in ["", "   ", "\n\t", None]:
-            shaped = tool_orchestration_engine.shape_tool_followup(empty, tool_type="inspect_media_info")
+            shaped = _tool_orchestration_engine_shape_tool_followup(empty, tool_type="inspect_media_info")
             self.assertIn("inspect_media_info", shaped)
             self.assertIn("没有返回可展示的内容", shaped)
 
     def test_normal_result_passes_through_unchanged(self) -> None:
         text = "媒体时长：183 秒"
         self.assertEqual(
-            tool_orchestration_engine.shape_tool_followup(text, tool_type="inspect_media_info"),
+            _tool_orchestration_engine_shape_tool_followup(text, tool_type="inspect_media_info"),
             text,
         )
 
     def test_oversize_internal_result_passes_through_without_shared_character_cut(self) -> None:
         big = "\n".join(f"line {i} " + "x" * 50 for i in range(2000))
-        shaped = tool_orchestration_engine.shape_tool_followup(big, tool_type="web_search")
+        shaped = _tool_orchestration_engine_shape_tool_followup(big, tool_type="web_search")
         self.assertEqual(shaped, big)
 
     def test_producer_bounded_envelope_is_not_truncated_again(self) -> None:
@@ -781,7 +819,7 @@ class ShapeToolFollowupTests(unittest.TestCase):
             diagnostics={"projection": "conversation"},
         )
 
-        shaped = tool_orchestration_engine.shape_tool_followup(
+        shaped = _tool_orchestration_engine_shape_tool_followup(
             envelope,
             tool_type="read_memory_timeline",
         )
@@ -793,7 +831,7 @@ class ShapeToolFollowupTests(unittest.TestCase):
         content = "x" * 5000
         envelope = ToolFollowupEnvelope(content=content)
 
-        shaped = tool_orchestration_engine.shape_tool_followup(
+        shaped = _tool_orchestration_engine_shape_tool_followup(
             envelope,
             tool_type="web_search",
         )
@@ -813,17 +851,17 @@ class ShapeToolFollowupTests(unittest.TestCase):
             }
         ]
 
-        enriched = tool_orchestration_engine.append_structured_artifact_receipts(
+        enriched = _tool_orchestration_engine_append_structured_artifact_receipts(
             "文件已经生成。",
             stream_events=events,
         )
-        existing = tool_orchestration_engine.append_structured_artifact_receipts(
+        existing = _tool_orchestration_engine_append_structured_artifact_receipts(
             "已经生成 gen_007《会议纪要》。",
             stream_events=events,
         )
 
         self.assertIn("handle=gen_007", enriched)
-        self.assertIn("直接调用 send_file", enriched)
+        self.assertIn("pass the exact handle to `send_file`", enriched)
         self.assertEqual(existing, "已经生成 gen_007《会议纪要》。")
 
 
@@ -862,6 +900,148 @@ class FakeEngine:
 
     def _resolve_tool_handlers(self, **_kwargs):
         return {"web_search": self.handler}
+
+
+class ToolCallChainBoundaryTests(unittest.TestCase):
+    """The chain must name host faults as host faults, and refuse when unknown."""
+
+    @staticmethod
+    def _spec(capability_id: str) -> CapabilityToolSpec:
+        return CapabilityToolSpec(
+            capability_id=capability_id,
+            display_name="Boundary fixture",
+            description="Test-only handler for one contract boundary.",
+            input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+            risk="low",
+            confirm="never",
+            effects=("test",),
+            visible_in=("desktop",),
+        )
+
+    @staticmethod
+    def _internal_validation(handler, call):
+        engine = FakeEngine(RecordingHandler())
+        engine._resolve_tool_handlers = lambda **_kwargs: {handler.tool_type: handler}
+        return _tool_orchestration_engine_validate_tool_call(
+            engine,
+            invocation_from_call(call, source=""),
+            profile_user_id="alice",
+            session_id="s1",
+        )
+
+    @staticmethod
+    def _diagnostics(validation):
+        return json.JSONDecoder().raw_decode(validation.message.split("结构化诊断：", 1)[1])[0]
+
+    @staticmethod
+    def _payload(validation):
+        """Read the JSON payload appended to a message without a diagnostics section."""
+        text = validation.message
+        return json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+
+    def test_normalizer_fault_is_reported_as_a_host_defect(self) -> None:
+        class FaultyNormalizer:
+            tool_type = "demo_faulty"
+
+            @staticmethod
+            def tool_spec():
+                return ToolCallChainBoundaryTests._spec("demo_faulty")
+
+            @staticmethod
+            def normalize_call(_value):
+                raise RuntimeError("normalizer exploded")
+
+        validation = self._internal_validation(FaultyNormalizer(), {"type": "demo_faulty", "text": "hello"})
+
+        self.assertFalse(validation.ok)
+        self.assertEqual(validation.code, "host_implementation_error")
+        self.assertIn("宿主实现", validation.message)
+        self.assertIn('"reason":"host_implementation_error"', validation.message)
+        self.assertIn('"failed_step":"normalize_call"', validation.message)
+        self.assertEqual(self._payload(validation)["exception_type"], "RuntimeError")
+
+    def test_unreadable_contract_does_not_claim_a_field_error(self) -> None:
+        class UnreadableContract:
+            tool_type = "demo_unreadable"
+
+            @staticmethod
+            def tool_spec():
+                raise TypeError("contract builder is broken")
+
+            @staticmethod
+            def normalize_call(_value):
+                return None
+
+        validation = self._internal_validation(UnreadableContract(), {"type": "demo_unreadable", "text": "hello"})
+
+        self.assertFalse(validation.ok)
+        self.assertEqual(validation.code, "host_implementation_error")
+        self.assertEqual(self._payload(validation)["failed_step"], "tool_spec")
+        self.assertEqual(self._payload(validation)["exception_type"], "TypeError")
+        self.assertNotIn("conditional_fields_invalid", validation.message)
+
+    def test_missing_schema_is_named_instead_of_guessed(self) -> None:
+        class SchemalessHandler:
+            tool_type = "demo_schemaless"
+
+            @staticmethod
+            def tool_spec():
+                return None
+
+            @staticmethod
+            def normalize_call(_value):
+                return None
+
+        validation = self._internal_validation(SchemalessHandler(), {"type": "demo_schemaless", "text": "hello"})
+        diagnostics = self._diagnostics(validation)
+
+        self.assertFalse(validation.ok)
+        self.assertEqual(diagnostics["reason"], "contract_unavailable")
+        self.assertFalse(diagnostics["schema_available"])
+
+    def test_unreadable_contract_is_refused_before_foreground_execution(self) -> None:
+        class BrokenContractHandler:
+            tool_type = "generate_image"
+
+            @staticmethod
+            def tool_spec():
+                raise TypeError("contract builder is broken")
+
+            @staticmethod
+            def normalize_call(value):
+                return dict(value) if str(value.get("prompt") or "").strip() else None
+
+            @staticmethod
+            def execute(**_kwargs):
+                raise AssertionError("a call with an unreadable contract must not run")
+
+        class JobRuntime:
+            @staticmethod
+            def accepts(**_kwargs):
+                return True
+
+            def submit(self, **_kwargs):
+                raise AssertionError("a call with an unreadable contract must not be admitted")
+
+        handler = BrokenContractHandler()
+        engine = FakeEngine(RecordingHandler())
+        engine._resolve_tool_handlers = lambda **_kwargs: {handler.tool_type: handler}
+        engine.host_tool_jobs = JobRuntime()
+
+        result, envelope = _tool_orchestration_engine_execute_tool_invocation(
+            engine,
+            invocation=ToolInvocation(name="generate_image", arguments={"prompt": "moon"}, id="call-broken"),
+            profile_user_id="alice",
+            session_id="s1",
+            character_pack_id="reimu",
+            visual_payload={},
+            now_ts=123,
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(envelope.status, "error")
+        self.assertEqual(envelope.data["code"], "host_implementation_error")
+        self.assertIn('"executed":false', result.followup_context)
 
 
 if __name__ == "__main__":

@@ -1,22 +1,12 @@
+"""Desktop music timeline persistence and row conversion."""
 from __future__ import annotations
 
 import json
-import logging
-import re
-import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from .json_utils import safe_json_loads
 
 
 class MusicTimelineStoreMixin:
@@ -104,8 +94,6 @@ class MusicTimelineStoreMixin:
             updated_at=effective_ts,
         )
         return updated or existing
-
-
 
     def update_desktop_music_timeline(
         self,
@@ -201,8 +189,6 @@ class MusicTimelineStoreMixin:
             ).fetchone()
         return self._row_to_desktop_music_timeline(dict(updated)) if updated else None
 
-
-
     def get_desktop_music_timeline(self, *, timeline_id: str) -> dict[str, Any] | None:
         normalized_id = str(timeline_id or "").strip()
         if not normalized_id:
@@ -213,8 +199,6 @@ class MusicTimelineStoreMixin:
                 (normalized_id,),
             ).fetchone()
         return self._row_to_desktop_music_timeline(dict(row)) if row else None
-
-
 
     def get_desktop_music_timeline_by_source(
         self,
@@ -236,3 +220,42 @@ class MusicTimelineStoreMixin:
                 (str(profile_user_id), str(session_id), normalized_source_id),
             ).fetchone()
         return self._row_to_desktop_music_timeline(dict(row)) if row else None
+
+    def _row_to_desktop_music_timeline(self, row: dict[str, Any]) -> dict[str, Any]:
+        segments = safe_json_loads(row.get("segments_json"), fallback=[])
+        if not isinstance(segments, list):
+            segments = []
+        return {
+            "timeline_id": str(row.get("timeline_id") or ""),
+            "profile_user_id": str(row.get("profile_user_id") or ""),
+            "session_id": str(row.get("session_id") or ""),
+            "source_id": str(row.get("source_id") or ""),
+            "source_kind": str(row.get("source_kind") or ""),
+            "source_handle": str(row.get("source_handle") or ""),
+            "title": str(row.get("title") or ""),
+            "status": self._normalize_desktop_music_timeline_status(row.get("status")),
+            "segments": [item for item in segments if isinstance(item, dict)],
+            "rolling_summary": str(row.get("rolling_summary") or ""),
+            "ready_until_seconds": float(row.get("ready_until_seconds", 0) or 0),
+            "transcript_generated_id": str(row.get("transcript_generated_id") or ""),
+            "transcript_generated_handle": str(row.get("transcript_generated_handle") or ""),
+            "error_message": str(row.get("error_message") or ""),
+            "source_size": int(row.get("source_size", 0) or 0),
+            "source_mtime_ns": int(row.get("source_mtime_ns", 0) or 0),
+            "created_at": int(row.get("created_at", 0) or 0),
+            "updated_at": int(row.get("updated_at", row.get("created_at", 0)) or 0),
+        }
+
+    def _normalize_desktop_music_timeline_status(self, value: Any) -> str:
+        normalized = str(value or "").strip().lower()
+        aliases = {
+            "queued": "pending",
+            "building": "processing",
+            "done": "ready",
+            "ok": "ready",
+            "error": "failed",
+        }
+        normalized = aliases.get(normalized, normalized)
+        if normalized in {"pending", "processing", "ready", "failed", "partial"}:
+            return normalized
+        return "pending"

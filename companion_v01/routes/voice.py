@@ -14,26 +14,27 @@ from urllib.parse import quote
 from fastapi import APIRouter, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
 
-from ..capability_adapters import InvocationContext, OpenAICompatASRAdapter
-from ..desktop_pet_contract import DESKTOP_PET_CONTRACT_VERSION, build_desktop_pet_error_payload
-from ..local_capability_config import (
-    CONFIGURABLE_PROVIDER_BY_ID,
-    build_provider_config_entry,
-    load_capability_config,
-)
-from ..runtime_settings import runtime_setting
-from ..tts_provider_runtime import (
+from capcore import InvocationContext
+from capcore_adapter_speech import OpenAICompatASRAdapter
+from companion_v01.channels.desktop.contracts import DESKTOP_PET_CONTRACT_VERSION, build_desktop_pet_error_payload
+from companion_v01.capabilities.configuration.definitions import CONFIGURABLE_PROVIDER_BY_ID
+from companion_v01.capabilities.configuration.common import resolve_provider_config_base_dir
+from companion_v01.capabilities.configuration.providers import build_provider_config_entry
+from companion_v01.capabilities.configuration.storage import load_capability_config
+from companion_v01.configuration.runtime import runtime_setting
+from companion_v01.voice.tts.providers import (
     EDGE_TTS_PROVIDER_ID,
     GPT_SOVITS_PROVIDER_ID,
+    _safe_tts_reason,
     resolve_tts_runtime_provider as _resolve_tts_runtime_provider,
     synthesize_tts_resolution,
     tts_resolution_failure,
 )
-from ..voice_runtime.realtime_transport import (
+from companion_v01.voice.realtime.protocol import (
     VoiceRealtimeCallFactory,
     VoiceRealtimeCoordinatorFactory,
-    handle_voice_realtime_websocket,
 )
+from companion_v01.voice.realtime.dispatch import handle_voice_realtime_websocket
 
 
 LogEvent = Callable[..., None]
@@ -54,14 +55,14 @@ def build_voice_router(
     admin_auth: Any = None,
 ) -> APIRouter:
     router = APIRouter()
-    provider_config_base_dir = _resolve_provider_config_base_dir(
+    provider_config_base_dir = resolve_provider_config_base_dir(
         capability_config_base_dir=capability_config_base_dir,
         config_module=config_module,
     )
 
     @router.websocket("/voice/realtime")
     async def voice_realtime(websocket: WebSocket) -> None:
-        from ..deployment_security import AdminWriteAuth
+        from companion_v01.host.security.deployment import AdminWriteAuth
         policy = getattr(engine, "owner_private_policy", None)
         decision = (admin_auth or AdminWriteAuth.local_compatibility()).authorize(websocket)
         if policy is not None and policy.enabled and not decision.ok:
@@ -250,8 +251,8 @@ def build_voice_router(
             payload=payload,
         )
         if payload.get("prewarm") is True:
-            from ..speech_policy import character_speech_policy
-            from ..tts_provider_selection import IRODORI_PROVIDER_ID
+            from companion_v01.voice.policy import character_speech_policy
+            from companion_v01.voice.tts.selection import IRODORI_PROVIDER_ID
             policy = character_speech_policy(engine, str(payload.get("character_pack_id") or payload.get("characterPackId") or ""))
             if resolution.get("requestedProviderId") == IRODORI_PROVIDER_ID or policy.get("language") in {"日语", "日本語", "ja"}:
                 text = "おかえり。"
@@ -492,26 +493,6 @@ def _resolve_asr_runtime_provider(
     }
 
 
-def _safe_voice_profile_id(value: Any) -> str:
-    text = str(value or "").strip()
-    if not text or len(text) > 120:
-        return ""
-    lowered = text.lower()
-    if (
-        "://" in text
-        or "/" in text
-        or "\\" in text
-        or ":" in text
-        or ".." in text
-        or "token" in lowered
-        or "secret" in lowered
-        or "password" in lowered
-        or "api_key" in lowered
-    ):
-        return ""
-    return text
-
-
 def _provider_unavailable_reason(status: str) -> str:
     if status == "missing_config":
         return "requested_provider_missing_config"
@@ -524,13 +505,6 @@ def _provider_unavailable_reason(status: str) -> str:
     if status:
         return "requested_provider_not_ready"
     return "requested_provider_unknown"
-
-
-def _safe_media_type(value: Any, *, default: str) -> str:
-    text = str(value or "").split(";", 1)[0].strip().lower()
-    if "/" not in text or any(ch in text for ch in "\r\n"):
-        return default
-    return text[:80]
 
 
 def _tts_response_headers(resolution: Mapping[str, Any]) -> dict[str, str]:
@@ -550,27 +524,6 @@ def _tts_response_headers(resolution: Mapping[str, Any]) -> dict[str, str]:
         "X-Akane-Voice-Style-Fallback": "true" if resolution.get("voiceStyleFallback") else "false",
         "X-Akane-Voice-Style-Fallback-Reason": _safe_tts_reason(resolution.get("voiceStyleFallbackReason")),
     }
-
-
-def _safe_tts_reason(value: Any) -> str:
-    reason = str(value or "").strip()
-    if not reason:
-        return ""
-    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in reason)
-    return safe[:120]
-
-
-def _resolve_provider_config_base_dir(
-    *,
-    capability_config_base_dir: str | Path | None,
-    config_module: Any = None,
-) -> Path | None:
-    if capability_config_base_dir is not None:
-        return Path(capability_config_base_dir)
-    data_dir = getattr(config_module, "DATA_DIR", None)
-    if data_dir:
-        return Path(data_dir)
-    return None
 
 
 def run_asr_transcription(
@@ -633,7 +586,7 @@ def run_asr_transcription(
             "_status_code": 503,
         }
 
-    service = engine._get_generated_file_service()
+    service = engine._get_local_transcription_service()
     if service is None:
         return {
             "ok": False,

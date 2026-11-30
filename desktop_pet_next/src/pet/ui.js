@@ -1,6 +1,7 @@
 import { serializeBrowserAttachments } from "../pending-attachments.js";
 import { isVoiceShortcut } from "../desktop-voice-session.js";
 import { formatError } from './utils.js';
+import { mountFeatureMenu, openDesktopFeature } from '../desktop-features.js';
 
 /** Owns ui behavior and its temporary runtime state. */
 export function createUiController({
@@ -54,7 +55,7 @@ export function createUiController({
     lifecycle.on(els.hitbox, "click", (event) => {
       if (event.button !== 0 || event.detail !== 1) return;
       if (Date.now() < windowPort.suppressClickUntil) return;
-      interactionPort.scheduleLocalClick();
+      interactionPort.scheduleLocalClick(event);
     });
     lifecycle.on(els.hitbox, "dblclick", (event) => {
       event.preventDefault();
@@ -170,20 +171,20 @@ export function createUiController({
       void perceptionPort.setScreenVisionEnabled(!state.screenVisionEnabled);
       windowPort.closeMenu();
     });
-    lifecycle.on(els.openWorkshop, "click", () => {
-      void windowPort.openWorkshopWindow();
-    });
     const openScene = document.querySelector("#open-scene");
     if (openScene) lifecycle.on(openScene, "click", () => {
       void platformPort.tauriCall("open_scene_window", {});
     });
-    lifecycle.on(els.openWorkspace, "click", () => {
-      void windowPort.openWorkspaceWindow();
+    const openWorkbench = document.querySelector("#open-workbench");
+    if (openWorkbench) lifecycle.on(openWorkbench, "click", () => {
+      void windowPort.openWorkbenchWindow();
     });
-    const openGomoku = document.querySelector("#open-gomoku");
-    if (openGomoku) lifecycle.on(openGomoku, "click", () => {
-      void platformPort.tauriCall("open_gomoku_window", {});
-    });
+    for (const { feature, button } of mountFeatureMenu(document, "main")) {
+      lifecycle.track(() => button.remove());
+      lifecycle.on(button, "click", () => {
+        void openDesktopFeature(feature, { platform: platformPort, window: windowPort });
+      });
+    }
     lifecycle.on(els.stopReply, "click", () => {
       chatPort.interruptReply({ announce: true });
     });
@@ -194,7 +195,12 @@ export function createUiController({
       void musicPort.handleMusicPlaybackError();
     });
     lifecycle.on(els.musicPlayer, "timeupdate", () => {
-      if (musicPort.musicTrack) settingsPort.scheduleMusicSnapshot();
+      if (!musicPort.musicTrack) return;
+      if (typeof settingsPort.scheduleMusicProgress === "function") {
+        settingsPort.scheduleMusicProgress(250);
+      } else {
+        settingsPort.scheduleMusicSnapshot();
+      }
     });
 
     lifecycle.on(window, "contextmenu", (event) => {

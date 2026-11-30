@@ -9,18 +9,20 @@ from unittest.mock import patch
 
 import config
 
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot, ServerLocalOfferIndex
-from companion_v01.client_protocol import ClientMode
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.tools.exposure.offers import ServerLocalOfferIndex
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.local_capability_config import save_capability_approval_mode
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.tool_handlers.execution import (
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.tools.handlers.execution import (
     ExecCancelToolHandler,
     ExecRunToolHandler,
     ExecStatusToolHandler,
 )
-from companion_v01.engine_services.tool_rounds import build_capability_snapshot
+from companion_v01.tools.exposure.resolution import build_capability_snapshot
 
 
 def _desktop_snapshot(*, execution_enabled: bool) -> CapabilitySnapshot:
@@ -61,7 +63,7 @@ class ExecCapabilityModuleTests(unittest.TestCase):
             save_capability_approval_mode(
                 base_dir=Path(tmp),
                 profile_user_id="master",
-                capability_id="exec_run",
+                capability_id="run_command",
                 mode="trusted_auto_allow",
             )
             save_capability_approval_mode(
@@ -73,10 +75,10 @@ class ExecCapabilityModuleTests(unittest.TestCase):
             save_capability_approval_mode(
                 base_dir=Path(tmp),
                 profile_user_id="qq_group_shared_456",
-                capability_id="exec_run",
+                capability_id="run_command",
                 mode="ask_each_time",
             )
-            with patch("companion_v01.engine_services.tool_rounds._host_config.EXECUTION_QQ_ENABLED", True):
+            with patch("companion_v01.tools.exposure.resolution._host_config.EXECUTION_QQ_ENABLED", True):
                 master = build_capability_snapshot(
                     engine,
                     client_context=context,
@@ -118,47 +120,47 @@ class ExecCapabilityModuleTests(unittest.TestCase):
 
     def test_exec_tools_selected_when_enabled_in_desktop_mode(self) -> None:
         selection = CapabilityRegistry().select(_desktop_snapshot(execution_enabled=True))
-        self.assertIn("exec_run", selection.tool_names)
-        self.assertIn("exec_status", selection.schema_tool_names)
-        self.assertIn("exec_cancel", selection.tool_names)
+        self.assertIn("run_command", selection.tool_names)
+        self.assertIn("read_task_output", selection.schema_tool_names)
+        self.assertIn("cancel_task", selection.tool_names)
 
     def test_exec_tools_absent_when_disabled(self) -> None:
         selection = CapabilityRegistry().select(_desktop_snapshot(execution_enabled=False))
-        self.assertNotIn("exec_run", selection.tool_names)
-        self.assertNotIn("exec_run", selection.schema_tool_names)
+        self.assertNotIn("run_command", selection.tool_names)
+        self.assertNotIn("run_command", selection.schema_tool_names)
 
     def test_exec_tools_absent_in_qq_mode(self) -> None:
         selection = CapabilityRegistry().select(
             CapabilitySnapshot(client_mode=ClientMode.QQ_TEXT, execution_enabled=True)
         )
-        self.assertNotIn("exec_run", selection.tool_names)
-        self.assertNotIn("exec_run", selection.schema_tool_names)
+        self.assertNotIn("run_command", selection.tool_names)
+        self.assertNotIn("run_command", selection.schema_tool_names)
 
     def test_exec_tools_absent_in_qq_mode_without_host_gate(self) -> None:
         # EXECUTION_QQ_ENABLED=false must keep QQ free of any exec tool/placeholder,
         # even when the provider is present.
         selection = CapabilityRegistry().select(_qq_snapshot(execution_enabled=True))
-        self.assertNotIn("exec_run", selection.tool_names)
-        self.assertNotIn("exec_run", selection.schema_tool_names)
-        self.assertNotIn("exec_status", selection.schema_tool_names)
-        self.assertNotIn("exec_cancel", selection.schema_tool_names)
-        exec_disclosures = [d for d in selection.disclosures if "exec_run" in d.tool_names]
+        self.assertNotIn("run_command", selection.tool_names)
+        self.assertNotIn("run_command", selection.schema_tool_names)
+        self.assertNotIn("read_task_output", selection.schema_tool_names)
+        self.assertNotIn("cancel_task", selection.schema_tool_names)
+        exec_disclosures = [d for d in selection.disclosures if "run_command" in d.tool_names]
         self.assertEqual(exec_disclosures, [])
-        self.assertFalse(any("exec_run" in hint for hint in selection.light_hints))
+        self.assertFalse(any("run_command" in hint for hint in selection.light_hints))
 
     def test_exec_tools_selected_for_qq_master_when_host_gate_on(self) -> None:
         selection = CapabilityRegistry().select(_qq_snapshot(execution_enabled=True, execution_qq_enabled=True))
-        self.assertIn("exec_run", selection.tool_names)
-        self.assertIn("exec_status", selection.schema_tool_names)
-        self.assertIn("exec_cancel", selection.tool_names)
-        qq_hints = [hint for hint in selection.light_hints if "exec_run" in hint]
+        self.assertIn("run_command", selection.tool_names)
+        self.assertIn("read_task_output", selection.schema_tool_names)
+        self.assertIn("cancel_task", selection.tool_names)
+        qq_hints = [hint for hint in selection.light_hints if "run_command" in hint]
         self.assertTrue(qq_hints)
         self.assertIn("当前 QQ 会话已由主人开放", qq_hints[0])
         self.assertIn("QQ Bot 后端所在机器", qq_hints[0])
 
     def test_exec_tools_absent_for_qq_master_when_execution_disabled(self) -> None:
         selection = CapabilityRegistry().select(_qq_snapshot(execution_enabled=False, execution_qq_enabled=False))
-        self.assertNotIn("exec_run", selection.schema_tool_names)
+        self.assertNotIn("run_command", selection.schema_tool_names)
 
     def test_provider_unavailable_stays_in_schema_with_unavailable_disclosure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,17 +171,17 @@ class ExecCapabilityModuleTests(unittest.TestCase):
             index = ServerLocalOfferIndex()
             index.replace_handlers(
                 {
-                    "exec_run": handler,
-                    "exec_status": ExecRunToolHandler(execution_provider=provider),
-                    "exec_cancel": ExecRunToolHandler(execution_provider=provider),
+                    "run_command": handler,
+                    "read_task_output": ExecRunToolHandler(execution_provider=provider),
+                    "cancel_task": ExecRunToolHandler(execution_provider=provider),
                 }
             )
             registry = CapabilityRegistry(server_offer_index=index)
             selection = registry.select(_desktop_snapshot(execution_enabled=True))
             # Schema keeps the tool (stable), but it is not executable and the
             # disclosure is a structured unavailable, not a removed tool.
-            self.assertIn("exec_run", selection.schema_tool_names)
-            self.assertNotIn("exec_run", selection.tool_names)
+            self.assertIn("run_command", selection.schema_tool_names)
+            self.assertNotIn("run_command", selection.tool_names)
             states = {str(d.state).lower() for d in selection.disclosures}
             self.assertIn("unavailable", states)
 
@@ -306,9 +308,9 @@ class ExecEngineProviderTests(unittest.TestCase):
 
     def _native_schema_dump(self, provider) -> str:
         handlers = {
-            "exec_run": ExecRunToolHandler(execution_provider=provider),
-            "exec_status": ExecStatusToolHandler(execution_provider=provider),
-            "exec_cancel": ExecCancelToolHandler(execution_provider=provider),
+            "run_command": ExecRunToolHandler(execution_provider=provider),
+            "read_task_output": ExecStatusToolHandler(execution_provider=provider),
+            "cancel_task": ExecCancelToolHandler(execution_provider=provider),
         }
         specs = build_openai_native_tool_specs(handlers, allowed_tool_names=set(handlers))
         return json.dumps(
@@ -332,7 +334,7 @@ class ExecEngineProviderTests(unittest.TestCase):
                 self._native_schema_dump(ready_provider),
             )
             names = {spec["function"]["name"] for spec in json.loads(self._native_schema_dump(ready_provider))}
-            self.assertEqual(names, {"exec_run", "exec_status", "exec_cancel"})
+            self.assertEqual(names, {"run_command", "read_task_output", "cancel_task"})
 
     def test_native_exec_schema_is_deterministic_across_repeated_rounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,13 +354,13 @@ class ExecEngineProviderTests(unittest.TestCase):
             modules=tuple(module for module in registry.modules if module.name != "execution")
         ).select(snapshot)
         self.assertEqual(selection, baseline_without_execution_module)
-        self.assertNotIn("exec_run", selection.schema_tool_names)
-        self.assertNotIn("exec_run", selection.tool_names)
-        self.assertNotIn("exec_status", selection.tool_names)
-        self.assertNotIn("exec_cancel", selection.tool_names)
-        exec_disclosures = [d for d in selection.disclosures if "exec_run" in d.tool_names]
+        self.assertNotIn("run_command", selection.schema_tool_names)
+        self.assertNotIn("run_command", selection.tool_names)
+        self.assertNotIn("read_task_output", selection.tool_names)
+        self.assertNotIn("cancel_task", selection.tool_names)
+        exec_disclosures = [d for d in selection.disclosures if "run_command" in d.tool_names]
         self.assertEqual(exec_disclosures, [])
-        self.assertFalse(any("exec_run" in hint for hint in selection.light_hints))
+        self.assertFalse(any("run_command" in hint for hint in selection.light_hints))
 
         engine = object.__new__(AkaneMemoryEngine)
         engine._resolve_tool_handlers = lambda **_kwargs: {}
@@ -366,9 +368,9 @@ class ExecEngineProviderTests(unittest.TestCase):
             allow_tool_call=True,
             capability_selection=selection,
         )
-        self.assertNotIn("exec_run", prompt_context)
-        self.assertNotIn("exec_status", prompt_context)
-        self.assertNotIn("exec_cancel", prompt_context)
+        self.assertNotIn("run_command", prompt_context)
+        self.assertNotIn("read_task_output", prompt_context)
+        self.assertNotIn("cancel_task", prompt_context)
         self.assertNotIn("本机命令执行", prompt_context)
         self.assertNotIn("宿主在本机启用", prompt_context)
 

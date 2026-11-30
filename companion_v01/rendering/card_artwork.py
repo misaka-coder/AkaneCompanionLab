@@ -189,3 +189,25 @@ def cached_card(cache_dir: Path, prefix: str, signature: dict[str, Any], paint: 
             except OSError:
                 pass
     return path
+
+
+def image_signature(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else ""
+    except OSError:
+        return ""
+
+
+def paste_artwork(canvas, path, box):
+    """Unreadable artwork must not break a shelf or hide its text."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as source:
+            image = source.convert("RGBA")
+            image.thumbnail((box[2], box[3]), Image.Resampling.LANCZOS)
+            canvas.paste(image, (box[0] + (box[2] - image.width) // 2,
+                                 box[1] + (box[3] - image.height) // 2), image)
+            image.close()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        pass

@@ -9,8 +9,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.plugin_tasks import HostTaskProvider
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.plugins.host_services.tasks import HostTaskProvider
 
 
 def _invocation(
@@ -349,7 +350,8 @@ class PluginTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 """
                 import json
                 import sys
-                from companion_v01.host_jobs import HostJobOwner, HostJobStore
+                from companion_v01.jobs.contracts import HostJobOwner
+                from companion_v01.jobs.store.service import HostJobStore
 
                 store = HostJobStore(sys.argv[1])
                 before = store.get(sys.argv[2], owner=HostJobOwner("profile", "session"))
@@ -519,7 +521,8 @@ class PluginTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     """
                     import json
                     import sys
-                    from companion_v01.host_jobs import HostJobOwner, HostJobStore
+                    from companion_v01.jobs.contracts import HostJobOwner
+                    from companion_v01.jobs.store.service import HostJobStore
 
                     store = HostJobStore(sys.argv[1])
                     owner = HostJobOwner("profile", "session")

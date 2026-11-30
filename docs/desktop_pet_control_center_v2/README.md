@@ -16,9 +16,8 @@ The implementation has a small component/store/bridge boundary, reads only real 
 - `../../desktop_pet_next/control-center-lab.html` — canonical Vite/Tauri settings entry.
 - `../../desktop_pet_next/control-center-v2.html` — stale-link compatibility redirect to the canonical entry.
 - `../../desktop_pet_next/src/control-center-v2/` — componentized shell, Overview, Character & Appearance, shared action primitive, store, host bridge, and real-snapshot view model.
-- `../control_center_view_model_split_v1.md` — domain projection owners, shared command matching, and failure/scope regression checks.
-- `../control_center_app_split_v1.md` — application controllers, async form/draft ownership, render policy and lifecycle checks.
-- `../control_center_bridge_split_v1.md` — host boundary, scoped reads, independent refreshes, action confirmation and subscription cleanup.
+- [Runtime contract](../control-center-lab-contract.md) — current projection/application/bridge owners, scoped reads and command-result matching.
+- [Desktop development map](../../desktop_pet_next/README.md) — production entry, current conversation transport and verification by change scope.
 
 ## Local preview
 
@@ -88,9 +87,9 @@ The 2026-08-21 acceptance pass covered real Tauri connection loss, window chrome
    新增 action ID 时先在 `src/control-center/action-router.js:CONTROL_CENTER_ACTIONS` 声明；只有走主窗口命令链的动作才在上述契约中增加 spec。`CONTROL_CENTER_BRIDGED_ACTION_IDS` 从动作声明派生，不手工维护。
 3. **主窗口调用领域方法**：事件经 `data-source/tauri.js` 发布 `settingsCommand`，进入主窗口 `src/pet/settings.js:executeSettingsCommand`，调用 `voicePort.setVoiceVolume(Number(payload.value))`。
 4. **统一补齐回执**：`executeSettingsCommand` 退出边界由宿主统一补齐 `command`、`operationId` 与时间戳；若业务处理器返回了对象（包含失败或非终态），其真实结果被原样保留，遗漏 `operationId` 不会把失败伪造成成功。
-5. **确认与反馈**：`src/control-center-v2/view-model/action-results.js:isObservedActionConfirmation` 确认快照状态匹配（对于已空闲的语音和回复再次停止，匹配成功回执与已停止状态即可确认，不再死等超时）。
+5. **确认与反馈**：派发前由 `bridge/actions.js` 登记 operationId；主窗口完成后独立发送 `SETTINGS_RESULT_EVENT`，普通 `SETTINGS_SNAPSHOT_EVENT` 只传当前状态。`bridge/confirmation.js` 保留该操作自己的结果，再由 `view-model/action-results.js:isObservedActionConfirmation` 核对回执和观察状态；缺失结果保持未确认，重复或迟到结果不代替别的操作。对于已空闲的语音和回复再次停止，匹配成功回执与已停止状态即可确认。
 6. **验证测试**：
-   - 合约与回执回归：`node --test scripts/settings-command-results.test.mjs`
+   - 合约与回执回归：`node --test scripts/settings-command-results.test.mjs scripts/settings-operation-events.test.mjs`
    - 全动作 smoke：`node scripts/control-center-action-bridge-smoke.mjs`
 
 ### 其它入口类型（不走主窗口事件链）
@@ -98,4 +97,15 @@ The 2026-08-21 acceptance pass covered real Tauri connection loss, window chrome
 并非所有设置动作都需要登记进主窗口事件。开发者应按业务归属选择实际专用入口：
 
 - **直接窗口 / 宿主 invoke**：如 `workspace.open`（打开工作区）、`character.openWorkshop`（工坊）、`window.close`（关闭窗口），由 `src/control-center/data-source/tauri.js` 直接调用 Tauri IPC 或窗口 API，不向主窗口发布 `settingsCommand`。
-- **后端业务动作**：如模型服务配置（`abilities.provider.*`）、MCP 管理（`abilities.mcp.*`）、插件（`abilities.plugin.*`）、记忆设置（`memory.*`）和 QQ 接入（`qq.setup.*`），走各自专用 HTTP 路由或业务管理器（如 `model-service.js`、`qq-setup.js`），保持清晰的边界与失败反馈。
+- **后端业务动作**：如模型服务配置（`model.*`）、其他能力提供商（`abilities.provider.*`）、MCP 管理（`abilities.mcp.*`）、插件（`abilities.plugin.*`）、记忆设置（`memory.*`）和 QQ 接入（`qq.setup.*`），走各自专用 HTTP 路由或业务管理器（如 `model-service.js`、`qq-setup.js`），保持清晰的边界与失败反馈。
+
+### 模型服务预设
+
+模型服务页的「模型组合预设」保存主模型、视觉和子代理整套配置，生图独立。新增/编辑使用独立表单，选择不改当前表单，应用只提交已保存 ID；当前连接卡片只显示生效配置。旧版仅主模型预设明确标记，可编辑升级。读取接口只提供密钥存在状态。
+
+- `src/control-center-v2/model-service.js`：公开目录、当前草稿与三类模型组合草稿投影；`model.preset.save/delete/apply` 分别映射 `presets-save`、`presets-delete`、现有 `save` 操作。
+- `app/model.js`：选择、表单读取和异步动作；复用编辑版本、重复触发与 Bot 作用域隔离，实际保存后采用后端返回的配置。
+- `components/model.js`、`components/model-configuration.js`、`styles.css`：预设列表、独立编辑器、复用的三类模型字段和操作反馈；`app/render-policy.js` 负责相应重绘，密钥仅以是否有值参与重绘判断。
+- 后端由 `routes/model_services.py` 接入共享 `configuration/models/service.py`；QQ `/预设` 使用相同准备和生效服务。接口、范围与使用步骤见[模型服务预设](../model_service_presets_v1.md)。
+
+验证：`node --test scripts/control-center-model-presets.test.mjs scripts/control-center-subagent-model.test.mjs scripts/control-center-app.test.mjs`；`node scripts/control-center-browser-smoke.mjs` 检查真实页面的保存、选择、测试、应用与删除；构建用 `npm run build`。浏览器 smoke 使用隔离夹具，不修改用户连接。

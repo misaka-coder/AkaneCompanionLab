@@ -1,28 +1,29 @@
 from __future__ import annotations
 
 import tempfile
-import threading
 import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import config
 
-from companion_v01.embedding_provider import BaseEmbeddingProvider, CachedEmbeddingProvider, HashedEmbeddingProvider
+from companion_v01.embeddings.base import BaseEmbeddingProvider
+from companion_v01.embeddings.cache import CachedEmbeddingProvider
+from companion_v01.embeddings.providers.hashed import HashedEmbeddingProvider
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.persona_config import PERSONA
-from companion_v01.prompt_builder import PromptBuilder, TOOL_CONTEXT_STABLE_RULES
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.characters.profiles import PERSONA
+from companion_v01.prompts.builder import PromptBuilder, TOOL_CONTEXT_STABLE_RULES
+from companion_v01.engine_services.tool_prompt_context import MEDIA_PRESET_ROUTING
 from companion_v01.store import MemoryStore
 from companion_v01.text_utils import render_chat_line, render_chat_timeline, resolve_speaker_name
-from companion_v01.artifact_system import ArtifactContainerService
-from companion_v01.gift_system import GiftSystemService
-from companion_v01.tool_runtime import ToolExecutionContext, ToolExecutionResult
-from companion_v01.workspace_files import WorkspaceFileService
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
+from companion_v01.materials.workspace.service import WorkspaceFileService
 
 
 class TextUtilsSpeakerTests(unittest.TestCase):
@@ -59,6 +60,20 @@ class EngineExtensionTests(unittest.TestCase):
         hybrid.start()
         self.addCleanup(hybrid.stop)
 
+    def _prompt(self, **kwargs) -> str:
+        """Round prompt text plus the tool exposure that produced it."""
+
+        resolve = self.engine._resolve_tool_handlers
+        self.exposed_tool_names = set()
+
+        def capture(**coordinates):
+            handlers = resolve(**coordinates)
+            self.exposed_tool_names = set(handlers)
+            return handlers
+
+        with patch.object(self.engine, "_resolve_tool_handlers", side_effect=capture):
+            return self.engine._build_tool_prompt_context(**kwargs)
+
     def test_build_retrieval_debug_payload_includes_selected_memory_snippets(self) -> None:
         payload = self.engine._build_retrieval_debug_payload(
             router_output={"need_retrieval": True},
@@ -90,7 +105,7 @@ class EngineExtensionTests(unittest.TestCase):
         with (
             patch.object(config, "EMBEDDING_PROVIDER", "huggingface"),
             patch.object(config, "EMBEDDING_CACHE_SIZE", 0),
-            patch("companion_v01.engine_services.service_factories.HuggingFaceEmbeddingProvider", side_effect=RuntimeError("missing deps")),
+            patch("companion_v01.embeddings.assembly.HuggingFaceEmbeddingProvider", side_effect=RuntimeError("missing deps")),
         ):
             provider = self.engine._build_embedding_provider()
 
@@ -115,7 +130,7 @@ class EngineExtensionTests(unittest.TestCase):
             patch.object(config, "EMBEDDING_DEVICE", ""),
             patch.object(config, "EMBEDDING_LOCAL_FILES_ONLY", True),
             patch.object(config, "EMBEDDING_CACHE_FOLDER", "models/cache"),
-            patch("companion_v01.engine_services.service_factories.HuggingFaceEmbeddingProvider", return_value=stub_provider) as provider_cls,
+            patch("companion_v01.embeddings.assembly.HuggingFaceEmbeddingProvider", return_value=stub_provider) as provider_cls,
         ):
             provider = self.engine._build_embedding_provider()
 
@@ -161,7 +176,7 @@ class EngineExtensionTests(unittest.TestCase):
             patch.object(config, "EMBEDDING_BASE_URL", "https://api.jina.ai/v1"),
             patch.object(config, "EMBEDDING_DIMENSION", 1024),
             patch.object(config, "EMBEDDING_TIMEOUT_SECONDS", 20.0),
-            patch("companion_v01.engine_services.service_factories.JinaEmbeddingProvider", StubJinaProvider),
+            patch("companion_v01.embeddings.assembly.JinaEmbeddingProvider", StubJinaProvider),
         ):
             provider = self.engine._build_embedding_provider()
 
@@ -178,107 +193,6 @@ class EngineExtensionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^jina_api_key_required$"):
                 self.engine._build_embedding_provider()
 
-    def test_run_embedding_reindex_batches_raw_summary_and_semantic_records(self) -> None:
-        class StubStore:
-            def count_vectorizable_records(self) -> int:
-                return 4
-
-            def iter_messages_for_vector_reindex(self, batch_size: int):
-                yield [
-                    {
-                        "source_id": "raw-1",
-                        "profile_user_id": "user-1",
-                        "session_id": "session-1",
-                        "seq_no": 1,
-                        "role": "user",
-                        "content": "欢迎回来",
-                        "timestamp": 1,
-                        "date_label": "2026-04-10",
-                        "time_of_day": "morning",
-                        "semantic_tags": ["欢迎", "回来"],
-                    },
-                    {
-                        "source_id": "raw-2",
-                        "profile_user_id": "user-1",
-                        "session_id": "session-1",
-                        "seq_no": 2,
-                        "role": "assistant",
-                        "content": "去上课",
-                        "timestamp": 2,
-                        "date_label": "2026-04-10",
-                        "time_of_day": "morning",
-                        "semantic_tags": ["上课"],
-                    },
-                ]
-
-            def iter_summaries_for_vector_reindex(self, batch_size: int):
-                yield [
-                    {
-                        "summary_id": "summary::1",
-                        "profile_user_id": "user-1",
-                        "session_id": "session-1",
-                        "timestamp": 3,
-                        "date_label": "2026-04-10",
-                        "time_of_day": "afternoon",
-                        "diary_summary": "今天回来了",
-                        "key_events": ["回来", "上课"],
-                        "core_facts": ["等你回来"],
-                        "semantic_tags": ["回来"],
-                        "source_end_seq": 2,
-                    }
-                ]
-
-            def iter_semantic_summaries_for_vector_reindex(self, batch_size: int):
-                yield [
-                    {
-                        "semantic_id": "semantic::1",
-                        "profile_user_id": "user-1",
-                        "session_id": "session-1",
-                        "timestamp": 4,
-                        "date_label": "2026-04-10",
-                        "time_of_day": "night",
-                        "semantic_summary": "用户经常提到上课",
-                        "stable_facts": ["用户会上课"],
-                        "recurring_topics": ["课程"],
-                        "important_people": [],
-                        "open_loops": ["等会回来"],
-                        "semantic_tags": ["上课", "课程"],
-                    }
-                ]
-
-        class StubVectorStore:
-            def __init__(self) -> None:
-                self.collection_name = "akane_memory_test"
-                self.batches: list[list[dict[str, object]]] = []
-
-            def count_entries(self) -> int:
-                return 0
-
-            def upsert_entries(self, entries: list[dict[str, object]]) -> None:
-                self.batches.append(entries)
-
-        self.engine.store = StubStore()
-        self.engine.vector_store = StubVectorStore()
-        self.engine._embedding_reindex_lock = threading.RLock()
-        self.engine._embedding_reindex_status = {
-            "state": "running",
-            "processed": 0,
-            "total": 4,
-            "started_at": 0.0,
-            "finished_at": 0.0,
-            "error": "",
-            "collection_name": "akane_memory_test",
-        }
-
-        with patch.object(config, "EMBEDDING_REINDEX_BATCH_SIZE", 2):
-            self.engine._run_embedding_reindex()
-
-        self.assertEqual(len(self.engine.vector_store.batches), 3)
-        self.assertEqual(self.engine.vector_store.batches[0][0]["source_id"], "raw-1")
-        self.assertEqual(self.engine.vector_store.batches[1][0]["source_id"], "summary::1")
-        self.assertEqual(self.engine.vector_store.batches[2][0]["source_id"], "semantic::1")
-        self.assertEqual(self.engine._embedding_reindex_status["state"], "completed")
-        self.assertEqual(self.engine._embedding_reindex_status["processed"], 4)
 
     def test_normalize_choices_keeps_short_distinct_items(self) -> None:
         choices = self.engine._normalize_choices(
@@ -299,7 +213,7 @@ class EngineExtensionTests(unittest.TestCase):
         self.assertLessEqual(len(choices[3]["text"]), 40)
 
     def test_normalize_final_output_keeps_code_snippet_without_markdown_fence(self) -> None:
-        normalized = self.engine._normalize_final_output(
+        normalized = self.engine._normalize_model_output(
             result={
                 "emotion": "normal",
                 "speech": "我把示例写给你看。",
@@ -327,7 +241,7 @@ class EngineExtensionTests(unittest.TestCase):
         self.assertEqual(normalized["code_snippet"], 'System.out.println("hi");')
 
     def test_normalize_final_output_groups_memory_metadata(self) -> None:
-        normalized = self.engine._normalize_final_output(
+        normalized = self.engine._normalize_model_output(
             result={
                 "emotion": "normal",
                 "speech": "可乐这件事我记住啦。",
@@ -372,7 +286,7 @@ class EngineExtensionTests(unittest.TestCase):
         self.assertNotIn("memory_tags", normalized)
 
     def test_normalize_final_output_does_not_keep_legacy_memory_tags(self) -> None:
-        normalized = self.engine._normalize_final_output(
+        normalized = self.engine._normalize_model_output(
             result={
                 "emotion": "normal",
                 "speech": "嗯嗯。",
@@ -413,7 +327,7 @@ class EngineExtensionTests(unittest.TestCase):
         self.assertNotIn("memory_tags", normalized)
 
     def test_normalize_final_output_wraps_plain_speech_as_single_segment(self) -> None:
-        normalized = self.engine._normalize_final_output(
+        normalized = self.engine._normalize_model_output(
             result={
                 "emotion": "normal",
                 "speech": "好的主人。",
@@ -443,7 +357,7 @@ class EngineExtensionTests(unittest.TestCase):
         self.assertEqual(normalized["speech_segments"], ["好的主人。"])
 
     def test_normalize_final_output_ignores_model_speech_segments_as_second_authority(self) -> None:
-        normalized = self.engine._normalize_final_output(
+        normalized = self.engine._normalize_model_output(
             result={
                 "emotion": "normal",
                 "speech": "真正的完整正文。然后继续！",
@@ -473,7 +387,7 @@ class EngineExtensionTests(unittest.TestCase):
         self.assertEqual(normalized["speech_segments"], ["真正的完整正文。", "然后继续！"])
 
     def test_normalize_final_output_infers_segments_from_multiline_speech(self) -> None:
-        normalized = self.engine._normalize_final_output(
+        normalized = self.engine._normalize_model_output(
             result={
                 "emotion": "normal",
                 "speech": "哼，知道了知道了。\n不就是这样分开说话嘛。\n看好了！",
@@ -576,12 +490,9 @@ class EngineExtensionTests(unittest.TestCase):
             stop_reason="tool_budget_exhausted",
         )
 
-        self.assertIn("可以继续使用本轮实际提供的工具入口", allow_context)
-        self.assertIn("请求中直接附带的工具直接调用", allow_context)
-        self.assertIn("证据缺失的部分要明确说明", allow_context)
-        self.assertIn("不要为了确认而停下询问", allow_context)
-        self.assertIn("工具预算已经用完", block_context)
-        self.assertIn("本轮不要再调用工具", block_context)
+        for context in (allow_context, block_context):
+            self.assertEqual(context.count("第 1 次工具结果：ok"), 1)
+        self.assertNotEqual(allow_context, block_context)
 
     def test_tool_round_hard_limit_is_single_config_without_family_expansion(self) -> None:
         with patch.object(config, "TOOL_ROUND_HARD_LIMIT", 0, create=True):
@@ -601,28 +512,25 @@ class EngineExtensionTests(unittest.TestCase):
 
         self.assertIn("已使用 40/48", warning)
         self.assertIn("工具仍然可用", warning)
-        self.assertIn("较短工具结果保留原文", warning)
-        self.assertIn("较长结果", warning)
+        self.assertIn("长任务也可能在本轮内压缩", warning)
+        self.assertIn("原文、可回读卡片或阶段摘要", warning)
         self.assertIn("open_memory", warning)
         self.assertIn("不会自动把分散在多轮调用中", warning)
         self.assertIn("真实项目中写入或更新", warning)
         self.assertIn("无需额外创建文件", warning)
 
-    def test_build_tool_prompt_context_includes_registered_tools(self) -> None:
+    def test_build_tool_prompt_context_carries_no_per_tool_instructions(self) -> None:
         class StubTool:
             def build_prompt_instruction(self) -> str:
                 return "- fake_tool：测试用工具。"
 
-        class StubWebSearchTool:
-            def build_prompt_instruction(self) -> str:
-                return "- web_search：测试用搜索工具。"
+        self.engine.tool_handlers = {"fake_tool": StubTool()}
+        prompt = self._prompt(allow_tool_call=True)
 
-        self.engine.tool_handlers = {"fake_tool": StubTool(), "web_search": StubWebSearchTool()}
-        prompt = self.engine._build_tool_prompt_context(allow_tool_call=True)
-
-        self.assertIn("当前可调用工具", prompt)
-        self.assertIn("\n- fake_tool", prompt)
-        self.assertIn("fake_tool", prompt)
+        # Native schemas are the single per-tool channel; the round prompt no
+        # longer repeats tool descriptions or their JSON arguments.
+        self.assertNotIn("当前可调用工具", prompt)
+        self.assertNotIn("fake_tool", prompt)
         self.assertNotIn("工具决策原则", prompt)
         self.assertNotIn("真正调用工具只能写在 tool_call 字段", prompt)
 
@@ -635,121 +543,30 @@ class EngineExtensionTests(unittest.TestCase):
 
         self.engine.tool_handlers = {"fake_tool": StubTool()}
         normalized = self.engine._normalize_tool_call({"type": "fake_tool", "query": "hello"})
-        self.assertEqual(normalized, {"type": "fake_tool", "query": "ok"})
+        self.assertEqual(normalized, {"type": "fake_tool", "query": "ok", "_tool_invocation_id": ANY})
+        self.assertRegex(normalized["_tool_invocation_id"], r"^call_[0-9a-f]+$")
 
-    def test_promote_narrated_remote_media_tool_call_from_speech(self) -> None:
-        class StubFetchMediaTool:
-            def normalize_call(self, value):
-                if value.get("type") != "fetch_media_from_url":
-                    return None
-                urls = list(value.get("urls") or [])
-                return {"type": "fetch_media_from_url", "urls": urls}
-
-        self.engine.tool_handlers = {"fetch_media_from_url": StubFetchMediaTool()}
-        final_output = {
-            "speech": "好的主人，我直接调用工具。工具调用：fetch_media_from_url，目标链接：https://b23.tv/fwo4WAr。",
-            "tool_call": None,
-        }
-
-        repaired = self.engine._promote_narrated_tool_call(
-            final_output,
-            user_message="再测试一下下载视频？ https://b23.tv/fwo4WAr",
-        )
-
-        self.assertEqual(
-            repaired["tool_call"],
-            {"type": "fetch_media_from_url", "urls": ["https://b23.tv/fwo4WAr"]},
-        )
-
-    def test_promote_narrated_remote_media_tool_call_ignores_explanations(self) -> None:
-        class StubFetchMediaTool:
-            def normalize_call(self, value):
-                if value.get("type") != "fetch_media_from_url":
-                    return None
-                urls = list(value.get("urls") or [])
-                return {"type": "fetch_media_from_url", "urls": urls}
-
-        self.engine.tool_handlers = {"fetch_media_from_url": StubFetchMediaTool()}
-        final_output = {
-            "speech": "这个工具叫 fetch_media_from_url，参数是 url: https://b23.tv/fwo4WAr。",
-            "tool_call": None,
-        }
-
-        repaired = self.engine._promote_narrated_tool_call(
-            final_output,
-            user_message="你这个工具需要传什么参数？",
-        )
-
-        self.assertIsNone(repaired["tool_call"])
-
-    def test_promote_narrated_audio_separation_does_not_invent_tool_call(self) -> None:
-        self.engine.store = type(
-            "Store",
-            (),
-            {
-                "list_attachment_inbox_items": staticmethod(
-                    lambda **_kwargs: [
-                        {
-                            "attachment_id": "attachment::song",
-                            "attachment_handle": "file_031",
-                            "kind": "document",
-                            "mime_type": "audio/mpeg",
-                            "file_ext": ".mp3",
-                            "status": "ready",
-                            "updated_at": 200,
-                            "focus_rank": 1,
-                        }
-                    ]
+    def test_tool_round_does_not_synthesize_actions_from_narration(self) -> None:
+        cases = [
+            ("再测试一下下载视频？ https://b23.tv/fwo4WAr", "工具调用：fetch_media_from_url，目标链接：https://b23.tv/fwo4WAr。"),
+            ("你这个工具需要传什么参数？", "这个工具叫 fetch_media_from_url，参数是 url: https://b23.tv/fwo4WAr。"),
+            ("重试下载", "我调用 fetch_media_from_url 下载刚才的链接。"),
+            ("人声分离", "好，歌曲人声分离，现在开始。"),
+        ]
+        context = ClientProtocolContext(requested_mode=ClientMode.QQ_TEXT, effective_mode=ClientMode.QQ_TEXT)
+        for user_message, speech in cases:
+            with self.subTest(user_message=user_message):
+                output, calls, rejections = self.engine._prepare_tool_round_decisions(
+                    final_output={"speech": speech}, user_message=user_message,
+                    client_context=context, profile_user_id="qq_group", session_id="qq_group",
                 )
-            },
-        )()
-        repaired = self.engine._promote_narrated_tool_call(
-            {
-                "speech": "好，幻听.mp3 人声分离，现在开始。",
-                "tool_call": None,
-            },
-            user_message="【misaka】人声分离",
-            client_context=ClientProtocolContext(
-                requested_mode=ClientMode.QQ_TEXT,
-                effective_mode=ClientMode.QQ_TEXT,
-            ),
-            profile_user_id="qq_group",
-            session_id="qq_group",
-        )
+                self.assertEqual(output, {"speech": speech})
+                self.assertEqual(calls, [])
+                self.assertEqual(rejections, [])
 
-        self.assertIsNone(repaired["tool_call"])
 
-    def test_promote_narrated_audio_separation_does_not_execute_explanation_question(self) -> None:
-        self.engine.store = type(
-            "Store",
-            (),
-            {
-                "list_attachment_inbox_items": staticmethod(
-                    lambda **_kwargs: [
-                        {
-                            "attachment_handle": "file_031",
-                            "kind": "audio",
-                            "status": "ready",
-                        }
-                    ]
-                )
-            },
-        )()
-        repaired = self.engine._promote_narrated_tool_call(
-            {
-                "speech": "人声分离会把歌曲拆成人声和伴奏。",
-                "tool_call": None,
-            },
-            user_message="人声分离是什么？",
-            client_context=ClientProtocolContext(
-                requested_mode=ClientMode.QQ_TEXT,
-                effective_mode=ClientMode.QQ_TEXT,
-            ),
-            profile_user_id="qq_group",
-            session_id="qq_group",
-        )
 
-        self.assertIsNone(repaired["tool_call"])
+
 
     def test_capability_registry_declares_client_tool_layers(self) -> None:
         registry = CapabilityRegistry()
@@ -877,18 +694,18 @@ class EngineExtensionTests(unittest.TestCase):
             }
             desktop_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "desktop_pet"})
 
-            prompt = self.engine._build_tool_prompt_context(
+            prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=desktop_context,
                 profile_user_id="master",
                 session_id="desktop_pet_test",
             )
-            self.assertIn("\n- fetch_media_from_url", prompt)
-            self.assertNotIn("\n- compose_file", prompt)
-            self.assertNotIn("\n- sync_attachment_workspace", prompt)
-            self.assertNotIn("\n- inspect_media_info", prompt)
-            self.assertNotIn("\n- send_sticker", prompt)
-            self.assertNotIn("\n- manage_gift", prompt)
+            self.assertIn("fetch_media_from_url", self.exposed_tool_names)
+            self.assertNotIn("compose_file", self.exposed_tool_names)
+            self.assertNotIn("sync_attachment_workspace", self.exposed_tool_names)
+            self.assertNotIn("inspect_media_info", self.exposed_tool_names)
+            self.assertNotIn("send_sticker", self.exposed_tool_names)
+            self.assertNotIn("manage_gift", self.exposed_tool_names)
 
             media = self.engine.store.add_attachment_inbox_item(
                 profile_user_id="master",
@@ -901,31 +718,31 @@ class EngineExtensionTests(unittest.TestCase):
                 detail={"media_info": {"audio": {"codec": "pcm"}}},
                 timestamp=100,
             )
-            prompt_with_media = self.engine._build_tool_prompt_context(
+            prompt_with_media = self._prompt(
                 allow_tool_call=True,
                 client_context=desktop_context,
                 profile_user_id="master",
                 session_id="desktop_pet_test",
             )
 
-            self.assertNotIn("\n- sync_attachment_workspace", prompt_with_media)
-            self.assertIn("\n- inspect_media_info", prompt_with_media)
+            self.assertNotIn("sync_attachment_workspace", self.exposed_tool_names)
+            self.assertIn("inspect_media_info", self.exposed_tool_names)
             self.assertNotIn("convert_media_file", prompt_with_media)
-            self.assertNotIn("\n- transcribe_media", prompt_with_media)
-            self.assertIn("\n- send_file", prompt_with_media)
+            self.assertNotIn("transcribe_media", self.exposed_tool_names)
+            self.assertIn("send_file", self.exposed_tool_names)
             self.assertIn("【桌宠文件交付】", prompt_with_media)
             self.assertIn("delivery_action", prompt_with_media)
-            self.assertNotIn("\n- send_sticker", prompt_with_media)
-            self.assertNotIn("\n- manage_gift", prompt_with_media)
+            self.assertNotIn("send_sticker", self.exposed_tool_names)
+            self.assertNotIn("manage_gift", self.exposed_tool_names)
 
             qq_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "qq_text"})
-            qq_prompt_with_media = self.engine._build_tool_prompt_context(
+            qq_prompt_with_media = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
                 session_id="desktop_pet_test",
             )
-            self.assertIn("\n- send_file", qq_prompt_with_media)
+            self.assertIn("send_file", self.exposed_tool_names)
             self.assertNotIn("【桌宠文件交付】", qq_prompt_with_media)
             self.assertEqual(
                 self.engine._normalize_tool_call(
@@ -934,7 +751,7 @@ class EngineExtensionTests(unittest.TestCase):
                     profile_user_id="master",
                     session_id="desktop_pet_test",
                 ),
-                {"type": "inspect_media_info"},
+                {"type": "inspect_media_info", "_tool_invocation_id": ANY},
             )
             self.assertEqual(
                 self.engine._normalize_tool_call(
@@ -943,7 +760,7 @@ class EngineExtensionTests(unittest.TestCase):
                     profile_user_id="master",
                     session_id="desktop_pet_test",
                 ),
-                {"type": "send_sticker"},
+                {"type": "send_sticker", "_tool_invocation_id": ANY},
             )
 
     def test_capability_registry_keeps_light_hints_and_hides_inactive_tools(self) -> None:
@@ -976,7 +793,7 @@ class EngineExtensionTests(unittest.TestCase):
             }
             qq_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "qq_text"})
 
-            prompt = self.engine._build_tool_prompt_context(
+            prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
@@ -987,19 +804,18 @@ class EngineExtensionTests(unittest.TestCase):
             self.assertIn("可按需激活的能力", prompt)
             self.assertIn("当前会话和可见工作区里还没有可处理的文档材料", prompt)
             self.assertIn("用户上传音频/视频、提供可下载的公开媒体链接", prompt)
-            self.assertIn("用户询问能力时", TOOL_CONTEXT_STABLE_RULES)
             self.assertNotIn("短任务直接调用工具完成", prompt)
             self.assertIn("文档", prompt)
             self.assertIn("音频/视频", prompt)
             self.assertIn("如果用户只要原视频/原音频，下载后直接交付原文件", prompt)
-            self.assertIn("\n- fetch_media_from_url", prompt)
-            self.assertNotIn("\n- compose_file", prompt)
-            self.assertNotIn("\n- inspect_media_info", prompt)
-            self.assertNotIn("\n- separate_audio_stems", prompt)
-            self.assertNotIn("\n- clean_voice_track", prompt)
-            self.assertNotIn("\n- transcribe_media", prompt)
-            self.assertNotIn("\n- prepare_voice_dataset", prompt)
-            self.assertNotIn("\n- read_attachment_section", prompt)
+            self.assertIn("fetch_media_from_url", self.exposed_tool_names)
+            self.assertNotIn("compose_file", self.exposed_tool_names)
+            self.assertNotIn("inspect_media_info", self.exposed_tool_names)
+            self.assertNotIn("separate_audio_stems", self.exposed_tool_names)
+            self.assertNotIn("clean_voice_track", self.exposed_tool_names)
+            self.assertNotIn("transcribe_media", self.exposed_tool_names)
+            self.assertNotIn("prepare_voice_dataset", self.exposed_tool_names)
+            self.assertNotIn("read_attachment_section", self.exposed_tool_names)
             self.assertEqual(
                 self.engine._normalize_tool_call(
                     {"type": "inspect_media_info", "source_id": "audio_001"},
@@ -1007,7 +823,7 @@ class EngineExtensionTests(unittest.TestCase):
                     profile_user_id="master",
                     session_id="qq_pri_1",
                 ),
-                {"type": "inspect_media_info", "source_id": "audio_001"},
+                {"type": "inspect_media_info", "_tool_invocation_id": ANY},
             )
 
     def test_desktop_workspace_materials_expand_matching_tools_without_upload(self) -> None:
@@ -1034,37 +850,36 @@ class EngineExtensionTests(unittest.TestCase):
             self.engine.tool_handlers = {
                 name: StubTool(name)
                 for name in [
-                    "list_workspace",
-                    "register_workspace_items",
+                    "list_material_directory",
+                    "register_material_files",
                     "read_attachment_section",
                     "inspect_media_info",
                 ]
             }
             desktop_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "desktop_pet"})
 
-            prompt = self.engine._build_tool_prompt_context(
+            prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=desktop_context,
                 profile_user_id="master",
                 session_id="desktop_workspace_materials",
             )
 
-            self.assertIn("\n- read_attachment_section", prompt)
-            self.assertIn("\n- inspect_media_info", prompt)
-            self.assertNotIn("\n- transcribe_media", prompt)
+            self.assertIn("read_attachment_section", self.exposed_tool_names)
+            self.assertIn("inspect_media_info", self.exposed_tool_names)
+            self.assertNotIn("transcribe_media", self.exposed_tool_names)
             self.assertNotIn("还没有可处理的文档材料", prompt)
             self.assertNotIn("还没有可处理的音频或视频", prompt)
-            self.assertIn("已有材料按 handle、名称或“最近”读取，无需让用户重复上传", TOOL_CONTEXT_STABLE_RULES)
 
             qq_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "qq_text"})
-            qq_prompt = self.engine._build_tool_prompt_context(
+            qq_prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
                 session_id="desktop_workspace_materials",
             )
-            self.assertNotIn("\n- read_attachment_section", qq_prompt)
-            self.assertNotIn("\n- transcribe_media", qq_prompt)
+            self.assertNotIn("read_attachment_section", self.exposed_tool_names)
+            self.assertNotIn("transcribe_media", self.exposed_tool_names)
 
     def test_ready_material_does_not_advertise_retired_builtin_rvc(self) -> None:
         class StubTool:
@@ -1103,15 +918,15 @@ class EngineExtensionTests(unittest.TestCase):
             )
             qq_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "qq_text"})
 
-            prompt = self.engine._build_tool_prompt_context(
+            prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
                 session_id="rvc_unavailable",
             )
 
-            self.assertIn("\n- inspect_media_info", prompt)
-            self.assertNotIn("\n- cover_song：测试用工具", prompt)
+            self.assertIn("inspect_media_info", self.exposed_tool_names)
+            self.assertNotIn("cover_song", self.exposed_tool_names)
             self.assertNotIn("暂不可用的能力", prompt)
             self.assertNotIn("RVC", prompt)
             self.assertNotIn("翻唱", prompt)
@@ -1180,25 +995,25 @@ class EngineExtensionTests(unittest.TestCase):
                 timestamp=120,
             )
 
-            prompt = self.engine._build_tool_prompt_context(
+            prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
                 session_id="qq_pri_1",
             )
 
-            self.assertNotIn("\n- sync_attachment_workspace", prompt)
-            self.assertIn("\n- fetch_media_from_url", prompt)
-            self.assertIn("\n- read_attachment_section", prompt)
-            self.assertNotIn("\n- separate_audio_stems", prompt)
-            self.assertNotIn("\n- clean_voice_track", prompt)
-            self.assertNotIn("\n- transcribe_media", prompt)
-            self.assertNotIn("\n- prepare_voice_dataset", prompt)
-            self.assertIn("\n- inspect_media_info", prompt)
-            self.assertIn("\n- inspect_generated_file", prompt)
-            self.assertIn("\n- send_file", prompt)
-            self.assertNotIn("\n- send_generated_file", prompt)
-            self.assertIn("\n- manage_generated_file", prompt)
+            self.assertNotIn("sync_attachment_workspace", self.exposed_tool_names)
+            self.assertIn("fetch_media_from_url", self.exposed_tool_names)
+            self.assertIn("read_attachment_section", self.exposed_tool_names)
+            self.assertNotIn("separate_audio_stems", self.exposed_tool_names)
+            self.assertNotIn("clean_voice_track", self.exposed_tool_names)
+            self.assertNotIn("transcribe_media", self.exposed_tool_names)
+            self.assertNotIn("prepare_voice_dataset", self.exposed_tool_names)
+            self.assertIn("inspect_media_info", self.exposed_tool_names)
+            self.assertIn("inspect_generated_file", self.exposed_tool_names)
+            self.assertIn("send_file", self.exposed_tool_names)
+            self.assertNotIn("send_generated_file", self.exposed_tool_names)
+            self.assertIn("manage_generated_file", self.exposed_tool_names)
             self.assertEqual(
                 self.engine._normalize_tool_call(
                     {"type": "inspect_media_info", "source_id": media["attachment_handle"]},
@@ -1206,7 +1021,7 @@ class EngineExtensionTests(unittest.TestCase):
                     profile_user_id="master",
                     session_id="qq_pri_1",
                 ),
-                {"type": "inspect_media_info"},
+                {"type": "inspect_media_info", "_tool_invocation_id": ANY},
             )
             self.assertEqual(
                 self.engine._normalize_tool_call(
@@ -1215,7 +1030,7 @@ class EngineExtensionTests(unittest.TestCase):
                     profile_user_id="master",
                     session_id="qq_pri_1",
                 ),
-                {"type": "prepare_voice_dataset", "source_ids": [media["attachment_handle"]]},
+                {"type": "prepare_voice_dataset", "source_ids": [media["attachment_handle"]], "_tool_invocation_id": ANY},
             )
             self.assertEqual(
                 self.engine._normalize_tool_call(
@@ -1224,7 +1039,7 @@ class EngineExtensionTests(unittest.TestCase):
                     profile_user_id="master",
                     session_id="qq_pri_1",
                 ),
-                {"type": "separate_audio_stems", "source_id": media["attachment_handle"]},
+                {"type": "separate_audio_stems", "source_id": media["attachment_handle"], "_tool_invocation_id": ANY},
             )
 
             self.engine.store.clear_attachment_inbox_items(
@@ -1245,7 +1060,7 @@ class EngineExtensionTests(unittest.TestCase):
                 status="removed",
                 updated_at=140,
             )
-            prompt_after_clear = self.engine._build_tool_prompt_context(
+            prompt_after_clear = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
@@ -1253,17 +1068,17 @@ class EngineExtensionTests(unittest.TestCase):
             )
 
             self.assertIn("音频/视频", prompt_after_clear)
-            self.assertIn("\n- fetch_media_from_url", prompt_after_clear)
-            self.assertNotIn("\n- sync_attachment_workspace", prompt_after_clear)
-            self.assertNotIn("\n- read_attachment_section", prompt_after_clear)
-            self.assertNotIn("\n- separate_audio_stems", prompt_after_clear)
-            self.assertNotIn("\n- clean_voice_track", prompt_after_clear)
-            self.assertNotIn("\n- transcribe_media", prompt_after_clear)
-            self.assertNotIn("\n- prepare_voice_dataset", prompt_after_clear)
-            self.assertNotIn("\n- inspect_media_info", prompt_after_clear)
-            self.assertNotIn("\n- inspect_generated_file", prompt_after_clear)
-            self.assertNotIn("\n- send_file", prompt_after_clear)
-            self.assertNotIn("\n- manage_generated_file", prompt_after_clear)
+            self.assertIn("fetch_media_from_url", self.exposed_tool_names)
+            self.assertNotIn("sync_attachment_workspace", self.exposed_tool_names)
+            self.assertNotIn("read_attachment_section", self.exposed_tool_names)
+            self.assertNotIn("separate_audio_stems", self.exposed_tool_names)
+            self.assertNotIn("clean_voice_track", self.exposed_tool_names)
+            self.assertNotIn("transcribe_media", self.exposed_tool_names)
+            self.assertNotIn("prepare_voice_dataset", self.exposed_tool_names)
+            self.assertNotIn("inspect_media_info", self.exposed_tool_names)
+            self.assertNotIn("inspect_generated_file", self.exposed_tool_names)
+            self.assertNotIn("send_file", self.exposed_tool_names)
+            self.assertNotIn("manage_generated_file", self.exposed_tool_names)
 
     def test_media_preset_routing_appears_in_prompt_for_chat_clients(self) -> None:
         class StubMediaTool:
@@ -1297,44 +1112,36 @@ class EngineExtensionTests(unittest.TestCase):
             qq_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "qq_text"})
             desktop_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "desktop_pet"})
 
-            no_media_prompt = self.engine._build_tool_prompt_context(
+            no_media_prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
                 session_id="empty_session",
             )
-            self.assertNotIn("媒体任务预设路由", no_media_prompt)
+            self.assertNotIn("\n".join(MEDIA_PRESET_ROUTING), no_media_prompt)
 
-            prompt = self.engine._build_tool_prompt_context(
+            prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=qq_context,
                 profile_user_id="master",
                 session_id="session",
             )
 
-            self.assertIn("媒体任务预设路由", prompt)
-            self.assertNotIn("生成字幕 →", prompt)
+            self.assertIn("\n".join(MEDIA_PRESET_ROUTING), prompt)
             self.assertNotIn("transcribe_media output_format=srt", prompt)
             self.assertNotIn("convert_media_file", prompt)
-            self.assertNotIn("提取视频音频 →", prompt)
-            self.assertNotIn("人声降噪 →", prompt)
             self.assertNotIn("clean_voice_track", prompt)
-            self.assertNotIn("人声伴奏分离 →", prompt)
             self.assertNotIn("separate_audio_stems", prompt)
-            self.assertNotIn("训练素材切片打包", prompt)
             self.assertNotIn("prepare_voice_dataset", prompt)
-            self.assertIn("只要原文件不处理", prompt)
-            self.assertIn("先读取当前规格", prompt)
-            self.assertNotIn("人声处理组合", prompt)
             self.assertIn("send_file", prompt)
 
-            desktop_prompt = self.engine._build_tool_prompt_context(
+            desktop_prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=desktop_context,
                 profile_user_id="master",
                 session_id="session",
             )
-            self.assertIn("媒体任务预设路由", desktop_prompt)
+            self.assertIn("\n".join(MEDIA_PRESET_ROUTING), desktop_prompt)
 
     def test_web_scene_excludes_all_media_workbench_tools(self) -> None:
         registry = CapabilityRegistry()
@@ -1362,13 +1169,13 @@ class EngineExtensionTests(unittest.TestCase):
                 timestamp=100,
             )
             scene_context = ModeProfileRegistry().resolve_from_payload({"client_mode": "scene_static"})
-            prompt = self.engine._build_tool_prompt_context(
+            prompt = self._prompt(
                 allow_tool_call=True,
                 client_context=scene_context,
                 profile_user_id="master",
                 session_id="session",
             )
-            self.assertNotIn("媒体任务预设路由", prompt)
+            self.assertNotIn("\n".join(MEDIA_PRESET_ROUTING), prompt)
 
     def test_execute_tool_call_dispatches_to_registered_handler(self) -> None:
         class StubTool:

@@ -14,19 +14,28 @@ from urllib.parse import unquote
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService
-from companion_v01.local_capability_config import (
-    save_provider_config, save_voice_profile_config, get_voice_profile_runtime_config,
-    save_capability_approval_mode, list_voice_profile_configs,
+from charpack_core.character_resources import DesktopPetCharacterResourceService
+from companion_v01.capabilities.configuration.providers import save_provider_config
+from companion_v01.capabilities.configuration.voice_profiles import (
+    save_voice_profile_config,
+    get_voice_profile_runtime_config,
+    list_voice_profile_configs,
 )
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.prompts.context.output_protocol import resolve_output_protocol
+from companion_v01.prompts.history.assistant import project_assistant_history_payload
+from companion_v01.replies.streaming.markup import LineMarkupStream
 from companion_v01.routes.voice import build_voice_router
-from companion_v01.speech_policy import character_speech_policy
-from companion_v01.speech_policy import speech_prompt_profile, irodori_caption, IRODORI_CAPTION_MAX_CHARS
-from companion_v01.speech_units import project_speech_units, voice_segments, continuous_voice_chunks
-from companion_v01.prompt_profiles import PromptProfileRegistry
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.tts_provider_runtime import resolve_tts_runtime_provider, synthesize_speech_units
-from companion_v01.tts_provider_selection import IRODORI_PROVIDER_ID, GPT_SOVITS_PROVIDER_ID, select_tts_provider
+from companion_v01.voice.policy import character_speech_policy
+from companion_v01.voice.policy import irodori_caption, IRODORI_CAPTION_MAX_CHARS
+from companion_v01.replies.utterances import project_speech_units, voice_segments, continuous_voice_chunks
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.voice.tts.providers import resolve_tts_runtime_provider, synthesize_speech_units
+from companion_v01.voice.tts.selection import (
+    IRODORI_PROVIDER_ID,
+    GPT_SOVITS_PROVIDER_ID,
+    select_tts_provider,
+)
 from scripts.irodori_server import SerialSpeechApp
 from tests.test_petdesk_bridge import FakeRuntimeMetrics
 from tests.tts_plugin_harness import ThreadedTTSHarness
@@ -68,17 +77,25 @@ class IrodoriConfigTests(unittest.TestCase):
             engine = SimpleNamespace(desktop_pet_character_resources=DesktopPetCharacterResourceService(
                 characters_dir=root / "characters"))
             self.assertEqual(character_speech_policy(engine, "cecilia"), {"language": "日语", "style_mode": "description"})
-            context = ClientProtocolContext(effective_mode=ClientMode.DESKTOP_PET, capabilities=("speech_units_v1",))
-            prompt = speech_prompt_profile(PromptProfileRegistry().resolve(context), character_speech_policy(engine, "cecilia"))
-            self.assertIn("随语境自由表达", prompt.fast_mode_prompt)
-            self.assertIn("style 用日语一句简短自然语言", prompt.fast_mode_prompt)
-            self.assertIn("通常 10～40 字，最多 80 字", prompt.fast_mode_prompt)
-            self.assertIn("描述本组 say 的情绪、语气和节奏", prompt.fast_mode_prompt)
-            self.assertNotIn("[hidden]", prompt.fast_mode_prompt)
-            self.assertNotIn("历史回复（显示记录）", prompt.fast_mode_prompt)
-            self.assertNotIn("[archived]", prompt.fast_mode_prompt)
+            context = ClientProtocolContext(effective_mode=ClientMode.DESKTOP_PET,
+                capabilities=("speech_units_v1",), voice_output=True)
+            protocol_request = SimpleNamespace(character_pack_id="cecilia")
+            environment = SimpleNamespace(client_context=context)
+            spec = resolve_output_protocol(engine, protocol_request, environment)
+            self.assertTrue(spec.expect_voice)
+            prompt = spec.snapshot_text
+            self.assertIn("日语配音", prompt)
+            self.assertIn("简短自然语言描述这一句的语气与声音表演", prompt)
+            self.assertIn(f"不超过 {IRODORI_CAPTION_MAX_CHARS} 字符", prompt)
+            self.assertIn("不要写外貌或动作", prompt)
+            self.assertIn("不可省略", prompt)
+            self.assertIn("</say></line>", prompt)
+            self.assertNotIn("[hidden]", prompt)
+            self.assertNotIn("历史回复（显示记录）", prompt)
+            self.assertNotIn("[archived]", prompt)
+            self.assertNotIn("仅可从以下值中选择", prompt)
             for preset in ("calm", "happy", "shy", "earnest", "gpt_calm", "iro_calm"):
-                self.assertNotIn(preset, prompt.fast_mode_prompt)
+                self.assertNotIn(f'style="{preset}"', prompt)
             expressive = {"utterances": [{"style": "うれしくて少し照れながら、自然に話す。", "text": "太好啦！", "say": "やった！"}]}
             projected = project_speech_units(expressive)
             self.assertEqual(projected["utterances"], expressive["utterances"])
@@ -89,19 +106,20 @@ class IrodoriConfigTests(unittest.TestCase):
             self.assertEqual(resolution["voiceStyle"], expressive["utterances"][0]["style"])
             self.assertFalse(resolution["voiceStyleFallback"])
             self.assertEqual(projected["utterances"], expressive["utterances"], "Voice fallback must not rewrite saved expression")
-            from companion_v01.assistant_history_projection import project_assistant_history_content, ARCHIVED_STYLE
-            reading_record = project_assistant_history_content(json.dumps(expressive, ensure_ascii=False))
-            self.assertIn("过往发言", reading_record)
-            self.assertNotIn(expressive["utterances"][0]["style"], reading_record)
-            history = json.loads(project_assistant_history_content(json.dumps(expressive, ensure_ascii=False), history_format="json"))
-            self.assertEqual(history["utterances"][0]["style"], ARCHIVED_STYLE)
-            self.assertEqual(projected["utterances"], expressive["utterances"], "History archiving must preserve actual delivery intent")
-            self.assertEqual(history["utterances"][0]["text"], "太好啦！")
-            from companion_v01.llm_runtime import _TopLevelJSONStreamTap
-            tap = _TopLevelJSONStreamTap()
-            events = tap.feed(json.dumps(expressive, ensure_ascii=False))
-            self.assertEqual([event["style"] for event in events if event["type"] == "voice_segment"],
-                             [expressive["utterances"][0]["style"]])
+            unit = expressive["utterances"][0]
+            display = f'<line emotion="happy" style="{unit["style"]}">{unit["text"]}'
+            spoken = f'<say>{unit["say"]}</say></line>'
+            history = {"role": "assistant", "content": display + spoken}
+            self.assertEqual(project_assistant_history_payload(history), history,
+                             "Model history must retain the original style and complete spoken line")
+            self.assertEqual(projected["utterances"], expressive["utterances"], "History projection must preserve delivery intent")
+            stream = LineMarkupStream(expect_voice=True)
+            events = stream.feed(display)
+            events += stream.feed(spoken)
+            events += stream.finish()
+            streamed_voice = [event for event in events if event["type"] == "voice_segment"]
+            self.assertEqual([(event["style"], event["text"], event["display_text"]) for event in streamed_voice],
+                             [(unit["style"], unit["say"], unit["text"])])
             self.assertNotIn("styles", character_speech_policy(engine, "cecilia", provider_id=IRODORI_PROVIDER_ID))
             request = {"character_pack_id": "cecilia", "speech_protocol": "speech_units_v1", "voice_style": "happy"}
             result = resolve_tts_runtime_provider(engine=engine, payload=request)
@@ -120,6 +138,10 @@ class IrodoriConfigTests(unittest.TestCase):
             data["voice"] = {"provider": "gpt_sovits", "profile_id": "gpt_calm"}
             path.write_text(json.dumps(data), encoding="utf-8")
             self.assertEqual(set(character_speech_policy(engine, "cecilia")["styles"]), {"calm", "happy", "shy", "earnest"})
+            gpt_spec = resolve_output_protocol(engine, protocol_request, environment)
+            self.assertNotEqual(gpt_spec.fingerprint, spec.fingerprint)
+            self.assertIn('style="calm"', gpt_spec.snapshot_text)
+            self.assertIn("仅可从以下值中选择", gpt_spec.snapshot_text)
 
     def test_caption_bounds_do_not_rewrite_intent_or_choose_another_speaker(self):
         self.assertEqual(irodori_caption(""), ("", ""))
@@ -251,7 +273,7 @@ class IrodoriWorkerTests(unittest.TestCase):
                     self.assertEqual([call["irodori"]["caption"] for call in calls[before:]], [unit["style"] for unit in units])
                     for call in calls:
                         self.assertEqual(call["voice"], "cecilia")
-                        self.assertEqual(call["irodori"]["num_steps"], 32)
+                        self.assertEqual(call["irodori"]["num_steps"], 20)
                         self.assertNotIn("ref_embed", call["irodori"])
                         self.assertFalse(call["irodori"]["chunking_enabled"], "Short expressions must not be split again")
                 finally:

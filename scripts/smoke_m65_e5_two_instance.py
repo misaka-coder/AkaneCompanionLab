@@ -382,7 +382,7 @@ def write_probe_distribution(root: Path) -> None:
 
             from capcore_adapter_python import PythonCapabilityAdapter, PythonCapabilitySpec
 
-            from companion_v01.plugin_api import (
+            from akane_plugin import (
                 AKANE_PLUGIN_API_VERSION,
                 CAPABILITY_PROMPT_INVOKE_PERMISSION,
                 NETWORK_READ_PERMISSION,
@@ -690,15 +690,15 @@ def assert_model_configuration_isolation(a: InstanceSpec, b: InstanceSpec) -> No
 
 def session_payload(spec: InstanceSpec) -> dict[str, Any]:
     status, payload = request_json(
-        backend_url(spec, "/sessions/ensure"),
-        body=identity_payload(),
+        backend_url(spec, "/workbench/bootstrap"),
+        token=spec.admin_token, body=identity_payload(),
     )
     assert status == 200, payload
     return payload
 
 
 def message_contents(payload: dict[str, Any]) -> list[str]:
-    return [str(item.get("content") or "") for item in payload.get("messages", []) if isinstance(item, dict)]
+    return [str(item.get("content") or "") for item in payload.get("history", {}).get("messages", []) if isinstance(item, dict)]
 
 
 def assert_memory_isolation(a: InstanceSpec, b: InstanceSpec, llm_server: CaptureServer) -> None:
@@ -710,8 +710,8 @@ def assert_memory_isolation(a: InstanceSpec, b: InstanceSpec, llm_server: Captur
     status, frame_a = request_json(backend_url(a, "/think_once"), body=think_a, timeout=30)
     assert status == 200 and frame_a.get("speech") == "instance-a-reply", frame_a
 
-    status, b_before = request_json(backend_url(b, f"/sessions?{identity_query()}"))
-    assert status == 200 and b_before.get("sessions") == [], b_before
+    status, b_before = request_json(backend_url(b, f"/workbench/history?view=conversation&{identity_query()}"), token=b.admin_token)
+    assert status == 200 and b_before.get("messages") == [], b_before
 
     think_b = identity_payload(
         message="memory-b-only",

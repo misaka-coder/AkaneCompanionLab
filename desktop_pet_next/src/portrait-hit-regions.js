@@ -88,14 +88,19 @@ export function containedPortraitRect(rect, naturalWidth, naturalHeight) {
   };
 }
 
-export function alphaMaskHitRegions(mask, rect, ratio = 1) {
+export function alphaMaskHitRegions(mask, rect, ratio = 1, padCss = 0) {
+  const padPx = Math.max(0, Math.round((Number(padCss) || 0) * ratio));
   return mask.rects.map(run => {
-    const x = Math.floor((rect.x + run.x * rect.width) * ratio);
-    const y = Math.floor((rect.y + run.y * rect.height) * ratio);
+    const rawX = Math.floor((rect.x + run.x * rect.width) * ratio);
+    const rawY = Math.floor((rect.y + run.y * rect.height) * ratio);
+    const rawRight = Math.ceil((rect.x + (run.x + run.width) * rect.width) * ratio);
+    const rawBottom = Math.ceil((rect.y + (run.y + run.height) * rect.height) * ratio);
+    const x = Math.max(0, rawX - padPx);
+    const y = Math.max(0, rawY - padPx);
     return { kind: 'pet', polygon: [], rect: {
       x, y,
-      width: Math.ceil((rect.x + (run.x + run.width) * rect.width) * ratio) - x,
-      height: Math.ceil((rect.y + (run.y + run.height) * rect.height) * ratio) - y
+      width: Math.max(1, rawRight + padPx - x),
+      height: Math.max(1, rawBottom + padPx - y)
     } };
   });
 }

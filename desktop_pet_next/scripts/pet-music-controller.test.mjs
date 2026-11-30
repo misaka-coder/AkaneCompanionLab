@@ -48,6 +48,7 @@ function fixture(t, { stage, prepare, fetch, assetFetch, play } = {}) {
       requests.push({ url, init });
       if (fetch) return fetch(url, init);
       if (url.includes("workspace/summary")) return json({ sections: { files: [], outputs: [] } });
+      if (url.includes("capabilities/music/lyrics")) return json({ ok: false, status: "not-found", reason: "lyrics_not_found", segments: [] });
       if (url.includes("attachments/audio")) return json({ ok: true, attachment: { handle: "uploaded-audio" } });
       return json({ ok: true, timeline: { status: "ready", segments: [{ time_seconds: 0, text: "后端歌词" }] } });
     }
@@ -58,13 +59,16 @@ function fixture(t, { stage, prepare, fetch, assetFetch, play } = {}) {
     resolveEmotionEntry: id => ({ id }), setPetEmotion: id => effects.push(["emotion", id])
   };
   const systemMedia = {
-    systemMedia: {}, systemMediaLyrics: {}, isMusicEmotionSourceActive: () => music.musicPlaying,
+    systemMedia: {}, systemMediaLyrics: {}, systemMediaLyricsRevision: 0, systemMediaCoverRevision: 0,
+    isMusicEmotionSourceActive: () => music.musicPlaying,
     isControllableSystemMedia: () => false, isFreshSystemMedia: () => false,
-    summarizeSystemMedia: () => ({}), summarizeSystemMediaLyrics: () => ({}),
+    summarizeSystemMedia: () => ({}), summarizeSystemMediaLyrics: () => ({}), summarizeSystemMediaCover: () => ({}),
     controlSystemMediaPlayback: async () => ({ ok: false, reason: "unavailable" })
   };
   const settings = {
-    scheduleSettingsSnapshot: () => effects.push(["snapshot"]), scheduleMusicSnapshot: () => effects.push(["music-snapshot"])
+    scheduleSettingsSnapshot: () => effects.push(["snapshot"]),
+    scheduleMusicSnapshot: () => effects.push(["music-snapshot"]),
+    scheduleMusicProgress: () => effects.push(["music-progress"])
   };
   const resourceState = { health: "online" };
   const music = createMusicController({
@@ -345,11 +349,12 @@ test("queue navigation, removal, seek and loop modes retain their behavior", asy
   assert.equal(f.music.musicQueue.length, 2);
 });
 
-function backendLyrics(f, index = 0) {
+function backendLyrics(f, index = 0, { skipOnline = true } = {}) {
   const track = f.music.musicQueue[index];
   track.lyrics = [];
   track.lyricLineCount = 0;
   track.timelineStatus = "idle";
+  track.onlineLyricsAttempted = skipOnline;
   return track;
 }
 
@@ -534,7 +539,7 @@ test("the facade preserves its interface, live read-only getters and pure snapsh
   const f = fixture(t);
   const keys = [
     "pauseMusic", "musicTrack", "musicQueue", "musicQueueIndex", "musicPlaying", "musicPaused", "musicLoading",
-    "musicEmotionRestoreTimer", "workspaceAudioCatalog", "setMusicPlayMode", "setMusicVolumeNormalization",
+    "musicEmotionRestoreTimer", "workspaceAudioCatalog", "setMusicPlayMode", "setMusicVolume", "refreshLocalLyrics",
     "playWorkspaceAudioItem", "summarizeWorkspaceImportSkipped", "notifyWorkspaceRefresh", "playMusicQueueIndex",
     "playNextMusicTrack", "playPreviousMusicTrack", "playMusicTrackBySourceId", "removeMusicTrackBySourceId",
     "handleMusicEnded", "handleMusicPlaybackError", "toggleMusicPlayback", "buildActiveMediaControlSnapshot",
@@ -542,7 +547,7 @@ test("the facade preserves its interface, live read-only getters and pure snapsh
     "scheduleMusicEmotionRestore", "setRestingPetEmotion", "handleRestingEmotionLoadError", "canApplyRestingEmotionNow", "resetRestingEmotionFailures",
     "getMusicDisplayName", "hasPreviousMusicTrack",
     "hasNextMusicTrack", "findMusicTrackIndexBySourceId", "getSafeMusicQueueIndex", "notifyMusicActivityUnavailable",
-    "scheduleWorkspaceMusicRecommendationsRefresh", "buildMusicSnapshot", "buildDesktopMusicActivity"
+    "scheduleWorkspaceMusicRecommendationsRefresh", "buildMusicSnapshot", "buildMusicProgressSnapshot", "buildDesktopMusicActivity"
   ];
   assert.deepEqual(Object.keys(f.music), keys);
   for (const name of keys.filter(name => /^music(?:Track|Queue|QueueIndex|Playing|Paused|Loading|EmotionRestoreTimer)$|^workspaceAudioCatalog$/.test(name))) {
@@ -552,6 +557,7 @@ test("the facade preserves its interface, live read-only getters and pure snapsh
   }
   assert.deepEqual(f.effects, []);
   f.music.buildMusicSnapshot();
+  f.music.buildMusicProgressSnapshot();
   f.music.buildDesktopMusicActivity();
   assert.deepEqual(f.effects, []);
   assert.equal(f.requests.length, 0);
@@ -560,8 +566,110 @@ test("the facade preserves its interface, live read-only getters and pure snapsh
   assert.equal(f.music.musicPlaying, true);
   const count = f.effects.length;
   f.music.buildMusicSnapshot();
+  f.music.buildMusicProgressSnapshot();
   f.music.buildDesktopMusicActivity();
   assert.equal(f.effects.length, count);
   f.music.pauseMusic();
   assert.equal(f.music.musicPaused, true);
+});
+
+test("local track without .lrc prefers lightweight online lyrics with zero audio upload and guards against track switching", async t => {
+  const slowOnline = deferred();
+  let f;
+  f = fixture(t, {
+    fetch: (url, init) => {
+      if (url.includes("capabilities/music/lyrics")) {
+        const body = JSON.parse(init.body);
+        if (body.trackKey === "slow-song") return slowOnline.promise;
+        return f.json({
+          ok: true,
+          status: "ready",
+          trackKey: body.trackKey,
+          source: "syncedlyrics",
+          segments: [
+            { start: 1, end: 4.5, text: "在线第一句", time_seconds: 1 },
+            { start: 4.5, end: 9, text: "在线第二句", time_seconds: 4.5 }
+          ]
+        });
+      }
+      throw new Error(`unexpected fallback request: ${url}`);
+    }
+  });
+  f.seed("slow-song", "fast-song");
+  const slowTrack = backendLyrics(f, 0, { skipOnline: false });
+  const fastTrack = backendLyrics(f, 1, { skipOnline: false });
+
+  await f.music.playMusicQueueIndex(0);
+  f.runTimers();
+  await tick();
+  assert.equal(f.requests.length, 1);
+  assert.ok(f.requests[0].url.includes("capabilities/music/lyrics"));
+
+  // Switch to fast-song before slow-song's online lyrics return.
+  await f.music.playMusicQueueIndex(1);
+  f.runTimers();
+  await tick();
+  assert.equal(fastTrack.timelineStatus, "ready");
+  assert.equal(fastTrack.timelineQuality, "online");
+  assert.equal(fastTrack.timelineLyrics.length, 2);
+  assert.equal(fastTrack.timelineLyrics[0].endSeconds, 4.5);
+
+  // Late response for slow-song must not contaminate fast-song or slow-song.
+  slowOnline.resolve(f.json({
+    ok: true,
+    status: "ready",
+    trackKey: "slow-song",
+    source: "syncedlyrics",
+    segments: [{ start: 0, end: 5, text: "迟到的旧歌歌词", time_seconds: 0 }]
+  }));
+  await tick();
+
+  assert.equal(slowTrack.timelineLyrics.length, 0);
+  assert.equal(f.requests.filter(r => r.url.includes("attachments/audio")).length, 0);
+  const full = f.music.buildMusicSnapshot();
+  assert.equal(full.localLyrics.ok, true);
+  assert.equal(full.localLyrics.source, "online:syncedlyrics");
+  assert.equal(full.localLyrics.segments.length, 2);
+  const progress = f.music.buildMusicProgressSnapshot();
+  assert.equal(progress.local.trackKey, "fast-song");
+  assert.equal("segments" in progress.local, false);
+  assert.ok(progress.local.lyricsRevision > 0);
+});
+
+test("musicVolume is independent from voiceVolume and manual next/prev respects list loop and shuffle", async t => {
+  const f = fixture(t);
+  f.state.voiceVolume = 0.2;
+  f.state.musicVolume = 0.65;
+  f.seed("first", "second", "third");
+
+  await f.music.playMusicQueueIndex(0);
+  assert.equal(f.player.volume, 0.65);
+
+  f.music.setMusicVolume(0.4);
+  assert.equal(f.state.musicVolume, 0.4);
+  assert.equal(f.player.volume, 0.4);
+  assert.equal(f.state.voiceVolume, 0.2);
+
+  // List loop wraps manually across both ends.
+  f.music.setMusicPlayMode("列表循环");
+  assert.equal(f.music.hasPreviousMusicTrack(), true);
+  assert.equal(await f.music.playPreviousMusicTrack(), true);
+  assert.equal(f.music.musicTrack.sourceId, "third");
+  assert.equal(f.music.hasNextMusicTrack(), true);
+  assert.equal(await f.music.playNextMusicTrack(), true);
+  assert.equal(f.music.musicTrack.sourceId, "first");
+
+  // Shuffle manually picks a different track even at the end of the queue.
+  await f.music.playMusicQueueIndex(2);
+  f.music.setMusicPlayMode("随机播放");
+  assert.equal(f.music.hasNextMusicTrack(), true);
+  assert.equal(await f.music.playNextMusicTrack(), true);
+  assert.notEqual(f.music.musicTrack.sourceId, "third");
+
+  // Seek uses lightweight progress channel instead of forcing full snapshot.
+  const beforeProgress = f.effects.filter(e => e[0] === "music-progress").length;
+  f.music.seekMusicPlayback(42);
+  assert.equal(f.effects.filter(e => e[0] === "music-progress").length, beforeProgress + 1);
+  assert.equal(f.music.buildMusicSnapshot().musicVolume, 0.4);
+  assert.equal(f.music.buildMusicSnapshot().playMode, "随机播放");
 });

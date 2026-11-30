@@ -10,7 +10,9 @@ export function createInputController({
   window: windowPort,
   attachments: attachmentsPort,
   chat: chatPort,
-  voice: voicePort
+  voice: voicePort,
+  status: statusPort,
+  goal: goalPort
 }) {
   let inputHistory = [];
 
@@ -26,6 +28,7 @@ export function createInputController({
     interactionPort.cancelLocalClick();
     windowPort.closeMenu();
     els.chatForm.hidden = false;
+    void goalPort.refresh();
     visualRenderer?.syncIdleAnimation();
     attachmentsPort.renderPendingAttachments();
     autoResizeChatInput();
@@ -39,6 +42,11 @@ export function createInputController({
 
   function submitChatInput() {
     const text = els.chatInput.value;
+    if (!text.trim() && !attachmentsPort.pendingAttachments.list().length) {
+      if (chatPort.isReplyActive()) chatPort.interruptReply({ announce: true });
+      return;
+    }
+    if (attachmentsPort.pendingAttachments.importing()) return;
     hideChatInput({ clear: true });
     void chatPort.sendMessage(text);
   }
@@ -162,6 +170,7 @@ export function createInputController({
     input.style.height = `${minHeight}px`;
     const nextHeight = Math.min(input.scrollHeight, maxHeight);
     input.style.height = `${Math.max(minHeight, nextHeight)}px`;
+    statusPort.updateActivityControls();
   }
 
   return {

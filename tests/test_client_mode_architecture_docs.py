@@ -3,10 +3,10 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from companion_v01.capability_registry import CapabilityRegistry
-from companion_v01.client_protocol import ClientMode, default_capabilities_for_mode
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.prompt_profiles import PromptProfileRegistry
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.channels.protocol import ClientMode, default_capabilities_for_mode
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.prompts.profiles import PromptProfileRegistry
 
 
 ROOT = Path(__file__).resolve().parents[1]

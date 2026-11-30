@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
 
-from companion_v01.store import MessageSourceIdCollisionError, MemoryStore
+from companion_v01.store import MemoryStore, MessageSourceIdCollisionError
 
 
 class MemoryStoreEvalTurnTests(unittest.TestCase):
@@ -25,6 +26,104 @@ class MemoryStoreEvalTurnTests(unittest.TestCase):
                     writer.execute("PRAGMA busy_timeout = 100")
                     writer.execute("INSERT INTO wal_probe (value) VALUES (1)")
                 reader.rollback()
+
+    def test_failed_write_rolls_back_and_releases_the_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = MemoryStore(Path(temp_dir))
+            with store._connect() as conn:
+                conn.execute("CREATE TABLE transaction_probe (value INTEGER NOT NULL)")
+
+            with self.assertRaisesRegex(RuntimeError, "write_failed"):
+                with store._connect() as failed_connection:
+                    failed_connection.execute("INSERT INTO transaction_probe VALUES (1)")
+                    raise RuntimeError("write_failed")
+
+            with self.assertRaises(sqlite3.ProgrammingError):
+                failed_connection.execute("SELECT value FROM transaction_probe")
+            with store._connect() as conn:
+                conn.execute("PRAGMA busy_timeout = 100")
+                conn.execute("INSERT INTO transaction_probe VALUES (2)")
+                values = [row[0] for row in conn.execute("SELECT value FROM transaction_probe")]
+            self.assertEqual(values, [2])
+
+    def test_reopening_preserves_schema_and_records_and_purges_only_expired_locators(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = MemoryStore(Path(temp_dir))
+            message = store.add_message(
+                profile_user_id="user_a",
+                session_id="session_a",
+                character_pack_id="akane_v1",
+                role="user",
+                content="保留原消息和元数据",
+                memory_metadata={"topic": "reopen"},
+                timestamp=100,
+            )
+            now = int(time.time())
+            for attachment_id, expires_at in (("expired", now - 60), ("valid", now + 3600), ("permanent", 0)):
+                store.set_attachment_private_source(
+                    profile_user_id="user_a",
+                    session_id="session_a",
+                    attachment_id=attachment_id,
+                    source_kind="fixture",
+                    locator={"file_token": attachment_id},
+                    expires_at=expires_at,
+                    timestamp=100,
+                )
+            with store._connect() as conn:
+                # Old/retired tables are user data too; opening a Store must not drop them.
+                conn.execute("CREATE TABLE retired_fixture (value TEXT NOT NULL)")
+                conn.execute("INSERT INTO retired_fixture VALUES ('keep')")
+                schema_before = [tuple(row) for row in conn.execute(
+                    "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+                )]
+
+            for _ in range(2):
+                reopened = MemoryStore(Path(temp_dir))
+                self.assertEqual(reopened.db_path, store.db_path)
+                self.assertEqual(reopened.get_message_by_source_id(message["source_id"]), message)
+                with reopened._connect() as conn:
+                    self.assertEqual([tuple(row) for row in conn.execute(
+                        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+                    )], schema_before)
+                    self.assertEqual(conn.execute("SELECT value FROM retired_fixture").fetchone()[0], "keep")
+                    sources = {row["attachment_id"]: dict(row) for row in conn.execute(
+                        "SELECT * FROM attachment_inbox_private_sources"
+                    )}
+                self.assertEqual(sources["expired"]["locator_json"], "{}")
+                self.assertIn('"valid"', sources["valid"]["locator_json"])
+                self.assertIn('"permanent"', sources["permanent"]["locator_json"])
+                self.assertTrue(all(row["updated_at"] == 100 for row in sources.values()))
+
+    def test_reset_keeps_saved_outputs_and_workspaces_while_clearing_chat_and_attachments(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = MemoryStore(Path(temp_dir))
+            message = store.add_message(
+                profile_user_id="user_a", session_id="session_a", role="user", content="清理聊天", timestamp=100
+            )
+            store.add_attachment_inbox_item(
+                profile_user_id="user_a", session_id="session_a", attachment_id="attachment::reset", timestamp=100
+            )
+            store.add_generated_file(
+                profile_user_id="user_a", session_id="session_a", generated_id="generated::keep",
+                output_title="saved", output_format="txt", storage_relpath="saved.txt", timestamp=100,
+            )
+            task = store.add_task_workspace(
+                profile_user_id="user_a", session_id="session_a", normalized_goal="保留工作记录", timestamp=100
+            )
+            project = store.add_project_workspace(
+                workspace_id="project::keep", display_name="saved", owner_kind="profile", owner_id="user_a",
+                actor_scope="user_a", root_relpath="saved", timestamp=100,
+            )
+
+            store.reset()
+
+            self.assertIsNone(store.get_message_by_source_id(message["source_id"]))
+            self.assertIsNone(store.get_session("user_a", "session_a"))
+            self.assertEqual(store.get_task_workspace(task["task_id"]), task)
+            self.assertEqual(store.get_project_workspace(project["workspace_id"]), project)
+            with store._connect() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM attachment_inbox_items").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT generated_id FROM generated_files").fetchone()[0], "generated::keep")
 
     def test_attachment_private_source_expires_and_purges_raw_locator(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -157,9 +256,22 @@ class MemoryStoreEvalTurnTests(unittest.TestCase):
                     );
                     """
                 )
+                conn.execute(
+                    "INSERT INTO chat_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("legacy::message", "user_a", "session_a", 1, "user", "原有内容", 100, "2026-01-01", "night", "[]", 0, ""),
+                )
+                conn.execute(
+                    "INSERT INTO chat_sessions VALUES (?, ?, ?, ?, ?)",
+                    ("session_a", "user_a", "原有标题", 100, 100),
+                )
                 conn.commit()
 
-            MemoryStore(Path(temp_dir))
+            store = MemoryStore(Path(temp_dir))
+            legacy_message = store.get_message_by_source_id("legacy::message")
+            self.assertEqual(legacy_message["content"], "原有内容")
+            self.assertEqual(legacy_message["character_pack_id"], "")
+            self.assertEqual(legacy_message["memory_metadata"], {})
+            self.assertEqual(store.get_session("user_a", "session_a")["display_title"], "原有标题")
 
             with closing(sqlite3.connect(db_path)) as conn:
                 for table_name in (
@@ -696,7 +808,7 @@ class MemoryStoreEvalTurnTests(unittest.TestCase):
             )
             self.assertEqual(pending_after, [])
 
-    def test_index_in_vector_round_trip_and_reindex_filter(self) -> None:
+    def test_historical_index_flag_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = MemoryStore(Path(temp_dir))
             kept = store.add_message(
@@ -720,15 +832,11 @@ class MemoryStoreEvalTurnTests(unittest.TestCase):
 
             kept_row = store.get_message_by_source_id(kept["source_id"])
             skipped_row = store.get_message_by_source_id(skipped["source_id"])
-            reindex_batches = list(store.iter_messages_for_vector_reindex(batch_size=10))
-            reindex_ids = [record["source_id"] for batch in reindex_batches for record in batch]
 
             self.assertIsNotNone(kept_row)
             self.assertIsNotNone(skipped_row)
             self.assertTrue(kept_row["index_in_vector"])
             self.assertFalse(skipped_row["index_in_vector"])
-            self.assertEqual(store.count_vectorizable_records(), 1)
-            self.assertEqual(reindex_ids, [kept["source_id"]])
 
     def test_semantic_summary_round_trip_and_visible_episodic_filter(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -846,89 +954,6 @@ class MemoryStoreEvalTurnTests(unittest.TestCase):
             self.assertEqual(updated["period_end_ts"], 260)
             self.assertIn("老师", updated["important_people"])
             self.assertEqual(updated["source_summary_ids"], ["summary::1", "summary::2"])
-
-    def test_user_media_asset_round_trip_and_status_update(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            store = MemoryStore(Path(temp_dir))
-            created = store.add_user_media_asset(
-                asset_id="gift_1",
-                resource_id="gift_bgm_demo",
-                profile_user_id="user_a",
-                session_id="session_a",
-                media_kind="bgm",
-                origin_name="夜色.flac",
-                display_name="夜色",
-                mime_type="audio/flac",
-                file_ext=".flac",
-                file_size=12345,
-                storage_relpath="bucket-a/bgm/gift_1.flac",
-                status="offered",
-                timestamp=100,
-            )
-
-            fetched = store.get_user_media_asset(profile_user_id="user_a", asset_id="gift_1")
-            listed = store.list_user_media_assets(profile_user_id="user_a", media_kind="bgm", limit=10)
-            updated = store.update_user_media_asset_status(
-                profile_user_id="user_a",
-                asset_id="gift_1",
-                status="internalized",
-                timestamp=120,
-            )
-
-            self.assertEqual(created["status"], "pending")
-            self.assertEqual(created["asset_type"], "audio")
-            self.assertIsNotNone(fetched)
-            self.assertEqual(fetched["display_name"], "夜色")
-            self.assertEqual(fetched["payload"]["filename"], "夜色.flac")
-            self.assertEqual(fetched["container_type"], "music_box")
-            self.assertEqual(fetched["container_key"], "main")
-            self.assertEqual(fetched["container_name"], "曲库")
-            self.assertEqual(len(listed), 1)
-            self.assertEqual(listed[0]["resource_id"], "gift_bgm_demo")
-            self.assertIsNotNone(updated)
-            self.assertEqual(updated["status"], "internalized")
-            self.assertEqual(updated["updated_at"], 120)
-
-            artifacts = store.list_artifacts_by_container(
-                profile_user_id="user_a",
-                container_type="music_box",
-                statuses=["internalized"],
-                limit=10,
-            )
-            artifact_count = store.count_artifacts_by_container(
-                profile_user_id="user_a",
-                container_type="music_box",
-                statuses=["internalized"],
-            )
-            self.assertEqual(len(artifacts), 1)
-            self.assertEqual(artifact_count, 1)
-            self.assertEqual(artifacts[0]["asset_id"], "gift_1")
-
-    def test_session_gift_focus_can_be_set_and_cleared(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            store = MemoryStore(Path(temp_dir))
-            store.ensure_session(
-                profile_user_id="user_a",
-                session_id="session_a",
-                timestamp=100,
-            )
-
-            focused = store.set_session_gift_focus(
-                profile_user_id="user_a",
-                session_id="session_a",
-                asset_id="gift_1",
-                timestamp=110,
-            )
-            cleared = store.clear_session_gift_focus(
-                profile_user_id="user_a",
-                session_id="session_a",
-                timestamp=120,
-            )
-
-            self.assertEqual(focused["current_gift_focus_asset_id"], "gift_1")
-            self.assertEqual(focused["current_gift_focus_updated_at"], 110)
-            self.assertIsNotNone(cleared)
-            self.assertEqual(cleared["current_gift_focus_asset_id"], "")
 
     def test_session_character_mismatch_does_not_overwrite_existing_session_owner(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

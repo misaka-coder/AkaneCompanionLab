@@ -197,11 +197,11 @@ Next cleanup target:
 
 Current Akane use:
 
-- `companion_v01/resource_manifest.py` re-exports `ResourceManifest`.
-- `companion_v01/character_context_library.py` re-exports context library
-  services.
-- `companion_v01/desktop_pet_character_resources.py` imports character resource
-  services and helpers.
+- Internal consumers directly import `charpack_core.resource_manifest`,
+  `charpack_core.context_library` and `charpack_core.character_resources`.
+- Akane-specific declaration reading lives in `companion_v01/characters/pack_config.py`.
+  Base profiles and persona-card state have their own owners in that directory;
+  see the [character development map](../companion_v01/characters/README.md).
 
 Authority:
 
@@ -217,15 +217,14 @@ Old implementation status:
 thin adapter
 ```
 
-The old `ResourceManifest` implementation is no longer Akane-owned. Akane keeps
-compatibility import paths so existing callers can continue using
-`companion_v01.resource_manifest.ResourceManifest`.
+The old `ResourceManifest` implementation is no longer Akane-owned. The internal
+forwarding modules have been removed; callers use the dependency implementation
+directly. The existing host injection attributes and public plugin SDK are unchanged.
 
 LD009 cleanup:
 
-- `desktop_pet_character_resources.py` no longer imports underscored helpers
-  from `charpack-core`; it remains a compatibility re-export over public
-  character resource services, constants, and pack-id sanitizing.
+- The host pack-config reader imports public services and pack-id sanitizing
+  from `charpack-core`. LD009's old forwarding path has since been retired.
 
 ### `channelcore-onebot`
 
@@ -691,7 +690,7 @@ to expand the frozen Electron implementation. It is transitional. Applying packa
 Desktop perception cleanup: `desktop_pet_next` no longer polls or automatically
 attaches window titles or clipboard text. The bound Satellite owns on-demand
 window reads, without the old frontend cache. See
-`desktop_perception_retirement_v1.md` for the removed paths, compatibility
+[historical retirement record](archive/desktop_media_runtime_202609/desktop_perception_retirement_v1.md) for the removed paths, compatibility
 boundary, migration behavior, and regression commands.
 
 ### `petdesk-live2d-pixi-driver`

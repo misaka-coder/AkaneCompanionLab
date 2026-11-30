@@ -30,6 +30,7 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     #[cfg(windows)]
     {
         if let Some(window) = app.get_webview_window("main") {
+            crate::runtime::webview_guard::install(&window)?;
             match window.hwnd() {
                 Ok(hwnd) => {
                     if let Err(error) = install_native_hit_test(hwnd) {
@@ -46,7 +47,7 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     if env_flag_enabled("AKANE_OPEN_SETTINGS_ON_START") {
         let app_handle = app.handle().clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = open_settings_window(app_handle).await {
+            if let Err(error) = open_settings_window(app_handle, None).await {
                 eprintln!("Akane settings window could not open on startup: {error}");
             }
         });

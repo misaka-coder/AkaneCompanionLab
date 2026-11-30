@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.workspace import ReadWorkspaceToolHandler
-from companion_v01.workspace_files import WorkspaceFileService
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.workspace import ReadWorkspaceToolHandler
+from companion_v01.materials.workspace.service import WorkspaceFileService
 
 
 class WorkspaceReadSnapshotTests(unittest.TestCase):
@@ -82,7 +82,7 @@ class WorkspaceReadSnapshotTests(unittest.TestCase):
         self.assertEqual(resumed, expected)
 
     def test_eviction_reextracts_and_preserves_cursor(self):
-        from companion_v01.workspace_files_runtime.read_cache import WorkspaceReadCache
+        from companion_v01.materials.reading.workspace_cache import WorkspaceReadCache
 
         self.service._read_cache = WorkspaceReadCache(max_entries=1)
         self.write('report.md', 'A' * 80_000)
@@ -97,9 +97,9 @@ class WorkspaceReadSnapshotTests(unittest.TestCase):
 
     def test_expired_snapshot_is_recreated_for_the_same_cursor(self):
         self.write('report.md', 'A' * 80_000)
-        with patch('companion_v01.workspace_files_runtime.read_cache.time.monotonic', return_value=100):
+        with patch('companion_v01.materials.reading.workspace_cache.time.monotonic', return_value=100):
             first = self.read()
-        with patch('companion_v01.workspace_files_runtime.read_cache.time.monotonic', return_value=500):
+        with patch('companion_v01.materials.reading.workspace_cache.time.monotonic', return_value=500):
             with patch.object(self.service, '_read_file_paged', wraps=self.service._read_file_paged) as extract:
                 resumed = self.read(cursor=first['next_cursor'])
         self.assertEqual(resumed['status'], 'ok')
@@ -126,7 +126,7 @@ class WorkspaceReadSnapshotTests(unittest.TestCase):
 
         self.write('report.md', 'A' * 80_000)
         first = self.read()
-        binding = paged_reading.cursor_binding('read_workspace', 'owner', 'desktop')
+        binding = paged_reading.cursor_binding('read_material_files', 'owner', 'desktop')
         payload = paged_reading.parse_json_payload(paged_reading.parse_paged_cursor(
             first['next_cursor'], tool='ws', binding=binding))
         payload.pop('c', None)
@@ -135,7 +135,7 @@ class WorkspaceReadSnapshotTests(unittest.TestCase):
         self.assertEqual(self.read(cursor=legacy), self.read(cursor=first['next_cursor']))
 
     def test_snapshot_larger_than_cache_budget_still_pages_losslessly(self):
-        from companion_v01.workspace_files_runtime.read_cache import WorkspaceReadCache
+        from companion_v01.materials.reading.workspace_cache import WorkspaceReadCache
 
         self.service._read_cache = WorkspaceReadCache(max_chars=1000)
         text = '资料' * 40_000
@@ -145,7 +145,7 @@ class WorkspaceReadSnapshotTests(unittest.TestCase):
         self.assertTrue(last['complete'])
 
     def test_character_budget_evicts_old_material_and_repr_hides_bodies(self):
-        from companion_v01.workspace_files_runtime.read_cache import WorkspaceReadCache, WorkspaceReadSnapshot
+        from companion_v01.materials.reading.workspace_cache import WorkspaceReadCache, WorkspaceReadSnapshot
 
         cache = WorkspaceReadCache(max_chars=100, max_entries=8)
         first = WorkspaceReadSnapshot(text='private-material' * 4, fingerprint='first',

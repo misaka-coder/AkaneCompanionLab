@@ -9,14 +9,16 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.bot_runtime_components.completion import _host_job_completion_request
+from companion_v01.conversation.job_completions import host_job_completion_request as _host_job_completion_request
 from companion_v01.channels.qq import assembly as qq_assembly
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.host_completion_batch import completion_batch_key, completion_metadata, completion_turn_payload
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.job_completions import completion_batch_key, completion_metadata
+from companion_v01.agent.completions.continuation import completion_turn_payload
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
 from companion_v01.routes import qq as qq_routes
 from companion_v01.routes import think as think_routes
-from companion_v01.session_inbox import SessionInboxStore
+from companion_v01.conversation.inbox.service import SessionInboxStore
 from tests import test_plugin_agent_events as event_helpers
 
 
@@ -220,11 +222,12 @@ class ChannelCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(claimed["item"].payload["turn_payload"]["message"], request.message)
 
     async def test_combined_handles_use_real_send_file_handler_and_normal_gateway_once(self):
-        from companion_v01.attachment_inbox import AttachmentInboxService
+        from companion_v01.materials.inbox.service import AttachmentInboxService
         from companion_v01.channels.qq.gateway import NapCatQQGateway
-        from companion_v01.generated_files import GeneratedFileService
+        from companion_v01.materials.generated.service import GeneratedFileService
         from companion_v01.store import MemoryStore
-        from companion_v01.tool_runtime import SendFileToolHandler, ToolExecutionContext
+        from companion_v01.tools.handlers.generated_media import SendFileToolHandler
+        from companion_v01.tools.contracts import ToolExecutionContext
         from tests.generated_artifact_fixtures import register_text_artifact
 
         memory = MemoryStore(Path(self.temp.name) / "memory")

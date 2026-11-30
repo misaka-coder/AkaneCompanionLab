@@ -1,5 +1,7 @@
 # Petdesk Release Doctor M56
 
+历史实施记录（2026-07-08，M56）；2026-11-08第108组独立全文核验后原位保全，真实测试及bundle导出/审计直接读取本路径。历史17项及SkipBackendHttp只核当时文件/进程路径，明确跳过backend HTTP，不是当前实例健康、fresh EXE、首绘或听音验收。现脚本要求显式RuntimeDir或PETDESK_RUNTIME_ROOT，不再默认猜兄弟源码；doctor的manifest非空与snapshot含handle检查也弱于startup图片GET。当前见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)和[同组入口](archive/README.md#petdesk-操作与发布工具链)；不据历史记录实际访问设备或服务。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

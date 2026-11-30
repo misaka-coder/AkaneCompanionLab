@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from companion_v01.client_protocol import ClientCapability, ClientMode
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.output_adapters import OutputAdapterRegistry
-from companion_v01.prompt_blocks import PromptBlockRegistry
-from companion_v01.prompt_profiles import PromptModule, PromptProfileRegistry
+from companion_v01.channels.protocol import ClientCapability, ClientMode
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.replies.client_projection import OutputAdapterRegistry
+from companion_v01.prompts.blocks import PromptBlockRegistry
+from companion_v01.prompts.profiles import PromptModule, PromptProfileRegistry
 
 
 class ClientProtocolTests(unittest.TestCase):
@@ -142,7 +142,7 @@ class ClientProtocolTests(unittest.TestCase):
         self.assertEqual(context.effective_mode, ClientMode.SCENE_STATIC)
         self.assertEqual(profile.id, ClientMode.SCENE_STATIC.value)
 
-    def test_qq_prompt_profile_uses_text_schema_override(self) -> None:
+    def test_qq_prompt_profile_uses_text_markup_override(self) -> None:
         context = ModeProfileRegistry().resolve_from_payload({"client_mode": "qq_text"})
         profile = PromptProfileRegistry().resolve(context)
 
@@ -156,33 +156,17 @@ class ClientProtocolTests(unittest.TestCase):
         self.assertNotIn("desktop_pet_visual", profile.system_block_ids)
         self.assertNotIn("character.outfit", profile.system_prompt_override)
         self.assertNotIn("scene.major", profile.system_prompt_override)
-        self.assertIn("当前是 QQ 文字聊天模式", profile.system_prompt_override)
-        self.assertIn("speech 是发送到 QQ 的消息正文", profile.system_prompt_override)
-        self.assertEqual(profile.system_prompt_override.count("不抄写上下文中的字段名、时间戳或 Assistant:"), 1)
-        self.assertIn("发送者、目标、@ 和引用判断话题归属", profile.system_prompt_override)
-        self.assertIn("event.group_attention_* 是主动观察机会", profile.system_prompt_override)
-        self.assertIn("决定参与或静默", profile.system_prompt_override)
-        self.assertIn("根据语境选择文字、QQ 可见动作或静默", profile.system_prompt_override)
         self.assertNotIn("delegate_task", profile.system_prompt_override)
         self.assertIn("qq_text", profile.mode_prompt_override(debug_enabled=False))
-        self.assertIn("常规回复", profile.mode_prompt_override(debug_enabled=False))
-        self.assertIn("字段含义", profile.mode_prompt_override(debug_enabled=False))
         self.assertIn(
-            '"emotion":"normal","speech":"主人，我在哦。"',
+            '<line emotion="normal">主人，我在哦。</line>',
             profile.mode_prompt_override(debug_enabled=False),
         )
-        self.assertIn('{"speech":""}', profile.mode_prompt_override(debug_enabled=False))
-        self.assertIn("json_object_only", profile.system_block_ids)
-        self.assertIn("只输出一个合法 JSON 对象", profile.system_prompt_override)
-        self.assertIn("不能输出任何额外解释、前后缀", profile.system_prompt_override)
-        self.assertIn("有真实作用时", profile.mode_prompt_override(debug_enabled=False))
-        self.assertIn("发送给用户的完整消息正文", profile.mode_prompt_override(debug_enabled=False))
-        self.assertNotIn("内部协议", profile.mode_prompt_override(debug_enabled=False))
-        self.assertNotIn("原生工具", profile.mode_prompt_override(debug_enabled=False))
+        self.assertIn("<silent/>", profile.mode_prompt_override(debug_enabled=False))
+        self.assertIn("line_markup_protocol", profile.system_block_ids)
         self.assertNotIn("status", profile.mode_prompt_override(debug_enabled=False))
         self.assertNotIn("choices", profile.mode_prompt_override(debug_enabled=False))
         self.assertNotIn("speech_segments", profile.mode_prompt_override(debug_enabled=False))
-        self.assertNotIn("不要输出 scene", profile.mode_prompt_override(debug_enabled=False))
         self.assertNotIn("thought", profile.mode_prompt_override(debug_enabled=True))
         for mode_prompt in (
             profile.mode_prompt_override(debug_enabled=False),
@@ -195,12 +179,14 @@ class ClientProtocolTests(unittest.TestCase):
             self.assertNotIn("event.qq_optional_reply_review", mode_prompt)
             self.assertEqual(mode_prompt, profile.mode_prompt_override(debug_enabled=False))
 
-    def test_common_field_order_has_no_model_delivery_field(self) -> None:
-        text = PromptBlockRegistry().require("field_order").text
+    def test_common_markup_has_no_model_delivery_field(self) -> None:
+        text = PromptBlockRegistry().compose("line_markup_protocol", "line_markup_rules")
 
         self.assertNotIn("reply_medium", text)
-        self.assertLess(text.index("emotion"), text.index("speech"))
-        self.assertLess(text.index("speech"), text.index("tool_call"))
+        self.assertIn('<line emotion="emotion_id">display text</line>', text)
+        self.assertIn("<silent/>", text)
+        self.assertIn("<meta>{...}</meta>", text)
+        self.assertIn("trailing blocks", text)
 
     def test_desktop_prompt_profile_excludes_scene_observations_but_keeps_pet_context(self) -> None:
         profile = PromptProfileRegistry().get(ClientMode.DESKTOP_PET)
@@ -216,13 +202,7 @@ class ClientProtocolTests(unittest.TestCase):
         self.assertIn("tool_execution_intent", profile.system_block_ids)
         self.assertNotIn("scene_visual_resources", profile.system_block_ids)
         self.assertNotIn("qq_text_mode", profile.system_block_ids)
-        self.assertIn("desktop_pet 桌宠模式", profile.system_prompt_override)
         self.assertIn("[CURRENT ASSISTANT STATE - EMBODY THIS]", profile.system_prompt_override)
-        self.assertIn("播放控制使用本轮 control_tool", profile.system_prompt_override)
-        self.assertNotIn("activity 是给桌宠执行的请求", profile.system_prompt_override)
-        self.assertNotIn("scene.major 表示场景大类", profile.system_prompt_override)
-        self.assertNotIn("像 galgame 选项", profile.system_prompt_override)
-        self.assertNotIn("背景变体", profile.system_prompt_override)
 
 
 if __name__ == "__main__":

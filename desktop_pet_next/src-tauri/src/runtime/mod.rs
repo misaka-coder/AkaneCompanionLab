@@ -12,3 +12,5 @@ pub(crate) mod paths;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod time;
+#[cfg(windows)]
+pub(crate) mod webview_guard;

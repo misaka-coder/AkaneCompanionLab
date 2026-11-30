@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from companion_v01.routes.qq import build_qq_router
+from companion_v01.channels.qq.preferences import QQSessionPreferences
 
 
 class QQInboundRuntimeTests(unittest.TestCase):
@@ -21,7 +22,9 @@ class QQInboundRuntimeTests(unittest.TestCase):
             self.context_calls.append(event)
             raise RuntimeError("private-token-sentinel F:/private-storage-sentinel/config.json")
 
-        gateway = SimpleNamespace(build_message_context=fail_context)
+        gateway = SimpleNamespace(build_message_context=fail_context, master_qq="",
+            _preferences=QQSessionPreferences(state_path=None, default_character_pack_id=lambda: "akane",
+                                             default_reply_mode=lambda: "text"))
         self.app = FastAPI()
         self.app.include_router(build_qq_router(
             engine=SimpleNamespace(), config_module=SimpleNamespace(QQ_BRIDGE_ENABLED=True),

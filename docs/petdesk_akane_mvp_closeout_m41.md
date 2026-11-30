@@ -1,5 +1,7 @@
 # Petdesk Akane MVP Closeout M41
 
+> 历史MVP收口记录（2026-07-07 M41）：真实测试直接读取本路径，故原位完整保留，包括当时23616音频字节的live smoke取样，不代表当前运行实例或本轮复验。`--no-require-audio`仍只是文本/显示检查，不能充当full MVP audio acceptance；startup-only与完整smoke、数据返回与真实听到分开判断。现行脚本/路由归属见[材料与Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)，Next主线见[桌宠地图](../desktop_pet_next/README.md)。
+
 Status: implemented and live smoke passed.
 Date: 2026-07-07
 

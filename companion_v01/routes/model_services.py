@@ -2,27 +2,40 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import replace
 from typing import Any, Callable
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from ..deployment_security import AdminWriteAuth
-from ..runtime_settings import normalize_reasoning_effort, normalize_thinking_mode
-from ..model_service_config import (
-    ModelServiceConfigStore,
-    ModelServiceSettings,
-    effective_settings_from_config,
-    probe_model_ids,
-    public_model_service_snapshot,
-    redact_provider_error,
+from ..configuration.models.candidates import (
+    apply_probe_runtime_defaults,
+    prepare_model_probe_settings,
     resolve_subagent_candidate_settings,
     resolve_vision_candidate_settings,
-    settings_from_mapping,
+)
+from ..configuration.models.contracts import ModelServiceSettings
+from ..configuration.models.editing import reusable_main_secret, reusable_vision_secret
+from ..configuration.models.parsing import settings_from_mapping
+from ..configuration.models.presets import (
+    ModelServicePresetStore,
+    prepare_preset_edit,
+    public_preset_catalog,
+)
+from ..configuration.models.service import ModelServiceConfiguration
+from ..configuration.models.probes import (
+    probe_model_ids,
     test_model_service,
     test_vision_model_service,
 )
+from ..configuration.models.storage import (
+    ModelServiceConfigStore,
+    _load_existing_settings,
+)
+from ..configuration.models.views import (
+    public_model_service_snapshot,
+    redact_provider_error,
+)
+from companion_v01.host.security.deployment import AdminWriteAuth
 
 
 def build_model_services_router(
@@ -40,19 +53,22 @@ def build_model_services_router(
 ) -> APIRouter:
     router = APIRouter()
     write_auth = admin_auth or AdminWriteAuth.local_compatibility()
+    service = ModelServiceConfiguration(store=store, config_module=config_module,
+        reload_model_services=reload_model_services or (lambda settings: engine.reload_model_services()))
+    presets = service.presets
+
+    def snapshot(settings: ModelServiceSettings, *, source: str, load_status: str = "ok") -> dict[str, Any]:
+        return {
+            **public_model_service_snapshot(settings, source=source, load_status=load_status),
+            **public_preset_catalog(presets, settings),
+        }
 
     @router.get("/control-center/model-service")
     async def read_model_service() -> JSONResponse:
         started_at = time.perf_counter()
-        settings, source, load_status = _load_effective_settings(store, config_module)
+        result = service.snapshot()
         _observe(runtime_metrics, "model_service.read", started_at, True)
-        return _json(
-            public_model_service_snapshot(
-                settings,
-                source=source,
-                load_status=load_status,
-            )
-        )
+        return _json(result)
 
     @router.post("/control-center/model-service")
     async def save_model_service(request: Request) -> JSONResponse:
@@ -66,34 +82,10 @@ def build_model_services_router(
             )
         payload = await _request_mapping(request)
         existing_settings = _load_existing_settings(store, config_module)
-        _preserve_unedited_fields(payload, existing_settings)
-        requested_provider_id = str(
-            payload.get("providerId") or payload.get("provider_id") or existing_settings.provider_id
-        ).strip()
-        same_provider = requested_provider_id == existing_settings.provider_id
-        existing = existing_settings.api_key if same_provider else ""
-        if "useForImageGeneration" not in payload and "use_for_image_generation" not in payload:
-            payload["useForImageGeneration"] = (
-                existing_settings.use_for_image_generation
-            )
-        if "imageGenerationBaseUrl" not in payload and "image_generation_base_url" not in payload:
-            payload["imageGenerationBaseUrl"] = existing_settings.image_generation_base_url
-        if "imageGenerationModel" not in payload and "image_generation_model" not in payload:
-            payload["imageGenerationModel"] = existing_settings.image_generation_model
+        settings = None
         try:
-            settings = settings_from_mapping(
-                payload,
-                existing_api_key=existing,
-                existing_image_generation_api_key=existing_settings.image_generation_api_key,
-                existing_vision_api_key=_load_existing_vision_secret(store, config_module, payload),
-                existing_subagent=existing_settings.subagent,
-            )
-            if settings.use_for_vision and settings.standalone_vision is True:
-                resolve_vision_candidate_settings(settings)
-            store.save(settings)
-            reload_result = (
-                reload_model_services(settings) if reload_model_services is not None else engine.reload_model_services()
-            )
+            settings = service.prepare(payload)
+            reload_result = service.apply(settings)
         except Exception as exc:
             _observe(runtime_metrics, "model_service.save", started_at, False)
             _log(log_event, "model_service_save", status="failed", reason=exc.__class__.__name__)
@@ -101,7 +93,7 @@ def build_model_services_router(
                 {
                     "ok": False,
                     "status": "invalid_config",
-                    "reason": redact_provider_error(exc, api_key=[existing, existing_settings.subagent.api_key]),
+                    "reason": redact_provider_error(exc, api_key=_edit_secrets(payload, settings or existing_settings)),
                 }
             )
 
@@ -116,11 +108,53 @@ def build_model_services_router(
         )
         return _json(
             {
-                **public_model_service_snapshot(settings, source="local_file"),
+                **snapshot(settings, source="local_file"),
                 "refresh": True,
-                "runtime": reload_result or {"status": "reloaded"},
+                "runtime": reload_result,
             }
         )
+
+    @router.post("/control-center/model-service/presets-save")
+    async def save_preset(request: Request) -> JSONResponse:
+        authorization = write_auth.authorize(request)
+        if not authorization.ok:
+            return _json({"ok": False, "status": "forbidden", "reason": authorization.reason}, authorization.status_code)
+        payload = await _request_mapping(request)
+        active = _load_existing_settings(store, config_module)
+        selected = active
+        try:
+            selected = prepare_preset_edit(payload, active, presets)
+            settings = settings_from_mapping(payload,
+                existing_api_key=reusable_main_secret(payload, selected),
+                existing_vision_api_key=reusable_vision_secret(payload, selected),
+                existing_subagent=selected.subagent)
+            if settings.use_for_vision and settings.uses_standalone_vision:
+                resolve_vision_candidate_settings(settings)
+            resolve_subagent_candidate_settings(settings)
+            preset = presets.save(preset_id=str(payload.get("presetId") or "").strip(),
+                                  name=str(payload.get("presetName") or ""), settings=settings)
+        except OSError:
+            return _json({"ok": False, "status": "failed", "reason": "model_service_presets_write_failed"})
+        except ValueError as exc:
+            return _json({"ok": False, "status": "invalid_config",
+                          "reason": redact_provider_error(exc, api_key=_edit_secrets(payload, selected))})
+        return _json({"ok": True, "status": "saved", "presetId": preset.id,
+                      "message": "预设已保存；应用配置后才切换当前模型。", **public_preset_catalog(presets, active)})
+
+    @router.post("/control-center/model-service/presets-delete")
+    async def delete_preset(request: Request) -> JSONResponse:
+        authorization = write_auth.authorize(request)
+        if not authorization.ok:
+            return _json({"ok": False, "status": "forbidden", "reason": authorization.reason}, authorization.status_code)
+        payload = await _request_mapping(request)
+        try:
+            presets.delete(str(payload.get("presetId") or "").strip())
+        except OSError:
+            return _json({"ok": False, "status": "failed", "reason": "model_service_presets_write_failed"})
+        except ValueError as exc:
+            return _json({"ok": False, "status": "invalid_config", "reason": str(exc)})
+        return _json({"ok": True, "status": "deleted", "message": "预设已删除；当前运行配置保持。",
+                      **public_preset_catalog(presets, _load_existing_settings(store, config_module))})
 
     @router.post("/control-center/model-service/models")
     async def list_models(request: Request) -> JSONResponse:
@@ -128,6 +162,7 @@ def build_model_services_router(
             request=request,
             action_name="model_service.models",
             store=store,
+            presets=presets,
             config_module=config_module,
             runtime_metrics=runtime_metrics,
             log_event=log_event,
@@ -148,6 +183,7 @@ def build_model_services_router(
             request=request,
             action_name="model_service.test",
             store=store,
+            presets=presets,
             config_module=config_module,
             runtime_metrics=runtime_metrics,
             log_event=log_event,
@@ -170,6 +206,7 @@ async def _run_candidate_action(
     request: Request,
     action_name: str,
     store: ModelServiceConfigStore,
+    presets: ModelServicePresetStore,
     config_module: Any,
     runtime_metrics: Any,
     log_event: Callable[..., Any] | None,
@@ -189,42 +226,29 @@ async def _run_candidate_action(
         )
     payload = await _request_mapping(request)
     existing_settings = _load_existing_settings(store, config_module)
-    _preserve_unedited_fields(payload, existing_settings)
-    existing = _load_existing_secret(store, config_module, payload)
+    selected = existing_settings
+    existing = ""
     target = str(payload.get("target") or "").strip().lower()
 
     target_api_key = existing
     try:
-        settings = settings_from_mapping(
-            payload,
-            existing_api_key=existing,
-            existing_vision_api_key=_load_existing_vision_secret(store, config_module, payload),
-            existing_subagent=existing_settings.subagent,
-            require_model=require_model if target not in {"subagent", "vision"} else False,
-            validate_primary=target not in {"subagent", "vision"},
+        selected = prepare_preset_edit(payload, existing_settings, presets)
+        existing = reusable_main_secret(payload, selected)
+        target_api_key = existing
+        settings, target_settings = prepare_model_probe_settings(
+            payload=payload,
+            target=target,
+            existing_settings=selected,
+            existing=existing,
+            require_model=require_model,
         )
-        if target == "subagent":
-            target_settings = resolve_subagent_candidate_settings(settings, require_model=require_model)
-            target_api_key = target_settings.api_key
-        elif target == "vision":
-            target_settings = resolve_vision_candidate_settings(settings, require_model=require_model)
-            target_api_key = target_settings.api_key
-        else:
-            target_settings = settings
-        if target not in {"subagent", "vision"} or (
-            target == "subagent" and settings.subagent.mode == "inherit"
-        ):
-            # Blank controls inherit runtime defaults in real chat requests.
-            # Resolve them for this probe without changing the saved profile.
-            target_settings = replace(
-                target_settings,
-                chat_thinking_mode=target_settings.chat_thinking_mode or normalize_thinking_mode(
-                    getattr(config_module, "LLM_THINKING_MODE", "disabled")
-                ) or "disabled",
-                chat_reasoning_effort=target_settings.chat_reasoning_effort or normalize_reasoning_effort(
-                    getattr(config_module, "LLM_REASONING_EFFORT", "")
-                ),
-            )
+        target_api_key = target_settings.api_key
+        target_settings = apply_probe_runtime_defaults(
+            settings=settings,
+            target_settings=target_settings,
+            target=target,
+            config_module=config_module,
+        )
         result = await asyncio.to_thread(vision_runner if target == "vision" and vision_runner else runner, target_settings)
     except Exception as exc:
         _observe(runtime_metrics, action_name, started_at, False)
@@ -233,7 +257,7 @@ async def _run_candidate_action(
             {
                 "ok": False,
                 "status": "request_failed",
-                "reason": redact_provider_error(exc, api_key=[target_api_key, existing]),
+                "reason": redact_provider_error(exc, api_key=[target_api_key, existing, *_edit_secrets(payload, selected)]),
             }
         )
 
@@ -249,71 +273,14 @@ async def _run_candidate_action(
     return _json(result_builder(result))
 
 
-def _load_effective_settings(
-    store: ModelServiceConfigStore,
-    config_module: Any,
-) -> tuple[Any, str, str]:
-    try:
-        saved = store.load()
-    except Exception:
-        return effective_settings_from_config(config_module), "environment", "invalid_config"
-    if saved is not None:
-        return saved, "local_file", "ok"
-    return effective_settings_from_config(config_module), "environment", "ok"
-
-
-def _load_existing_settings(
-    store: ModelServiceConfigStore,
-    config_module: Any,
-) -> ModelServiceSettings:
-    try:
-        saved = store.load()
-    except Exception:
-        saved = None
-    return saved or effective_settings_from_config(config_module)
-
-
-def _load_existing_secret(
-    store: ModelServiceConfigStore,
-    config_module: Any,
-    payload: dict[str, Any],
-) -> str:
-    existing = _load_existing_settings(store, config_module)
-    requested_provider_id = str(
-        payload.get("providerId") or payload.get("provider_id") or existing.provider_id
-    ).strip()
-    return existing.api_key if requested_provider_id == existing.provider_id else ""
-
-
-def _load_existing_vision_secret(
-    store: ModelServiceConfigStore,
-    config_module: Any,
-    payload: dict[str, Any],
-) -> str:
-    existing = _load_existing_settings(store, config_module)
-    requested_url = str(payload.get("visionBaseUrl", payload.get("vision_base_url", existing.vision_base_url)) or "").strip().rstrip("/")
-    requested_protocol = str(payload.get("visionApiProtocol", payload.get("vision_api_protocol", existing.vision_api_protocol)) or "").strip()
-    if requested_url != existing.vision_base_url.rstrip("/") or requested_protocol != existing.vision_api_protocol:
-        return ""
-    return str(getattr(existing, "vision_api_key", "") or "").strip()
-
-
-def _preserve_unedited_fields(payload: dict[str, Any], existing: ModelServiceSettings) -> None:
-    # An older client or a child-only edit must not reset the main model's
-    # reasoning or a separately configured vision route.
-    fields = {
-        "providerId": "provider_id", "protocol": "protocol", "baseUrl": "base_url",
-        "chatModel": "chat_model", "chatThinkingMode": "chat_thinking_mode",
-        "chatReasoningEffort": "chat_reasoning_effort", "chatMaxOutputTokens": "chat_max_output_tokens",
-        "timeoutSeconds": "timeout_seconds", "useForVision": "use_for_vision",
-        "visionModel": "vision_model", "visionBaseUrl": "vision_base_url",
-        "visionApiProtocol": "vision_api_protocol", "standaloneVision": "standalone_vision",
-    }
-    for public, internal in fields.items():
-        if public not in payload and internal not in payload:
-            if public in {"protocol", "baseUrl"} and str(payload.get("providerId", payload.get("provider_id", existing.provider_id))) != existing.provider_id:
-                continue
-            payload[public] = getattr(existing, internal)
+def _edit_secrets(payload: dict[str, Any], existing: ModelServiceSettings) -> list[str]:
+    subagent = payload.get("subagent")
+    return [existing.api_key, existing.vision_api_key, existing.image_generation_api_key,
+            existing.subagent.api_key, payload.get("apiKey", ""), payload.get("api_key", ""),
+            payload.get("visionApiKey", ""), payload.get("vision_api_key", ""),
+            payload.get("imageGenerationApiKey", ""), payload.get("image_generation_api_key", ""),
+            subagent.get("apiKey", "") if isinstance(subagent, dict) else "",
+            subagent.get("api_key", "") if isinstance(subagent, dict) else ""]
 
 
 async def _request_mapping(request: Request) -> dict[str, Any]:

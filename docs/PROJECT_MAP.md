@@ -4,7 +4,16 @@ This document locates commonly used implementations by layer and subsystem.
 Start with the [task-oriented development entry](DEVELOPMENT.md) for a bounded reading path,
 then use this map for related files. Historical design documents describe context rather than current APIs.
 
-Desktop development entry audit: 2026-10-11.
+The [backend map](../companion_v01/README.md) is the current module index and root-file guide.
+For service/mixin binding read [engine_services](../companion_v01/engine_services/README.md);
+for HTTP/WebSocket boundaries and per-file handoffs read [routes](../companion_v01/routes/README.md).
+
+Role activities in the original conversation (2026-10-22): [activities](../companion_v01/activities/README.md)
+owns account bindings, manual runs and scheduling; it reuses Jobs, the common Agent and MemCore experiences.
+
+Desktop development entry audit: 2026-10-11. Backend materials responsibility audit: 2026-10-14.
+
+Agent workbench entry (2026-10-19): `打开_Akane工作台.bat` or pet menu → independent native `workbench` window → `desktop_pet_next/workbench.html` → [src/workbench](../desktop_pet_next/src/workbench/README.md). Persistent sessions, shared Agent execution, durable tool observations and scoped resources use the [desktop contract](../companion_v01/channels/desktop/workbench/CONTRACT.md); acceptance and limits are in the [execution plan](archive/desktop_workbench_202610/desktop_agent_workbench_execution_plan_v1.md). This is separate from `workspace.html` materials and control center; `?demo=1` remains an explicit local example.
 
 ---
 
@@ -37,7 +46,7 @@ Desktop development entry audit: 2026-10-11.
 │  │ (central orchestrator)     │                                 │
 │  └────────────────────┘       │                                 │
 │  ┌────────────────────────────────────────────────────────┐     │
-│  │ DOMAIN MODULES: memory, persona, gifts, tasks, media,  │     │
+│  │ DOMAIN MODULES: memory, persona, care,  tasks, media,  │     │
 │  │ vision, embedding, retrieval, attachments, qq, ...     │     │
 │  └────────────────────────────────────────────────────────┘     │
 └──────────────────────────────────────────────────────────────────┘
@@ -49,38 +58,64 @@ Desktop development entry audit: 2026-10-11.
 
 The backend is a FastAPI application. Entry: `app.py`. Configuration: `config.py`.
 
+### Shared Materials and Files
+
+Use the [materials development map](../companion_v01/materials/README.md) for input files, ingestion, generated outputs, workspace access, reading, references, model context and delivery preparation. The [desktop material adapter map](../companion_v01/channels/desktop/README.md) separates client admission/content/panel payloads. QQ provenance and OneBot material retrieval live in `channels/qq/inbound/attachment_ingest.py` and `attachment_sources.py`; actual sending remains channel delivery.
+
+`engine_services/materials.py` owns material-service construction/reuse. Local ASR methods and its model cache live in `voice/asr/local.py`. Material preparation, generation, memory evidence and user delivery retain distinct responsibilities.
+
 ### Entry & Wiring
+
+Persistent work goals: [goals](../companion_v01/goals/README.md) owns the lifecycle and validation;
+the shared [Store](../companion_v01/store/goals.py) retains scoped current/revision records.
+
+Non-blocking human questions: [questions](../companion_v01/questions/README.md) owns question revisions,
+option validation and durable answer idempotency in the shared MemoryStore. Desktop/workbench
+adapters submit accepted answers to the original Agent through existing input boundaries; this is
+neither tool authorization nor proof that a model has consumed the answer.
+`manage_goal` and request-only prompt snapshots consume the same engine service. Goal updates
+append as normal tool evidence; only a new turn or MemCore compaction generation refreshes the frozen view.
+Saving a goal does not yet arm automatic continuation or create a second Agent loop.
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/app.py` | FastAPI Host entry. Builds the Bot registry through the runtime factory, wires Bot and Host routes, mounts static resources/CORS, and owns the application startup/shutdown boundary. |
-| `companion_v01/bot_runtime.py` | Public one-Bot construction and lifecycle API: `BotRuntime`, `BotRuntimeFactory`, `RuntimeMetrics` and startup logging. Internal helpers live in `bot_runtime_components/`. |
-| `companion_v01/bot_runtime_components/` | Runtime ownership and public controls (`runtime`), saved configuration and ordered assembly (`factory`), plugin generation/engine bindings (`plugins`), conversation and shared job bindings (`services`), serialized startup/drain/shutdown (`lifecycle`), and terminal job projection (`completion`). See [bot_runtime_split_v1.md](bot_runtime_split_v1.md). |
-| `config.py` | Pydantic `Settings` definitions and environment defaults. Saved editable values are loaded through `settings_overrides.py`; model-service and session model selections have their own owners. See [configuration scope](DEVELOPMENT.md#配置来源与生效范围). |
-| `companion_v01/settings_catalog.py` | Setting metadata, editability, sensitivity and when each change takes effect. `settings_overrides.py` owns validation and persistence; `bot_runtime_components/factory.py` assembles the runtime configuration. |
+| `companion_v01/app.py` | Stable FastAPI launch entry, exporting the single application owned by host/application. Existing app:app launchers remain valid. |
+| [companion_v01/host/](../companion_v01/host/README.md) | Application assembly, original Host bootstrap/profile and the unique registry of Bots, default selection and bounded lifecycle. |
+| [companion_v01/bots/](../companion_v01/bots/README.md) | Original single-Bot configuration, runtime state/control, factory, lifecycle, HTTP dependency binding and plugin/conversation/job wiring. |
+| [companion_v01/instances/](../companion_v01/instances/README.md) | Immutable instance metadata and read adapters, original physical root/layout binding, process/system locks and path ownership. |
+| `config.py` | Pydantic `Settings` definitions and environment defaults. Saved editable values are loaded through `configuration/overrides.py`; model-service and session model selections have their own owners. See [configuration scope](DEVELOPMENT.md#配置来源与生效范围). |
+| [companion_v01/configuration/](../companion_v01/configuration/README.md) | Local configuration map: setting metadata/editability (`catalog`), normalization (`values`), saved overrides and Bot config view (`overrides`), immutable BotSettingsView (`runtime`), and model profiles (`models`). Bot factory assembles and Bot runtime reloads the actual services. |
+| `companion_v01/configuration/models/` | Model contracts, provider presets, parsing, storage, field mapping, partial editing, probe candidates, redacted views and API probes. HTTP remains in routes/model_services; request policy, session selection and child-route freezing stay with their actual consumers. |
+| `companion_v01/credential_redaction.py` | Pure-text masking of known secrets and common credential forms, shared by model configuration and runtime error wrappers. Wrappers retain their own shapes and length limits; MCP/protocol-specific cleaning stays separate. |
+
+### Host Capability Management
+
+The [capability development map](../companion_v01/capabilities/README.md) lists every configuration, catalogue, authorization and Akane adapter owner. `capabilities/configuration` preserves the original files, validators and one write lock; `catalog` presents existing tool/provider facts; `authorization` owns the existing invocation policy bridge and confirmation request store. `adapters` contains Akane-specific Python/MCP integrations, the loopback media transport, the configured ComfyUI runner and the injectable workflow-runner call contract. Model exposure stays in tools, connections in MCP, execution in its services and speech in voice. Reusable CapCore types and speech/ComfyUI adapters are imported directly from their original dependency packages. QQ `/能力` belongs to `channels/qq/commands/capability_diagnosis.py`.
 
 ### Core Orchestration
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/engine.py` | `AkaneMemoryEngine` — the central orchestrator. Owns `LLMRuntime`, `PromptBuilder`, `RetrievalService`, shared background execution, gifts, capabilities, persona cards, attachments/generated files, memory compaction, desktop services, tool orchestration and output adapters. When you need to know "what owns what", read the `__init__` of this class. |
-| `companion_v01/engine_services/turn_preparation.py`, `turn_rounds.py`, `turn_completion.py` | The three stages called by `engine.py:_run_turn_core`: prepare context, run model/tool rounds, then save and produce output. QQ and desktop ingress paths are in [DEVELOPMENT.md](DEVELOPMENT.md#聊天请求从哪里走). |
-| `companion_v01/client_protocol.py` | `ClientMode` and `ClientProtocolContext`. Defines capability boundaries per client (`desktop_pet`, `qq`, `web_static`). Data model for client capability declarations. |
+| `companion_v01/engine.py` | `AkaneMemoryEngine` — host service container and public turn entry. Assembles shared services, preserves caller scopes/cleanup and binds the actual Agent mainline. Business state remains with its service; follow the local Agent, prompts, replies, tools, plugins, care and conversation maps for ownership. |
+| [companion_v01/engine_services/](../companion_v01/engine_services/README.md) | Original service construction/reuse and host-to-domain binding; static tool mixin composition preserves the same engine instance, state and method ownership. |
+| [companion_v01/agent/](../companion_v01/agent/README.md) | Main turn preparation, model/tool loop, steering/stop, background completion continuation and child execution. The local map explains actual state owners, per-file roles and checks. engine binds the same runtime function for sync and streaming. |
+| [companion_v01/channels/](../companion_v01/channels/README.md) | Shared `protocol.py` owns ClientMode, capability declarations and ClientProtocolContext; `modes.py` resolves existing modes/fallbacks. QQ/desktop adapters keep their own maps. Client declarations do not grant tool authorization. |
+| [companion_v01/initiative/](../companion_v01/initiative/README.md) | Shared initiative rules: closed trigger vocabulary, per-channel switch, one-shot/persistent schedules, revisions and decision history. All targets use the original QQ private queue. Activity definitions supply schemas, source preparation and frozen turn policies; silence and actual delivery settle the same ledger. |
+| [companion_v01/activities/](../companion_v01/activities/README.md) | Bilibili activity definitions, account metadata and notification-source preparation; common execution belongs to initiative. Initiative owns scheduling and delivery settlement; former independent Agent records remain historical. |
 
 ### Routing Layer (`companion_v01/routes/`)
 
-Each file builds a FastAPI `APIRouter` with a `build_*_router()` function.
+Top-level builders bind the existing instance dependencies; helper modules handle their own request/stream groups. The [route map](../companion_v01/routes/README.md) lists every file and handoff, including Host routes, capability request groups and multi-Bot scope.
 
 | File | Routes | Key Responsibility |
 |------|--------|-------------------|
-| `routes/core.py` | `/resource-manifest`, `/capabilities`, `/character-packs` | Resource manifest + capability listing |
+| `routes/core.py` | `/health`, `/resource-manifest`, `/desktop-pet/health`, `/desktop-pet/diagnostics` | Instance health and resource/desktop diagnostic projections |
 | `routes/think.py` | `/think`, `/think_once` | Dialogue ingress and turn coordination. `routes/think_stream.py` advances engine streams and emits progress while waiting. |
-| `routes/desktop_pet.py` | `/desktop-pet/health`, `/desktop-pet/diagnostics`, `/desktop-pet/workspace/summary`, `/desktop-pet/workspace/*`, `/desktop-pet/music/*` | Desktop-pet health, diagnostics, workspace panel and music timeline. Retired screen-summary `/desktop-pet/vision/*` routes return 410; real screen images enter `/think`. |
-| `routes/voice.py` | `/tts`, `/asr` | TTS synthesis, ASR recognition |
-| `routes/gifts.py` | `/gifts/*` | Gift asset upload, listing, delivery |
+| `routes/desktop_pet.py` | `/desktop-pet/workspace/*`, `/desktop-pet/project-workspaces/action`, `/desktop-pet/care/*`, `/desktop-pet/music/control-result`, `/desktop-pet/music-timeline/prepare` | Desktop workspace/project, care, attachment access and music timeline requests. Retired screen-summary `/desktop-pet/vision/*` routes return 410; real screen images enter `/think`. |
+| `routes/voice.py` | `/tts`, `/asr`, `/voice/realtime` | TTS/ASR requests and realtime WebSocket adaptation |
 | `routes/qq.py` | `/qq/*` | QQ gateway (NapCat) integration |
-| `routes/sessions.py` | `/sessions/*` | Session management |
-| `routes/system.py` | `/metrics`, `/health`, `/system/*` | System health, prometheus metrics, admin |
+| `routes/system.py` | `/metrics` | Read-only runtime metrics; retired global reset/backfill routes removed |
+| `routes/capabilities.py`, `capabilities_runtime/` | `/capabilities/*`, `/music/*` | Bind capability request groups; actual configuration/catalogue/authorization, music and workflow jobs keep their own owners. |
 | `routes/control_center.py` | `GET /control-center/snapshot`, `GET /control-center/settings-catalog`, `POST /control-center/settings-catalog/{key}` | Aggregates 7 runtime fields and exposes typed settings. Real actions use the desktop bridge, native commands or explicit service routes; the inert generic action routes have been removed. |
 
 ### Domain Services
@@ -91,93 +126,130 @@ Each file owns a specific business domain. Most are classes instantiated by `Aka
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/memcore_integration/manager.py` | `MemcoreManager`. Bridges host runtime to MemCore Unified Timeline V2 engine. |
-| `companion_v01/memcore_integration/timeline.py` | `MemcoreTimelineToolService`. Adapts timeline reads (`read_memory_timeline`) to MemCore. |
-| `companion_v01/retrieval_engine.py` | Memory tool adapters (`retrieve_memory`) and host permission checks. |
-| `companion_v01/memory_read_policy.py` | Security boundary and permission validation for memory access across QQ/desktop scopes. |
-| `companion_v01/tool_handlers/memory.py` | Native tool execution entry points for LLM memory interaction. |
-| `companion_v01/embedding_provider.py` | `BaseEmbeddingProvider`, `HashedEmbeddingProvider`, `CachedEmbeddingProvider`. Embedding abstraction layer. |
-| `companion_v01/store/` | SQLite-backed modular store (`akane_memory_v01.db`). Domain mixins for sessions, messages, reminders, attachments, workspaces, personas, and assets with `MemoryStore` facade. |
+| [companion_v01/memcore_integration/](../companion_v01/memcore_integration/README.md) | Host memory runtime, writes, model projections/request records, retrieval/access and compaction wiring. The local map explains actual state owners and all implementation files. |
+| `companion_v01/memcore_integration/runtime.py` | `MemcoreManager`. Bridges host runtime to MemCore Unified Timeline V2 engine. |
+| `companion_v01/memcore_integration/retrieval/navigation.py` | `MemcoreTimelineToolService`. Adapts timeline reads (`read_memory_timeline`) to MemCore. |
+| `companion_v01/memcore_integration/projection/renderers.py` | Register/migrate history renderers; pure assistant-history display is in prompts/history. |
+| `companion_v01/memcore_integration/writes/metadata.py` | Reply annotations, tags and record updates through the current memory/store owner; no legacy host vector writes. |
+| `companion_v01/tools/handlers/memory_results.py` | Memory tool adapters (`retrieve_memory`) and host permission checks. |
+| `companion_v01/memcore_integration/retrieval/access.py` | Security boundary and permission validation for memory access across QQ/desktop scopes. |
+| [companion_v01/conversation/private/](../companion_v01/conversation/private/README.md) | Verified owner-private scopes and one-way completed-dialogue mirrors to enabled QQ groups. `scope.py` owns the original identity/context mapping, `mirror.py` the original orchestration and `receipts.py` the existing host SQLite transfer records. MemCore owns dialogue facts, retrieval and compaction; channel identity and delivery remain separate. |
+| `companion_v01/tools/handlers/memory.py` | Native tool execution entry points for LLM memory interaction. |
+| [companion_v01/embeddings/](../companion_v01/embeddings/README.md) | Provider contracts, role-separated cache, provider construction, resource diagnostics and local inference. `providers/` owns hashed/HuggingFace/remote/Jina adapters; MemCore owns indexing and retrieval. Legacy host Chroma/index/reindex code is retired. |
+| [companion_v01/store/](../companion_v01/store/README.md) | Host SQLite persistence (`akane_memory_v01.db`). `core` owns the same facade/connection/locks; `schema` and `migrations` own DDL and existing column upgrades. Each domain owns its SQL and record/status conversion; workspace file focus is in `workspaces`, attachment focus in `attachments`. MemCore and business-owned receipt tables keep their own owners; old data/schema and reset scope are preserved. |
 
 #### LLM & Prompt
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/llm_runtime.py` | `LLMRuntime`. LLM API client: models, streaming, thinking, rate limiting. |
-| `companion_v01/prompt_builder.py` | `PromptBuilder`. Assembles full prompt from persona, memory, context blocks. |
-| `companion_v01/prompt_blocks.py` | Individual prompt block templates (system, persona, memory, context, task). |
-| `companion_v01/prompt_profiles.py` | `PromptModule`, `PromptProfileRegistry`. Named prompt configurations per "mode". |
-| `companion_v01/mode_profiles.py` | `ModeProfileRegistry`. Runtime mode profiles that select prompt + capability combos. |
-| `services/llm_client.py` | Low-level HTTP client for LLM API calls. |
+| [companion_v01/model_runtime/](../companion_v01/model_runtime/README.md) | `runtime.py` owns LLMRuntime composition and instance state; contracts/targets define results and routing. `calls/`, `requests/`, `providers/` and `diagnostics/` own single calls, payloads/cancellation, protocol adaptation and audits/usage. Agent owns generation decisions; services owns reusable SDK/HTTP/SSE clients. Old root forwarding entries are removed. |
+| [companion_v01/prompts/](../companion_v01/prompts/README.md) | Model input stages, stable blocks, client profiles, per-turn materials, history rendering, tool exposure wiring and input budgets. The local map owns the per-file roles and data flow. |
+| [companion_v01/agent/generation/](../companion_v01/agent/README.md#主回合) | One model decision: request/cache routing, sync/stream dispatch, output classification, existing retry and recovery. A valid tool call returns to the Agent loop. |
+| `companion_v01/channels/modes.py` | `ModeProfileRegistry`: requested/effective mode, required presentation capabilities and existing fallback evidence. Prompt/tool/output policies consume the result at their own boundaries. |
+| `companion_v01/replies/state.py` | Existing scene/character/Live2D/pet/runtime output schemas; client_projection builds them, actual presentation stays with the client. |
+| `companion_v01/prompts/domains.py` | Historical domain payload compatibility: all IDs resolve to default, without prompt text or tool restrictions. |
+| `services/llm_client.py` | Low-level LLM client construction and OpenCode Go session-header generation. |
+| `services/gemini_native_client.py` | Gemini REST adapter; forwards per-request headers to OpenCode Go when configured through its gateway. |
 | `services/tts_client.py` | `EdgeTTSClient`. TTS client for Microsoft Edge TTS. |
 
 #### Persona & Characters
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/persona_config.py` | `PERSONA` — the base persona definition (name, traits, tone, backstory). |
-| `companion_v01/persona_system.py` | `PersonaCardService`. Dynamic persona evolution: trait drift, mood, relationship tracking. |
-| `companion_v01/npc_runtime.py` | `GenericNPCRuntime`. Generic NPC dialogue and behavior runtime. |
-| `companion_v01/desktop_pet_character_resources.py` | `DesktopPetCharacterResourceService`. Character pack: outfits, emotions, assets. |
-| `companion_v01/resource_manifest.py` | `ResourceManifest`. Manages resource schemas, manifests, and character/outfit/emotion data structures. |
+| [companion_v01/characters/](../companion_v01/characters/README.md) | Per-file map for base profiles, persona-card state and host interpretation of character-pack declarations; includes the actual consumers and state owners. |
+| `companion_v01/characters/profiles.py` | `PersonaConfig`, TOML/variant loading and `PERSONA`; built-in `persona_profiles.toml` lives alongside this module. Full character settings can come from the selected pack. |
+| `companion_v01/characters/persona_cards.py` | Profile-shared persona-card definitions, session-local activation, events and final reply state settlement through the original store. Card creation tools are retired; the current chat prompt uses pack settings. |
+| `companion_v01/characters/pack_config.py` | Host interpretation of care, speech_output and dialogue_services blocks. Shop editing, speech synthesis and dialogue target selection retain their respective owners. |
+| `charpack_core.character_resources`, `context_library`, `resource_manifest` | Independent dependency implementations for pack resources, reference libraries and visual manifests. Internal consumers import them directly. |
+| `companion_v01/conversation/targets.py` | Trusted character/service identity, memory domain, service definitions/persona and restoration. QQ syntax/help belongs to channels/qq/commands/directed.py. The unreachable GenericNPCRuntime was retired; historical NPC data and migration support remain. |
+| [companion_v01/scene/](../companion_v01/scene/README.md) | Existing room/actions, resources, presentation/receipts and story services. The local map lists every implementation, state owner and real Bot/HTTP flow; these APIs remain active. |
+
+#### Music, Lyrics & Listening
+
+| File | Responsibility |
+|------|---------------|
+| [companion_v01/music/](../companion_v01/music/README.md) | Track identities, playback context, co-listen recording/read views, per-profile controls, online lyrics/cache and audio timelines. The local map lists every implementation, state owner and data flow. |
+| `companion_v01/music/feature.py` | Own the single timeline and lazy co-listen assembler; prepare turn facts once using injected materials, caller and shared runner. Database timeline persistence remains in `store/music_timeline.py`. |
+| `companion_v01/music/timeline/preparation.py` | Original timeline-only installed-plugin preprocessing through existing handler admission/broker and scoped generated artifacts. No duplicate job or user delivery. |
+| `companion_v01/channels/desktop/music_control.py` | Send player commands over the existing satellite and settle claimed execution receipts, cancellation/expiry and completed-operation deduplication. |
+| `companion_v01/prompts/context/music.py` | Render original co-listen and timeline evidence; input selection and material freezing remain in the existing prompt path. |
+
+#### Care
+
+| File | Responsibility |
+|------|---------------|
+| `companion_v01/care/` | Shared care state, ownership, inventory, economy, rewards, interactions, desktop actions, client snapshots, shop settings and persistence. File responsibilities, state keys and consumer flows are maintained in the [care development map](../companion_v01/care/README.md). |
+| `companion_v01/care/artwork.py` | Existing shop-image selection, URL projection, validated uploads and atomic publication. Image signature/pasting belongs to rendering; channel delivery sends the result. |
+| `companion_v01/care/feature.py` | Explicit care turn preparation/settlement and desktop operations using one supplied CareModulePort, character resources and a verified per-call scope. |
+
+QQ commands/cards/delivery, HTTP routes and shop tool adapters remain at their own boundaries. Shared material construction is in `engine_services/materials.py`, and desktop material adapters are in `channels/desktop/`.
 
 #### Attachments & Generated Files
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/attachment_inbox.py` | `AttachmentInboxService`. Attachment import queue, file scanning, deduplication. |
-| `companion_v01/attachment_ingest.py` | `AttachmentIngestService`. Parsing, chunking, media extraction from attachments. |
-| `companion_v01/generated_files.py` | `GeneratedFileService`. Tracks AI-generated files (documents, images, audio). |
-| `companion_v01/generated_files_cards.py` | Generated file UI card templates. |
-| `companion_v01/generated_files_delivery.py` | Stable generated-file helper entry: scoped selection, delivery preparation, inspection and archive/delete management. |
-| `companion_v01/generated_file_delivery_runtime/` | Scoped generated/attachment/media resolution (`resolution`), batch delivery preparation (`delivery`), bounded previews and actual tails (`inspection`), and confirmed record updates plus managed deletion (`management`). See [generated_files_delivery_split_v1.md](generated_files_delivery_split_v1.md). |
-| `companion_v01/generated_files_io.py` | File I/O helpers for generated files. |
-| `companion_v01/generated_files_media.py` | Media-specific handling for generated files. |
+| `companion_v01/materials/inbox/service.py` | `AttachmentInboxService`: existing session material records, lifecycle, lookup, section cache and material views. |
+| `companion_v01/materials/ingest/service.py` | `AttachmentIngestService`: shared material intake, copying/downloading, processing and retries. Concrete QQ provenance and OneBot access belong to its channel adapter. |
+| `companion_v01/materials/generated/service.py` | `GeneratedFileService`. Tracks AI-generated files (documents, images, audio). |
+| `companion_v01/materials/context/generated.py` | Existing generated-file model summaries and follow-up context; desktop panel payloads belong to the desktop channel. |
+| `companion_v01/materials/delivery_preparation.py` | Scoped file selection, pending delivery requests and truthful status updates; channel delivery performs actual sending. |
+| `companion_v01/materials/references/`, `reading/`, `generated/management.py` | File/image references and transfer records, bounded source-specific content reading, and confirmed generated-file lifecycle updates. See the [materials map](../companion_v01/materials/README.md). |
+| `companion_v01/materials/media_inspection.py` | Existing ffprobe media specifications, normalization and specification inspection. |
 
-#### Gifts & Tools
+#### Tools & Stickers
+
+Legacy media gifts, collection containers and their HTTP/static endpoints were removed; historical files/rows are preserved. See [retirement boundaries and verification](legacy_media_gifts_retirement_v1.md). Care-shop gifts, ordinary attachments, generated files and plugin artifacts retain their current services.
+
+Current tool responsibilities, state ownership and modification paths are maintained in the [tool development map](../companion_v01/tools/README.md). Internal tool/capability facades have been retired; use the implementation owner directly.
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/gift_engine.py` | Gift creation, decoration, and delivery pipeline. |
-| `companion_v01/gift_assets.py` | Gift asset storage: images, stickers, custom art. |
-| `companion_v01/gift_system.py` | `GiftSystemService`. Gift lifecycle management. |
-| `companion_v01/sticker_assets.py` | `StickerAssetService`. Sticker collection for gifts. |
-| `companion_v01/tool_orchestration_engine.py` | Public tool-orchestration facade. Parse-only model call parsing is in `engine_services/tool_protocol.py`; request-local preparation is in `tool_orchestration/validation.py`; execution consumes that prepared call in `tool_orchestration/execution.py`. |
-| `companion_v01/tool_handlers/builtin_tables.py` | Built-in `TOOL_SPEC_BY_TYPE` lookup and compatibility metadata projection. Specs own schema/risk/confirmation; `_BUILTIN_TOOL_CLASSIFICATION` holds supplemental category data. |
-| `companion_v01/capability_registry_runtime/*_contracts.py` and `tool_handlers/` | Canonical built-in `CapabilityToolSpec` declarations and per-handler business normalization/execution. Local exceptions can declare their spec beside the handler. |
+| `companion_v01/characters/stickers.py` | `StickerAssetService`: original static manifest, aliases, resolution/candidates and image metadata. QQ delivery owns actual sticker sending. |
+| [companion_v01/rendering/](../companion_v01/rendering/README.md) | Shared card typography, backgrounds, image signatures/pasting, atomic image cache and text-card layout/painting. Content adapters and sending remain separate. |
+| `companion_v01/tools/definitions/builtins.py` | Built-in `TOOL_SPEC_BY_TYPE` lookup and compatibility metadata projection. Specs own schema/risk/confirmation; `_BUILTIN_TOOL_CLASSIFICATION` holds supplemental category data. |
+| `companion_v01/tools/definitions/*.py` and `tools/handlers/` | Canonical built-in `CapabilityToolSpec` declarations and per-handler business normalization/execution. Local exceptions can declare their spec beside the handler. |
+| [companion_v01/mcp/](../companion_v01/mcp/README.md) | Host manager/managed clients, lifecycle management, tool/config fingerprints, diagnostics and stdio/HTTP transport adapters. Registration/profile policy stays in capabilities/configuration, model exposure/freezing in tools, HTTP in routes. |
+| [companion_v01/skills/](../companion_v01/skills/README.md) | Skill contracts, Markdown parsing, package/path validation, one registry state, catalog projection, on-demand reading, atomic publication and root resolution. Root skills/ contains manuals; plugin generations provide scoped contributions. |
 | `companion_v01/engine_services/tool_protocol.py` | `_prepare_tool_round_decisions`: retains provider call identity and wire values without business handler normalization. |
-| `companion_v01/tool_orchestration/normalization.py`, `validation.py`, `execution.py` | Parse-only `parse_tool_call`; one request-local `prepare_tool_invocation`; shared validation and execution of its prepared arguments. |
-| `companion_v01/tool_runtime.py` | Individual tool execution runtime. |
-| `companion_v01/tool_handlers/execution.py` | Stable execution handler entry: run, input, status and cancellation tools with the existing provider, approval and resource contracts. |
-| `companion_v01/tool_handlers/execution_runtime/` | Shared services and ownership (`base`), command/input approval (`approvals`), command admission and job wiring (`run`), input/status/cancel handlers (`control`), and bounded receipts plus confirmed artifact settlement (`receipts`). See [execution_handlers_split_v1.md](execution_handlers_split_v1.md). |
-| `companion_v01/execution_run.py` | Stable execution kernel entry: provider contracts, owner-scoped run store, run-bound cursors and execution/status/cancellation tools. |
-| `companion_v01/execution_runtime/` | Provider and record contracts (`models`), shared state/lock and terminal observers (`store`), UTF-8 output windows and cursors (`output`), dispatch and bounded polling (`commands`), snapshot validation (`mapping`), and redaction/receipt markers (`feedback`). See [execution_run_split_v1.md](execution_run_split_v1.md). |
-| `companion_v01/execution_resources.py` | Stable execution resource entry: owner-scoped input staging, persistent project output snapshots, artifact registration and terminal cleanup. |
-| `companion_v01/execution_resource_runtime/` | Resource contracts and path normalization (`contracts`), input staging and project snapshots (`staging`), bounded/idempotent artifact registration (`registration`), and shared bridge state, run admission and cleanup ownership (`bridge`). See [execution_resources_split_v1.md](execution_resources_split_v1.md). |
-| `companion_v01/execution_local.py` | Stable host-local execution entry: `TrustedLocalExecutor`, `ExecutionPathError`, existing execution contracts and output/Windows parsing helpers. |
-| `companion_v01/local_execution_runtime/` | Shared provider state and command admission (`executor`), cwd/mount authority (`paths`), host environment and probes (`environment`), Windows command language (`shell`), confirmed process lifecycle (`process`), and ordered capture/persisted output (`output`). See [execution_local_split_v1.md](execution_local_split_v1.md). |
-| `companion_v01/project_workspace.py` | Stable project service entry: `ProjectWorkspaceService`, ownership/error models and existing read/write/patch constants. |
-| `companion_v01/project_workspace_runtime/` | Shared service and lock (`service`), contracts (`definitions`), project ownership and selections (`catalog`), filesystem authority (`paths`), bounded inspection (`inspection`), atomic writes and patch rollback (`writing`), and patch grammar/context matching (`patching`). See [project_workspace_split_v1.md](project_workspace_split_v1.md). |
-| `companion_v01/browser_page_runtime.py` | Stable managed-browser entry: `BrowserPageResult`, `ManagedBrowserPageRunner`, `ManagedBrowserSessionManager` and existing cache/evidence exports. |
-| `companion_v01/managed_browser/` | Runner state and composition (`runner`), session isolation (`sessions`), owning thread and browser events (`lifecycle`), immutable snapshots (`reading`), link/element evidence (`candidates`), bound controls (`actions`), recovery/batches (`execution`), observation receipts (`observing`) and result contracts (`models`). See [browser_page_runtime_split_v1.md](browser_page_runtime_split_v1.md). |
-| `companion_v01/capability_registry.py` | Compatibility facade for tool contracts, frozen turn records and `CapabilityRegistry`; preserves the existing `ExecutorBroker` exports. |
-| `companion_v01/capability_registry_runtime/` | Domain contracts (`memory_contracts`, `browser_contracts`, `attachment_contracts`, `workspace_contracts`, `delivery_contracts`, `media_contracts`); `models` holds frozen records, `context` classifies materials, `modules` defines ordered profiles, `offers` probes server-local handlers, and `selection` composes stable schemas and executable offers. See [capability_registry_split_v1.md](capability_registry_split_v1.md). |
-| `companion_v01/artifact_system.py` | `ArtifactContainerService`. Manages artifact containers for complex outputs. |
+| `companion_v01/tools/protocol/parsing.py`, `validation.py`, `execution.py` | Parse-only `parse_tool_call`; one request-local `prepare_tool_invocation`; shared validation and execution of its prepared arguments. |
+| `companion_v01/tools/handlers/execution.py` | Stable execution handler entry: run, input, status and cancellation tools with the existing provider, approval and resource contracts. |
+| `companion_v01/tools/handlers/execution_runtime/` | Shared services and ownership (`base`), command/input approval (`approvals`), command admission and job wiring (`run`), input/status/cancel handlers (`control`), and bounded receipts plus confirmed artifact settlement (`receipts`). See [execution and scheduling](../companion_v01/tools/docs/execution_and_scheduling.md). |
+| [companion_v01/execution/](../companion_v01/execution/README.md) | Shared execution ownership map: contracts/input, broker, runs, local, resources and deployer-selected policies. Tools, durable jobs, materials and channel transport retain their owners. |
+| `companion_v01/execution/contracts.py`, `input.py` | Original tool/status/output/wait constants and ordered idempotent InputChannel, shared by providers and consumers. |
+| `companion_v01/execution/runs/` | Provider/record contracts, single run store and terminal observers, run-bound UTF-8 cursors, command polling, snapshot validation and bounded feedback. |
+| `companion_v01/execution/local/` | Shared host-local provider, cwd/mount authority, environment/proxy views, Windows shell preparation, confirmed process lifecycle and ordered persisted output. |
+| `companion_v01/execution/resources/` | Declared input staging and project output snapshots, single bridge binding/admission state, idempotent artifact registration and terminal cleanup through existing material services. |
+| `companion_v01/execution/broker/` | Original receipt/offer-source contracts, target dispatch, validation, request fingerprints and instance-owned idempotency ledgers. |
+| `companion_v01/execution/policies/` | Original deployer selection/descriptor checks, stage pipeline, shared ContextVar handoff, policy failure adaptation and chain resource budget. |
+| [companion_v01/project_workspaces/](../companion_v01/project_workspaces/README.md) | `service` owns the shared ProjectWorkspaceService and lock; `contracts` owns errors/scopes, `scopes` identity mapping and the existing private QQ upgrade, `catalog` registration/selection, `paths` project and execution directories, `inspection` reads/search budgets, `writing` atomic operations/rollback and `patching` syntax/context matching. Consumers import actual owners; the old root forwarding file and runtime directory are retired. |
+| [companion_v01/browser/](../companion_v01/browser/README.md) | Page contracts, original observation/download stores, managed runners/sessions and personal Chrome backend. Visible/headless is a launch option; consumers import actual owners. The local map covers every file and real data flow. |
+| [companion_v01/computer_use/](../companion_v01/computer_use/README.md) | Original PCUse action/workflow contracts, validation, outcome facts and model presentation. Native window/input state retains its original client owner. |
+| `companion_v01/execution/desktop/` | Shared PCUse/personal Chrome ContextVar scope, existing prepare/approval/execute dispatch and ephemeral device image handling. Broker and satellite retain transport/receipt ownership; see the [execution map](../companion_v01/execution/README.md). |
 
 #### Desktop Pet Backend
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/desktop_pet_contract.py` | **Contract constants.** `DESKTOP_PET_CONTRACT_VERSION`, `DESKTOP_PET_DEFAULT_OUTFIT`, `DESKTOP_PET_DEFAULT_EMOTION`, capability and endpoint lists. `build_desktop_pet_diagnostics_payload` — assembles the diagnostics response from engine state. `decorate_resource_manifest_for_desktop_pet` — decorates resource manifest with client-specific fields. |
-| `companion_v01/desktop_pet_engine.py` | Desktop-pet-specific engine functions: audio attachment ingest, workspace panel building, local path import, file URL decoration. Workspace audio dedup: `dedupe_desktop_workspace_audio_attachment_cards()` (ready-priority, origin-name+file-size+file-ext matching), `find_existing_desktop_audio_attachment_duplicate()`. |
-| `companion_v01/desktop_context_engine.py` | Desktop context gathering: active window, clipboard (safely, no content in snapshot), file system events. |
-| `desktop_pet_next/src/screen-observation.js` | Direct temporal screen input: bounded client buffer, ordered frames/contact sheet plus latest frame. Current `/think` uses the normal character/vision turn. Legacy summary workspace deleted; see `desktop_screen_observation_direct_v1.md`. |
-| `companion_v01/desktop_music_timeline.py` | `DesktopMusicTimelineService`. Music timeline management: queue, lyrics, progress, mode. |
-| `companion_v01/vision_service.py` | Vision model service: image analysis, description generation. |
-| `companion_v01/vision_observation_router.py` | Routes vision observations to the right handler (screen vision, gift images, etc.). |
-| `companion_v01/visual_context_engine.py` | Visual context building: assembles visual scene descriptions for prompts. |
-| `companion_v01/final_output_engine.py` | Final output formatting: handles the last step before delivering to client (speech segments, TTS markup, file delivery). |
-| `companion_v01/output_adapters.py` | `OutputAdapterRegistry`. Adapters that transform engine output to client-specific formats. |
+| [companion_v01/channels/desktop/](../companion_v01/channels/desktop/README.md) | Desktop inputs, shared satellite transport, progress/content delivery, client views and Petdesk adapters. The local map lists every file, data flow, shared boundaries and verification. |
+| `companion_v01/channels/desktop/assembly.py`, `auth.py`, `identity.py`, `contracts.py` | Bind existing Bot services, issue/check short-lived credentials, resolve request identity and declare client constants/fields. HTTP issuance remains in `routes/desktop_auth.py`. |
+| `companion_v01/channels/desktop/satellite/` | One service owns the lock, connections, pending invocations and display receipts; connections, invocations, frames and Bot-scoped offers share that state. Factory/lifecycle remain in Bot runtime. |
+| `companion_v01/channels/desktop/inbound/` | Attachment binding/import and audio duplicate lookup, screen samples, screenshot registration, and value normalization. Shared material processing remains in materials. |
+| `companion_v01/channels/desktop/delivery/`, `turns.py` | Adapt the existing Agent stream, preserve event identity/order/terminal status, locate scoped content and decorate URLs; HTTP responses remain in routes. |
+| `companion_v01/channels/desktop/views/`, `material_actions.py` | Read-only health, resource and material-panel projections; panel clear/hide commands call shared material management through material_actions. |
+| `companion_v01/channels/desktop/petdesk/`, `routes/petdesk.py` | Petdesk request, resource, presentation and transient audio adapters; the router owns HTTP/SSE responses and shared TTS performs synthesis. |
+| `companion_v01/prompts/context/desktop.py`, `activity.py` | Render existing window, clipboard, care, media, listening and lyric inputs at the existing prompt stage; no device sampling or extra state store. |
+| [companion_v01/prompts/context/injection.py](../companion_v01/prompts/context/README.md) | Declare every context block once — lifecycle, placement, freeze/state/invalidation and its producer. `collect_injections` is the single assembly entry; lifecycle now constrains which placements a block may use, and a producer that disagrees with its own declaration is reported. Read the local map before adding a block. |
+| `companion_v01/care/snapshot_context.py` | Interpret care snapshot levels and relationship anchors; persistent care state remains in care runtime. |
+| `desktop_pet_next/src/screen-observation.js` | Direct temporal screen input: bounded client buffer, ordered frames or vertical temporal sheets (no duplicate latest frame). Current `/think` uses normal character-turn model routing. Legacy screen-summary workspace retired; see [current screen guide](desktop_screen_observation_direct_v1.md). |
+| `companion_v01/music/timeline/service.py` | Existing audio timeline source matching, preparation/background work and ready/failed settlement; shared service bindings and file/DB ownership remain separate. |
+| [companion_v01/vision/](../companion_v01/vision/README.md) | Background observations: targets, scheduling, client requests, cached results and model views. The local map also identifies direct-chat image inputs and their separate owners. |
+| `companion_v01/engine_services/vision.py` | Schedule existing observations and dispatch attachment completion to the material service. |
+| `companion_v01/engine_services/visual_state.py` | Read selected visual state and connect current character-pack/static manifests, without legacy gift projections. |
+| `companion_v01/prompts/context/visual.py` | Present selected scene, outfit and emotion at the existing prompt stage. |
+| `companion_v01/channels/desktop/inbound/screen_frames.py` | Parse screen samples and temporal/layout metadata; direct model-input path. |
+| `companion_v01/agent/turns/images.py` | Shared real-image preparation, merging and per-turn route wiring for main turns, tools, steering and subagents. |
+| `companion_v01/model_runtime/requests/images.py` | Provider image format, labelled GIF first frame, adjacent source and temporal labels. |
+| [companion_v01/replies/](../companion_v01/replies/README.md) | Shared reply normalization, text/say/style units, client projection and incremental display/voice events; actual synthesis, playback and channel delivery remain with their services. |
 
 #### QQ
 
@@ -190,43 +262,45 @@ Each file owns a specific business domain. Most are classes instantiated by `Aka
 
 | File | Responsibility |
 |------|---------------|
-| `companion_v01/background_tasks.py` | `BackgroundTaskRunner`. Periodic task scheduling: memory compaction, vector reindexing, workspace cleanup. |
-| `companion_v01/host_jobs.py` | Stable durable job entry: `HostJob`, `HostJobOwner`, `HostJobStore` and lifecycle constants; all job runtimes retain the shared instance database. |
-| `companion_v01/host_job_runtime/` | Immutable contracts and JSON validation (`models`), shared SQLite store/schema (`store`), idempotent admission and claims (`admission`), control/revocation/results (`lifecycle`), checkpoints and explicit recovery (`recovery`), and notification identities/receipts (`completion`). See [host_jobs_split_v1.md](host_jobs_split_v1.md). |
-| `companion_v01/host_tool_jobs.py` | Stable long-tool runtime entry: `HostToolJobRuntime`, tool-job identity and existing artifact/result helper exports. |
-| `companion_v01/host_tool_job_runtime/` | Shared runner, lock, handler ownership and recovery (`runtime`), handler admission and durable registration (`admission`), actual execution/cancellation/settlement (`execution`), terminal notification scheduling and receipts (`completion`), and safe snapshots plus artifact/result projections (`contracts`). See [host_tool_jobs_split_v1.md](host_tool_jobs_split_v1.md). |
-| `companion_v01/plugin_generation.py` | Stable managed plugin process entry: protocol constants, process and QQ broker exports, and the legacy worker command alias. |
-| `companion_v01/plugin_generation_process/` | Shared process state, snapshots, port bindings and QQ composition (`process`), prepare/activate/drain/terminate (`lifecycle`), JSON control lane and request correlation (`transport`), invocation scopes and artifact handoff (`invocation`), Hook/QQ dispatch (`dispatch`), and validated declarations plus public failures (`contracts`). See [plugin_generation_split_v1.md](plugin_generation_split_v1.md). |
-| `companion_v01/plugin_active_generation.py` | Stable active-generation entry: validated snapshots, frozen scopes, capability bindings, publication and Bot-facing event/Hook/QQ brokers. |
-| `companion_v01/active_generation_runtime/` | Read-only candidate snapshots and indexes (`snapshot`), frozen scopes and process leases (`bindings`), serialized publication/withdrawal and truthful cleanup (`lifecycle`), capability/event/Hook/QQ routing (`dispatch`), and one shared active runtime plus stable bridges (`runtime`). See [plugin_active_generation_split_v1.md](plugin_active_generation_split_v1.md). |
-| `companion_v01/plugin_generation_callbacks.py` | Stable reverse callback entry: the host router and worker capability/event/task/connection/resource/notification adapters, with historical exports preserved. |
-| `companion_v01/plugin_callback_runtime/` | Shared routing state, admission and wire replies (`router`), invocation authority and release (`scopes`), real host port calls (`host_ports`), atomic scheduling/cancellation and fallback-loop cleanup (`scheduling`), and worker requests plus result decoding (`worker_ports`). See [plugin_generation_callbacks_split_v1.md](plugin_generation_callbacks_split_v1.md). |
-| `companion_v01/plugin_installation.py` | Stable artifact-store entry: wheel/source staging, dependency supply, exact permission publication, selected release resolution and last-good rollback. Historical imports remain available. |
-| `companion_v01/plugin_artifact_runtime/` | One shared store and lock (`store`), artifact contracts (`contracts`), safe locators/inventory/atomic I/O (`storage`), wheel/source/test staging (`staging`), isolated installation and preparation (`installation`), dependency preflight and public diagnostics (`dependencies`), and committed publication plus retained/retryable release cleanup (`publication`). See [plugin_installation_split_v1.md](plugin_installation_split_v1.md). |
-| `companion_v01/extension_management.py` | Stable instance plugin-management entry: selection storage, safe catalog, reviewed installation, enablement, restart, rollback, uninstall and diagnostics. Historical imports remain available. |
-| `companion_v01/extension_management_runtime/` | One service and operation lock (`service`), contracts and restoration proof (`contracts`), atomic selection/binding overlays (`selections`), public inventory and connection configuration (`inventory`), lifecycle and reconciliation (`lifecycle`), installation/restore transactions (`installation`), and market/staging/cancellation settlement plus sync diagnostics (`operations`). See [extension_management_split_v1.md](extension_management_split_v1.md). |
-| `companion_v01/voice_runtime/durable_ports.py` | Stable durable voice entry: SQLite event journal, projection outbox, command receipts, text artifacts and synthesized audio artifacts. Historical imports remain available. |
-| `companion_v01/voice_runtime/durable_storage/` | One journal identity and lock (`journal`), existing schema and integrity checks (`schema`), atomic event/projection publication and replay (`events`), command claims and durable observations (`commands`), immutable text/audio envelopes (`artifacts`), result contracts (`contracts`), and namespaces/canonical records/atomic file publication (`storage`). See [voice_durable_ports_split_v1.md](voice_durable_ports_split_v1.md). |
-| `companion_v01/voice_runtime/host.py` | Stable voice Host entry: the owning conversation Host, typed outcomes and journal/command/projection protocols. Historical imports remain available. |
-| `companion_v01/voice_runtime/host_runtime/` | One authoritative snapshot and persist-before-advance dispatch (`runtime`), result/port contracts (`contracts`), command validation and one-layer driving (`commands`), durable observation recovery (`receipts`), ordered projection delivery/acknowledgement (`projections`), and structured effect port calls (`ports`). See [voice_host_split_v1.md](voice_host_split_v1.md). |
-| `companion_v01/voice_runtime/thinking_agent.py` | Stable thinking executor entry: generation start outcomes, immutable jobs, the owning executor and recovery event factory. Historical imports remain available. |
-| `companion_v01/voice_runtime/thinking_runtime/` | One job/callback registry and cancellation lock (`executor`), turn/candidate contexts and recovery events (`context`), durable generation/cancellation observations (`commands`), background admission (`scheduling`), restart recovery (`recovery`), and model stream consumption/terminal settlement (`stream`). See [voice_thinking_split_v1.md](voice_thinking_split_v1.md). |
-| `companion_v01/voice_runtime/tts_executor.py` | Stable TTS executor entry: command routing, text/audio port protocols and the owning synthesis executor. Historical imports remain available. |
-| `companion_v01/voice_runtime/tts_runtime/` | One executor state and cancellation lock (`executor`), command routing/ports/lineage (`commands`), bounded background admission and Host completion (`scheduling`), provider synthesis and immutable audio publication (`synthesis`), and deterministic observations plus durable audio recovery (`results`). See [voice_tts_split_v1.md](voice_tts_split_v1.md). |
-| `companion_v01/voice_runtime/playback_delivery.py` | Stable playback delivery entry: audio/control requests, the owning live channel, client acknowledgements and Host command execution/recovery. Historical imports remain available. |
-| `companion_v01/voice_runtime/playback_runtime/` | One channel state and lock (`channel`), request/result contracts and validation helpers (`contracts`), audio offers and outbound queue (`delivery`), enqueue/start/terminal acknowledgements (`receipts`), duck/resume/stop offers and client receipts (`controls`), notifications/presentation/outcomes/retryable close settlement (`lifecycle`), and command routing plus orphan recovery (`executor`). See [voice_playback_delivery_split_v1.md](voice_playback_delivery_split_v1.md). |
-| `companion_v01/voice_runtime/production.py` | Stable production voice entry: the owning service, continuous ASR call, event factory and typed MemCore projection. Historical imports remain available. |
-| `companion_v01/voice_runtime/production_runtime/` | One service state/cache/lock (`service`), continuous call and turn context (`sessions`), serialized Host construction and recovery wiring (`assembly`), scoped ingress and actual turn/channel construction (`coordination`), pending command recovery and response startup (`recovery`), owning shutdown and channel release (`lifecycle`), and production events plus typed memory projection (`events`). See [voice_production_split_v1.md](voice_production_split_v1.md). |
-| `companion_v01/public_guard.py` | `PublicThinkGuard`. Rate limits, concurrent think limits, daily quotas for public-facing clients. |
+| `companion_v01/background_tasks.py` | `BackgroundTaskRunner`: shared synchronous worker lanes, observable handles and bounded draining for materials, timeline and jobs. Durable facts remain in jobs; memory maintenance uses its own existing scheduling. |
+| `companion_v01/capabilities/adapters/media.py` | Original loopback-only media-host transport, ASR audio/result handling, short health cache and upload suffix normalization. |
+| `companion_v01/capabilities/adapters/comfyui.py`, `workflows.py` | Stored Akane configuration → existing ComfyUI runner, plus an independent injected-runner call contract. Upstream request/result/image types are used directly; jobs retain workflow state/assets/recovery. |
+| [companion_v01/jobs/](../companion_v01/jobs/README.md) | Durable task ownership map: common contracts/results, one task Store, tool/process/workflow adapters and shared completion publication. |
+| `companion_v01/jobs/store/`, `contracts.py` | Original shared SQLite authority, immutable task snapshots, registration/claiming, controls, checkpoints/recovery, subagent records and completion/model/delivery receipts. |
+| `companion_v01/jobs/tools/`, `processes.py`, `workflows/` | Original tool runner and foreground/background controls, process-to-task bridge and workflow/asset adapter; actual execution providers retain their own state. |
+| `companion_v01/jobs/completions/`, `results.py` | Shared publication composed with the existing runner state, delivery-event/receipt preparation and durable result/artifact restoration. Actual model-input evidence remains in `agent/completions/request_receipts.py`. |
+| `companion_v01/plugins/` | Backend plugin host, organized by management, installation, generations, process, worker host, callbacks, contributions, host service adapters and results. The [local plugin map](../companion_v01/plugins/README.md) is the current file-level guide. |
+| `companion_v01/conversation/` | Shared turn intents/references and request receipts, durable inbox facts and queue scheduling. Bot assembly reuses the original Store, durable queue, registry and reference authority across channels/plugins/job completions; see [the conversation map](../companion_v01/conversation/README.md). |
+| `companion_v01/conversation/inbox/` | Original immutable input snapshots, unique Store/schema/reads, idempotent admission/frozen claims, processing fences/settlement and recovery. |
+| `companion_v01/conversation/queues/` | Original error contracts, unique durable queue state/database calls, workers/wakes/leases, shutdown/recovery and in-memory QQ fallback. Actual model execution and channel delivery retain their owners. |
+| `companion_v01/tools/handlers/plugins.py` | Plugin capability schema and execution adapter to the existing tool system. Actual QQ notifications remain in `channels/qq/delivery/plugin_notifications.py`; HTTP remains in `routes/plugins.py`. |
+| `companion_v01/voice/` | Voice responsibility map and the existing 63 lazy public ports/types, pointing directly to implementation owners. See [voice map](../companion_v01/voice/README.md). |
+| `companion_v01/voice/policy.py` | Original character speech language/style policy and Irodori caption; prompt rendering lives in `prompts/context/speech.py`. |
+| `companion_v01/voice/tts/` | Shared service admission/audio reads, provider/voice/connection selection, original synthesis executor/state, scheduling, immutable audio publication and recovery results. |
+| `companion_v01/voice/asr/` | Original realtime provider/bridge/turn coordination and the single local transcription model cache. |
+| `companion_v01/voice/host/` | One conversation snapshot, persist-before-advance event dispatch, commands, durable receipts, ordered projections and effect ports. |
+| `companion_v01/voice/runtime/` | One Bot service/cache/lock, assembly, call/turn resources, coordination, recovery, lifecycle, production events/MemCore projection and private-session leases. |
+| `companion_v01/voice/thinking/` | Voice-specific generation tasks, callbacks/cancellation/recovery, model stream bridge, candidate validation and semantic pulse; generic Agent/model ownership unchanged. |
+| `companion_v01/voice/playback/` | One channel/queue/lock, audio/control offers, client ACKs, Host execution/recovery, lifecycle and unsettled playback context. Actual playback remains with clients. |
+| `companion_v01/voice/storage/` | Original SQLite journal/schema/events/claims/receipts, immutable text/audio envelopes, speech codec and atomic file publication. Physical data directory and formats unchanged. |
+| `companion_v01/voice/realtime/` | Original wire types/parsing, first-frame dispatch, single-turn and continuous-call input/delivery/lifecycle. Authentication and HTTP remain in routes/voice. |
+| `companion_v01/host/security/` | Existing deployment binding and ingress authorization, plus original per-Bot request admission; see [security map](../companion_v01/host/security/README.md). |
+| `companion_v01/host/security/deployment.py` | Original QQ/admin/satellite credentials, authorization results, startup configuration binding and OneBot path projection. Channel request handling and scoped desktop credentials retain their owners. |
+| `companion_v01/host/security/admission.py` | Original `PublicThinkGuard` and shared counters/lock for the existing think, Petdesk and scene entry points; QQ event admission, conversation queues and tool authorization remain separate. |
+| `companion_v01/network/` | Existing public URL policy, DNS fallback, pinned HTTP and audio URL preflight; see [network map](../companion_v01/network/README.md). Material download/registration and channel delivery remain separate. |
+| `companion_v01/network/urls.py`, `dns.py` | Original address/peer validation, origin display/fingerprint and conditional encrypted DNS fallback with the same cache/lock, TTL and query limits. |
+| `companion_v01/network/http.py`, `audio.py` | Request-local pinned GET transport and original independent audio sample preflight. Preserve each path's proxy, TLS, redirects, timeout and provider compatibility behavior. |
 | `companion_v01/text_utils.py` | Text normalization, truncation, Unicode handling. |
-| `companion_v01/memcore_integration/compaction.py` | MemCore maintenance admission and asynchronous compaction. The retired host summary queue is no longer part of the runtime. |
-| `companion_v01/media_bridge_engine.py` | Media bridge: audio separation, format conversion, demucs integration. |
+| `companion_v01/memcore_integration/compaction/scheduling.py` | MemCore maintenance admission and asynchronous compaction. The retired host summary queue is no longer part of the runtime. |
+| `companion_v01/materials/ingest/links.py` | Explicit remote-media link intake and existing prompt URL redaction; actual downloads and processing remain in material services. |
+| `companion_v01/music/feature.py` | Explicit in-process music component; HTTP and input preparation consume its public methods, without a music Mixin. |
 
 ### External Services Layer
 
 | File | Responsibility |
 |------|---------------|
-| `services/llm_client.py` | Low-level HTTP client for LLM API calls (OpenAI-compatible). |
+| `services/llm_client.py` | Low-level LLM client construction and OpenCode Go session-header generation. |
+| `services/gemini_native_client.py` | Gemini REST adapter with per-request gateway headers. |
 | `services/tts_client.py` | `EdgeTTSClient`. Microsoft Edge TTS synthesis client. |
 
 ---
@@ -260,7 +334,7 @@ Built with Tauri v2 + Vite. Entry: `index.html` → `src/main.js`.
 | `src/character-profile.js` | Character identity, pack selection, outfit/emotion management. `buildCharacterSnapshot`, `selectCharacterPack`, `getActiveCharacterPackId`. |
 | `src/visual-renderer.js` | `createVisualRenderer`. Character rendering: sprite positioning, emotion switching, visual effects, scale/opacity. |
 | `src/workspace.js` | Six-line workspace window entry. Composes the native host and application. |
-| `src/workspace/` | Workspace lifecycle and scoped refresh, native/HTTP transport, project management, file actions, item/music rendering and event cleanup. See [workspace_window_split_v1.md](workspace_window_split_v1.md) for ownership and checks. |
+| `src/workspace/` | Workspace lifecycle and scoped refresh, native/HTTP transport, project management, file actions, item/music rendering and event cleanup. See the [desktop map](../desktop_pet_next/README.md#工作区与角色工坊) for ownership and checks. |
 | `src/styles.css` | Main pet window styles. |
 | `src/workspace.css` | Workspace window styles. |
 
@@ -268,7 +342,7 @@ Built with Tauri v2 + Vite. Entry: `index.html` → `src/main.js`.
 
 | File | Responsibility |
 |------|---------------|
-| `control-center-lab.html` | Canonical settings window, loads `src/control-center-v2/index.js` directly. HTML redirects remain for `settings.html` and `control-center-v2.html`; no legacy JavaScript adapter. |
+| `control-center-lab.html` | Settings HTML entry; see [Shell Entry Points](#shell-entry-points). |
 | `src/control-center-v2/` | Production component/store/bridge implementation. Seven destinations: Overview, Chat, Character & Appearance, Voice & Wake, Model Service, Abilities & Permissions, System & Diagnostics. Uses real backend/Tauri state, observed action confirmation, honest empty/failure states, presentation preferences, and Bot rebinding. |
 | `src/control-center-v2/styles.css` | Production control-center styles, themes, wide/narrow layouts, reduced motion, framing, and action states. |
 | `src/control-center/action-router.js` | Stable production action IDs and dispatch: registered V2 handler → production data source → structured `not-implemented`. |
@@ -291,14 +365,9 @@ Built with Tauri v2 + Vite. Entry: `index.html` → `src/main.js`.
 
 ### Control Center Verification Matrix
 
-Run order: `npm run verify:control-center` in `desktop_pet_next/`.
-
-| Script | What It Verifies |
-|--------|-----------------|
-| `desktop_pet_next/scripts/control-center-action-bridge-smoke.mjs` | 90 production actions, 27 event actions, 9 invokes and 14 backend routes. Checks dispatch and action classifications. `chat.new` has been retired. |
-| `desktop_pet_next/scripts/control-center-runtime-probe.mjs` | **7 scenarios**: production-shaped snapshot patches all 7 pages, partial degradation, bad snapshot fallback, all-unavailable null, action contract inert, surface contract consistency, bootstrap contract (source metadata). |
-| `desktop_pet_next/scripts/control-center-ux-smoke.mjs` | Built artifacts exist, HTML structure valid, CSS has scroll/disabled rules, built JS has window chrome action IDs + nav labels. Screenshots (Puppeteer optional). |
-| `desktop_pet_next/scripts/control-center-verify.mjs` | **Orchestrator.** Runs all checks in order: required files → smoke actions → runtime probe → build → UX smoke. Exits non-zero on failure. |
+Choose checks from the [desktop verification table](../desktop_pet_next/README.md#按改动选择验证).
+For control-center changes, run `npm run verify:control-center` in `desktop_pet_next/`;
+`scripts/control-center-verify.mjs` orchestrates action dispatch, snapshot/failure probes, build and UX checks.
 
 | Script | Purpose |
 |--------|---------|
@@ -311,26 +380,24 @@ Run order: `npm run verify:control-center` in `desktop_pet_next/`.
 
 | File | Tests |
 |------|-------|
-| `tests/test_backend_route_modules.py` | **30 tests.** Snapshot endpoint (contract shape, real providers, provider failure, sensitive content, resource manifest drive), action endpoint (not-implemented, catalog, window.close, unknown action, non-object payload, empty body), metrics/log non-blocking. |
+| `tests/test_backend_route_modules.py` | Snapshot shape/providers/failures, action results and invalid input, metrics/log non-blocking. |
 | `tests/test_desktop_pet_backend_contract.py` | Desktop pet contract: diagnostics payload, resource manifest decoration, workspace panel. |
 | `tests/test_desktop_pet_frontend_contract.py` | Frontend contract: data flow from backend to frontend data sources. |
-| `tests/test_control_center_*.py` | (See `test_backend_route_modules.py` — control center tests are consolidated there.) |
 | `tests/test_engine_visible_context.py` | LLM visible context: prompt assembly, memory injection, persona rendering. |
 | `tests/test_prompt_builder.py` | Prompt builder: all prompt blocks, mode profiles. |
 | `tests/test_memcore_integration.py` | MemCore Unified Timeline V2 integration, tools, and context surfaces. |
-| `tests/test_vector_store.py` | Vector store: CRUD, search, batch operations. |
-| `tests/test_memory_compaction.py` | (In `test_engine_visible_context.py` and related tests.) |
+| `tests/test_embedding_provider.py`, `tests/test_embedding_runtime.py`, `tests/test_remote_embedding_provider.py`, `tests/test_jina_embedding_provider.py` | Embedding roles, cache, resource lifetime, HTTP adapters and startup wiring; MemCore integration tests cover indexing and retrieval. |
 | `tests/test_repository_hygiene.py` | Repo hygiene: no unused imports, no broken references. |
 | `tests/quick_regression_suite.py` | Quick smoke for critical paths. |
-| Other `tests/test_*.py` | Each maps 1:1 to a companion_v01 module (e.g., `test_gift_system.py` → `gift_system.py`). |
+| Other `tests/test_*.py` | Behavior and integration suites for domain owners (e.g., `test_sticker_assets.py` covers characters/stickers and the actual tool/QQ handoff). |
 
 ---
 
 ## Layer 4: Other Directories
 
-### Retired frontends
+### Shared assets
 
-The Electron client (`desktop_pet/`) and backend-served Web chat/preview pages have been removed. `desktop_pet_next/` is the sole desktop implementation. `web/assets/` retains shared art used by resource manifests, the shop and scenes; it is not another client. Browser automation and Vite/Playwright development checks remain active. See [frontend cleanup preparation](frontend_cleanup_preparation_v1.md).
+`web/assets/` stores shared art used by resource manifests, the shop and scenes. Desktop implementation and development checks are indexed in the [desktop map](../desktop_pet_next/README.md).
 
 ### `desktop_pet_creator_kit/`
 
@@ -344,13 +411,13 @@ Design documents and specifications. Key reference docs:
 |----------|-------|
 | `DEVELOPMENT.md` | Current task entry, identity meanings, feature wiring and relevant verification. |
 | `control-center-lab-contract.md` | **Primary reference for the new control center.** Backend contract, runtime completeness table, action surface classification, bootstrap contract, verification matrix. |
-| `desktop_pet_v01.md` | Original desktop pet design doc. |
-| `desktop_activity_runtime_v0.md` | Desktop activity perception design. |
-| `desktop_live2d_risk_assessment_v1.md` | Live2D integration risk analysis. |
+| [Desktop pet map](../desktop_pet_next/README.md) | Current Tauri desktop implementation, launch entry and verification. |
+| [Music map](../companion_v01/music/README.md) / [desktop media](../desktop_pet_next/src/pet/README.md#屏幕观察与媒体目标) | Current activity facts, scope, tools and playback receipts; [V0 design](archive/desktop_visual_activity_foundations/desktop_activity_runtime_v0.md) is historical, not the current final-JSON execution protocol. |
+| [Early desktop / Live2D assessment](archive/desktop_transition/desktop_live2d_risk_assessment_v1.md) | Historical risk analysis; current rendering boundary is documented in [Visual Renderer](desktop-pet-visual-renderer.md). |
 | `character_engine_blueprint_v1.md` | Character engine architecture. |
 | `persona_evolution_system_v1.md` | Persona evolution design. |
 | `layered_memory_design.md` | Layered memory architecture. |
-| `capability_registry_v1.md` | Capability registry design. |
+| [Tool selection and exposure](../companion_v01/tools/docs/exposure.md) | Current authorization ceiling, presentation/publication and execution binding; [V1 registry design](archive/capability_selection/capability_registry_v1.md) is historical context. |
 | `client_mode_capability_boundaries_v1.md` | Client mode isolation design. |
 | `PROJECT_MAP.md` | **This document.** |
 | Other `docs/*.md` | Feature-specific design docs. |
@@ -379,9 +446,9 @@ simulate native window behavior.
 
 For an ordinary plugin, start with [SDK function tools](../akane_plugin/README.md) and
 [the executable math plugin](../examples/plugins/akane_sdk_math/); import only `akane_plugin`.
-For a built-in host tool, use `capability_registry_runtime/*_contracts.py` (or its local handler spec),
-then the matching `tool_handlers/` implementation. Follow parse → prepare → execute in
-`engine_services/tool_protocol.py` and `tool_orchestration/`. Use the task tests named in
+For a built-in host tool, use `tools/definitions/*.py` (or its local handler spec),
+then the matching `tools/handlers/` implementation. Follow parse → prepare → execute in
+`engine_services/tool_protocol.py`, `tools/protocol/` and `tools/execution/`. Use the task tests named in
 [DEVELOPMENT](DEVELOPMENT.md#改工具参数或新增插件工具).
 
 ### "UI and the model should share business state"
@@ -399,7 +466,7 @@ update the desktop instance's EXE and restart the desktop separately from restar
 
 ### "Which configuration value wins?"
 
-Read `bot_runtime_components/factory.py:_load_runtime_settings` and `runtime_settings.py:BotSettingsView`.
+Read [configuration map](../companion_v01/configuration/README.md), `bots/assembly.py:_load_runtime_settings` and `configuration/runtime.py:BotSettingsView`.
 Saved per-Bot overrides, `model_service.json`, factory overrides and the QQ session `chat_model_override`
 have distinct owners and overlay points. `settings-catalog.current` is the current config-view value,
 not the final value for every specialized service or request.
@@ -452,11 +519,11 @@ Follow the canonical [Settings Action Development Guide](desktop_pet_control_cen
 
 ### "LLM response is wrong / bad quality"
 
-1. `companion_v01/prompt_builder.py` — what blocks are in the prompt?
-2. `companion_v01/prompt_profiles.py` — which profile is active?
-3. `companion_v01/mode_profiles.py` — which mode selects the profile?
-4. `companion_v01/persona_config.py` — `PERSONA` base definition
-5. `companion_v01/llm_runtime.py` — which model, what parameters?
+1. `companion_v01/prompts/builder.py` — what blocks are in the prompt?
+2. `companion_v01/prompts/profiles.py` — which profile is active?
+3. `companion_v01/channels/modes.py` — which mode selects the profile?
+4. [角色地图](../companion_v01/characters/README.md) — `characters/profiles.py` 的基础配置、角色包资源和人格卡状态的真实归属
+5. [companion_v01/model_runtime/README.md](../companion_v01/model_runtime/README.md) — targets selects the model; requests/policy and messages prepare parameters and messages; providers dispatches the request.
 6. `config.py` — model selection flags
 
 ---

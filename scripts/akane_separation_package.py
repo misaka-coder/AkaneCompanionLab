@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-from companion_v01.plugin_subprocess import run_completed  # noqa: F401
+from akane_plugin.processes import run_completed  # noqa: F401
 
 
 def local_demucs_class():

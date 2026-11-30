@@ -20,6 +20,22 @@ pub(crate) struct SystemMediaSnapshot {
     pub(crate) media_type: String,
     pub(crate) timeline_updated_at: u128,
     pub(crate) playback_rate: f64,
+    pub(crate) has_cover: bool,
+    pub(crate) cover_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SystemMediaCoverResult {
+    pub(crate) ok: bool,
+    pub(crate) status: String,
+    pub(crate) reason: String,
+    pub(crate) track_key: String,
+    pub(crate) cover_key: String,
+    pub(crate) mime_type: String,
+    pub(crate) data_url: String,
+    pub(crate) bytes: usize,
+    pub(crate) cached: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

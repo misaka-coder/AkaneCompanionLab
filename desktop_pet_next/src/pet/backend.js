@@ -1,7 +1,6 @@
 import { normalizeBotId, botScopedPath } from "../bot-routing.js";
 import { readJsonResponse } from "../desktop-voice-session.js";
 import { resolveCareFeatureFromHealth } from "../care-feature.js";
-import { getActiveCharacterText } from "../character-profile.js";
 import { PUBLIC_HEALTH_PATH, DESKTOP_HEALTH_PATH, BACKEND_RETRY_MS, CLIENT_MODE } from './constants.js';
 import { getProfileDefaultOutfit, getProfileDefaultEmotion } from './profile.js';
 import { normalizeBackendUrl, formatError, generateSessionId, friendlyErrorMessage } from './utils.js';
@@ -387,16 +386,14 @@ export function createBackendController({
     const requestScope = runtimeScope.capture();
     if (resourceState.health !== "online") return null;
     try {
-      const response = await platformPort.backendFetch(buildBackendEndpointUrl("session_ensure", "/sessions/ensure", { t: Date.now() }), {
+      const response = await platformPort.backendFetch(buildBackendEndpointUrl("workbench_bootstrap", "/workbench/bootstrap", { t: Date.now() }), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         cache: "no-store",
         connectTimeout: 5000,
         body: JSON.stringify({
           user_id: state.sessionId,
-          session_id: state.sessionId,
           real_user_id: statePort.getProfileUserId(),
-          display_title: getActiveCharacterText("sessionDisplayTitle"),
           ...characterPort.buildBackendCharacterContext()
         })
       });
@@ -443,7 +440,7 @@ export function createBackendController({
   }
 
   function isSessionCharacterMismatch(payload) {
-    return String(payload?.error || "").trim() === "session_character_mismatch";
+    return payload?.detail === "session_character_mismatch";
   }
 
   function formatBackendErrorPayload(payload) {

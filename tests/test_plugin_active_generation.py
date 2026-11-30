@@ -8,21 +8,19 @@ from typing import Any, Mapping
 
 from capcore import CapabilityDescriptor, CapabilityResult, InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.plugin_active_generation import (
-    ActivePluginGeneration,
-    PluginActiveGenerationError,
-    PluginGenerationSnapshot,
-)
-from companion_v01.plugin_api import (
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginActiveGenerationError, PluginGenerationSnapshot
+from akane_plugin import (
     PluginHookEnvelope,
     PluginOutboundDecoration,
     PluginQQCommandResult,
     PluginToolCallSnapshot,
 )
-from companion_v01.plugin_hooks import PluginHookDispatchResult
-from companion_v01.plugin_tasks import HostTaskProvider
+from companion_v01.plugins.contributions.hooks import PluginHookDispatchResult
+from companion_v01.plugins.host_services.tasks import HostTaskProvider
 
 
 def _descriptor(capability_id: str) -> CapabilityDescriptor:
@@ -77,6 +75,12 @@ class FakeGeneration:
             handled=True,
             reply_text=value,
         )
+
+    def reserve_update(self):
+        return True
+
+    def release_update(self):
+        pass
 
     def stable_system_prompt_blocks(self) -> tuple[str, ...]:
         return (f"prompt:{self.plugin_id}:{self.value}",)
@@ -364,7 +368,7 @@ class ActivePluginGenerationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(command_result.reply_text, "second")
 
-    async def test_hook_lease_keeps_old_process_alive_during_generation_switch(self) -> None:
+    async def test_hook_in_progress_returns_busy_until_dispatch_finishes(self) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
         old = FakeGeneration(
@@ -399,59 +403,41 @@ class ActivePluginGenerationTests(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.sleep(0)
 
-        self.assertEqual((await switching)["cleanup_status"], "draining")
+        self.assertEqual((await switching)["status"], "busy")
         self.assertEqual(old.stop_count, 0)
         release.set()
         await dispatch
-        await switching
+        self.assertTrue((await runtime.publish(PluginGenerationSnapshot(selections, (new,))))["ok"])
         await runtime.drain_retired()
         self.assertEqual(old.stop_count, 1)
 
-    async def test_publish_routes_new_work_immediately_and_drains_old_work(self) -> None:
+    async def test_busy_rejects_update_and_retry_switches_after_call_finishes(self):
         capability_id = "akane.test.switch.read.v1"
-        old_started = asyncio.Event()
-        old_release = asyncio.Event()
-        old = FakeGeneration(
-            "akane.test.switch",
-            capability_id,
-            "old",
-            started=old_started,
-            release=old_release,
-        )
-        new = FakeGeneration("akane.test.switch", capability_id, "new")
+        started, release = asyncio.Event(), asyncio.Event()
+        old = FakeGeneration("akane.test.switch", capability_id, "old", started=started, release=release)
+        new = FakeGeneration(old.plugin_id, capability_id, "new")
         selections = (PluginSelection(old.plugin_id, True),)
+        candidate = PluginGenerationSnapshot(selections, (new,))
         runtime = ActivePluginGeneration()
         await runtime.publish(PluginGenerationSnapshot(selections, (old,)))
-
-        old_call = asyncio.create_task(
-            runtime.invoke(capability_id, {}, context=InvocationContext())
-        )
-        await old_started.wait()
-        switching = asyncio.create_task(
-            runtime.publish(PluginGenerationSnapshot(selections, (new,)))
-        )
-        await asyncio.sleep(0)
-
-        self.assertEqual((await switching)["cleanup_status"], "draining")
-        new_result = await runtime.invoke(
-            capability_id,
-            {},
-            context=InvocationContext(),
-        )
-        self.assertEqual(new_result.content, {"generation": "new"})
-        self.assertEqual((await switching)["cleanup_status"], "draining")
-        self.assertEqual(old.stop_count, 0)
-
-        old_release.set()
-        old_result = await old_call
-        switched = await switching
-        await runtime.drain_retired()
-
-        self.assertEqual(old_result.content, {"generation": "old"})
-        self.assertTrue(switched["ok"])
-        self.assertEqual(switched["generation"], 2)
-        self.assertEqual(old.stop_count, 1)
-        self.assertEqual(new.stop_count, 0)
+        call = asyncio.create_task(runtime.invoke(capability_id, {}, context=InvocationContext()))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            blocked = await runtime.publish(candidate)
+            self.assertEqual(blocked["status"], "busy")
+            self.assertFalse(blocked["published"])
+            self.assertEqual(runtime.status_snapshot()["generation"], 1)
+            self.assertEqual(old.stop_count, 0)
+            release.set()
+            self.assertEqual((await call).content, {"generation": "old"})
+            self.assertTrue((await runtime.publish(candidate))["ok"])
+            self.assertEqual(old.stop_count, 1)
+            self.assertEqual((await runtime.invoke(capability_id, {}, context=InvocationContext())).content,
+                             {"generation": "new"})
+        finally:
+            release.set()
+            await asyncio.gather(call, return_exceptions=True)
+            await runtime.stop()
 
     async def test_invalid_candidate_never_replaces_the_active_snapshot(self) -> None:
         capability_id = "akane.test.stable.read.v1"
@@ -528,40 +514,35 @@ class ActivePluginGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(switched["reason"], "old_generation_stop_failed")
         self.assertEqual(result.content, {"generation": "new"})
 
-    async def test_cancelled_publish_still_drains_the_retired_generation(self) -> None:
-        capability_id = "akane.test.cancel.read.v1"
-        old_started = asyncio.Event()
-        old_release = asyncio.Event()
-        old = FakeGeneration(
-            "akane.test.cancel",
-            capability_id,
-            "old",
-            started=old_started,
-            release=old_release,
-        )
-        new = FakeGeneration("akane.test.cancel", capability_id, "new")
+    async def test_cancelled_idle_publish_still_drains_retired_worker(self):
+        import threading
+        entered, release = threading.Event(), threading.Event()
+        class SlowStop(FakeGeneration):
+            def stop(self):
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test_cleanup_timeout")
+                return super().stop()
+        old = SlowStop("akane.test.cancel", "akane.test.cancel.read.v1", "old")
+        new = FakeGeneration(old.plugin_id, "akane.test.cancel.read.v1", "new")
         selections = (PluginSelection(old.plugin_id, True),)
         runtime = ActivePluginGeneration()
         await runtime.publish(PluginGenerationSnapshot(selections, (old,)))
-        old_call = asyncio.create_task(
-            runtime.invoke(capability_id, {}, context=InvocationContext())
-        )
-        await old_started.wait()
-        switching = asyncio.create_task(
-            runtime.publish(PluginGenerationSnapshot(selections, (new,)))
-        )
-        await asyncio.sleep(0)
-
-        switching.cancel()
-        old_release.set()
-        await old_call
-        with self.assertRaises(asyncio.CancelledError):
-            await switching
-
-        await runtime.drain_retired()
-        self.assertEqual(old.stop_count, 1)
-        result = await runtime.invoke(capability_id, {}, context=InvocationContext())
-        self.assertEqual(result.content, {"generation": "new"})
+        switching = asyncio.create_task(runtime.publish(PluginGenerationSnapshot(selections, (new,))))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            switching.cancel()
+            self.assertFalse(switching.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await switching
+            self.assertEqual(old.stop_count, 1)
+            result = await runtime.invoke("akane.test.cancel.read.v1", {}, context=InvocationContext())
+            self.assertEqual(result.content, {"generation": "new"})
+        finally:
+            release.set()
+            await asyncio.gather(switching, return_exceptions=True)
+            await runtime.stop()
 
 
 if __name__ == "__main__":

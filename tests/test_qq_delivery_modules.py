@@ -26,6 +26,7 @@ from companion_v01.channels.qq.turns import runner as qq_turn_runtime
 from companion_v01.channels.qq.turns import streaming as qq_turn_streaming
 from companion_v01.channels.qq.turns import work as qq_session_work
 from companion_v01.channels.qq.turns.attention_state import QQGroupAttentionState
+from companion_v01.channels.qq.preferences import QQSessionPreferences
 from companion_v01.routes import qq
 
 
@@ -92,6 +93,8 @@ class QQDeliveryModuleTests(unittest.TestCase):
             return qq_attention_runtime.QQGroupAttentionRuntime(
                 engine=None, config_module=SimpleNamespace(QQ_GROUP_ATTENTION_TTL_SECONDS=120),
                 qq_gateway=None, logger=None, log_event=lambda *args, **kwargs: None,
+                preferences=QQSessionPreferences(state_path=None,
+                    default_character_pack_id=lambda: "", default_reply_mode=lambda: "text"),
                 turn_coordinator=None, state=QQGroupAttentionState(),
                 queue_has_work=lambda key: False, run_turn=None, schedule_task=None,
             )

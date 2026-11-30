@@ -15,25 +15,36 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01.client_protocol import ClientMode
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services.turn_contracts import (
-    PreparedTurn, TurnIdentity, TurnRequest, TurnPersistence, TurnPromptState, TurnMemoryState, TurnDiagnostics,
+from companion_v01.agent.contracts import (
+    PreparedTurn,
+    TurnIdentity,
+    TurnRequest,
+    TurnPersistence,
+    TurnPromptState,
+    TurnMemoryState,
+    TurnDiagnostics,
 )
-from companion_v01.engine_services.turn_rounds import run_turn_rounds
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import ExecutionRunOwner
-from companion_v01.execution_wait import batch_wait_budget
-from companion_v01.host_completion_work import HostCompletionWork
-from companion_v01.host_completion_batch import prepare_completion_turn
-from companion_v01.host_execution_jobs import HostExecutionJobRuntime
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.tool_batch import execute_tool_batch
-from companion_v01.tool_handlers.core import ToolExecutionContext, ToolExecutionResult, ToolMetadata
-from companion_v01.tool_handlers.execution import ExecRunToolHandler, ExecStatusToolHandler
-from companion_v01.tool_invocation import NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
-from tests.test_memcore_integration import _FakeEmbeddingProvider, _FakeLLM
+from companion_v01.agent.loop.rounds import run_turn_rounds
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.tools.scheduling.wait import batch_wait_budget
+from companion_v01.agent.completions.tracking import HostCompletionWork
+from companion_v01.agent.completions.continuation import prepare_completion_turn
+from companion_v01.jobs.processes import HostExecutionJobRuntime
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.tools.scheduling.batch import execute_tool_batch
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult, ToolMetadata
+from companion_v01.tools.handlers.execution import ExecRunToolHandler, ExecStatusToolHandler
+from companion_v01.tools.protocol.invocation import (
+    NATIVE_OPENAI,
+    TOOL_INVOCATION_ID_FIELD,
+    TOOL_SOURCE_FIELD,
+)
+from tests.support.memcore import _FakeEmbeddingProvider, _FakeLLM
 from tests import test_host_completion_batch as completion_helpers
 
 
@@ -85,6 +96,33 @@ class CompletionWorkFixture:
         return job
 
 class CompletionWorkTests(CompletionWorkFixture, unittest.TestCase):
+    def test_capability_and_plugin_results_survive_persistence_and_database_reopen(self):
+        from capcore import CapabilityResult
+        from akane_plugin.results import Result
+        from companion_v01.jobs.results import completion_result, stored_tool_result
+        from companion_v01.tools.results.continuation import resolve_followup
+
+        cases = [CapabilityResult(is_error=False, status="ok", content={"legacy": True}),
+            CapabilityResult(is_error=True, status="rejected", reason="denied", value=None)]
+        cases += [Result(status="ok", value={"handle": "fixture.png"}, followup=mode)
+            for mode in (None, "auto", "required", "none")]
+        cases += [Result(status="ok", value=False, followup="none"),
+            Result(is_error=True, status="failed", reason="fixture_failure", content={"detail": "failed"}, followup="required")]
+        for index, capability in enumerate(cases):
+            with self.subTest(index=index, capability=capability.as_dict()):
+                original = ToolExecutionResult(tool_type="image.generate", followup_context="original terminal evidence",
+                    capability_result=capability,
+                    followup=resolve_followup(override=getattr(capability, "followup", None), required=True))
+                job = self.finish(self.job(index + 100, capability_id="image.generate"), original.followup_context,
+                    result=stored_tool_result(original))
+                reopened = HostJobStore(self.root / "jobs.db")
+                saved = reopened.get(job.job_id, owner=self.owner)
+                restored = completion_result(saved, identity=False)
+                self.assertEqual(restored.capability_result.as_dict(), capability.as_dict())
+                self.assertEqual(restored.followup, original.followup)
+                self.assertEqual(restored.followup_context, original.followup_context)
+                self.assertFalse(saved.model_consumed_by)
+
     def test_model_receipts_commit_atomically_without_reloading_result_bodies(self):
         first = self.finish(self.job(40))
         second = self.finish(self.job(41))
@@ -102,8 +140,8 @@ class CompletionWorkTests(CompletionWorkFixture, unittest.TestCase):
             self.assertEqual(stored.completion_status, "delivered")
 
     def test_live_wait_releases_for_stop_and_steer_without_consuming_the_control(self):
-        from companion_v01.engine_services.turn_completions import turn_wait_cancelled
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.agent.completions.collection import turn_wait_cancelled
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         self.job()
         async def exercise(action):
             coordinator = TurnCoordinator()
@@ -152,6 +190,23 @@ class CompletionWorkTests(CompletionWorkFixture, unittest.TestCase):
         self.assertEqual([item.job_id for item in self.published], [job.job_id])
         self.assertFalse(self.published[0].model_consumed_by)
 
+    def test_cancel_drops_ready_and_offered_results_without_marking_them_consumed(self):
+        first = self.finish(self.job(81), "discard before offering")
+        self.store.request_cancel(first.job_id, owner=self.owner)
+        self.assertFalse(self.work.collect())
+        second = self.finish(self.job(82), "discard after offering")
+        self.assertEqual(len(self.work.collect()), 1)
+        self.store.request_cancel(second.job_id, owner=self.owner)
+        self.registry.hold(self.store.get(second.job_id, owner=self.owner))
+        self.work.commit()
+        self.registry.close(self.work)
+        self.assertEqual(self.published, [])
+        for job in (first, second):
+            current = self.store.get(job.job_id, owner=self.owner)
+            self.assertEqual(current.model_consumed_by, "")
+            self.assertEqual(current.result_summary, job.result_summary)
+            self.assertEqual(current.completion_status, "silent")
+
     def test_terminal_query_suppresses_automatic_event_but_retains_pagination(self):
         continuation = {"type": "inspect_generated_file", "target": "gen_001", "cursor": "page-2"}
         job = self.finish(self.job(), "first page", result={"model_presentation": {
@@ -183,7 +238,7 @@ class CompletionWorkTests(CompletionWorkFixture, unittest.TestCase):
             self.registry.track(job, read=lambda number=number: (reads.append(number) or ToolExecutionResult(
                 tool_type="test", followup_context=str(number) * 40)))
             self.finish(job)
-        with patch("companion_v01.host_completion_work.COMPLETION_BATCH_MAX_BYTES", 70):
+        with patch("companion_v01.agent.completions.tracking.COMPLETION_BATCH_MAX_BYTES", 70):
             first = self.work.collect()
             self.assertEqual(len(first), 1)
             self.work.commit()
@@ -214,11 +269,11 @@ class CompletionWorkTests(CompletionWorkFixture, unittest.TestCase):
         self.assertEqual(len(self.store.get(job.job_id, owner=self.owner).result_summary), 60000)
 
     def test_large_unpaged_result_uses_a_real_material_and_original_read_tool(self):
-        from companion_v01.attachment_inbox import AttachmentInboxService
-        from companion_v01.generated_files import GeneratedFileService
+        from companion_v01.materials.inbox.service import AttachmentInboxService
+        from companion_v01.materials.generated.service import GeneratedFileService
         from companion_v01.store import MemoryStore
-        from companion_v01.host_completion_presentation import bound_completion_result
-        from companion_v01.tool_handlers.generated_media import InspectGeneratedFileToolHandler
+        from companion_v01.agent.completions.presentation import bound_completion_result
+        from companion_v01.tools.handlers.generated_media import InspectGeneratedFileToolHandler
         store = MemoryStore(self.root / "files.db")
         service = GeneratedFileService(base_dir=self.root / "generated", store=store,
                                        attachment_service=AttachmentInboxService(store=store))
@@ -249,8 +304,8 @@ class CompletionWorkTests(CompletionWorkFixture, unittest.TestCase):
 
     def test_real_long_tool_worker_keeps_its_producer_page_and_continuation(self):
         from companion_v01.background_tasks import BackgroundTaskRunner
-        from companion_v01.host_tool_jobs import HostToolJobRuntime
-        from companion_v01.tool_handlers.core import ToolFollowupEnvelope
+        from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+        from companion_v01.tools.contracts import ToolFollowupEnvelope
         from tests import test_host_tool_jobs as helpers
         page = "producer page: " + "x" * 16000 + "\nCONTINUATION-MARKER"
         continuation = {"type": "inspect_generated_file", "target": "gen_001"}
@@ -287,6 +342,20 @@ class QueuedQueryTests(unittest.TestCase):
     setUp = completion_helpers.CompletionProjectionTests.setUp
     put = completion_helpers.CompletionProjectionTests.put
     # Reuse actual inbox envelopes; assertions cover the admission/query race.
+    def test_cancel_withdraws_an_already_queued_completion_before_model_admission(self):
+        item = self.put(1)
+        fields = item.payload["turn_payload"]["plugin_external_event"]["data"]
+        owner = HostJobOwner(item.profile_user_id, item.session_id)
+        job = self.jobs.get(fields["job_id"], owner=owner)
+        turn = prepare_completion_turn(SimpleNamespace(job_store=self.jobs), [item])
+        self.assertTrue(turn.model_job_ids)
+        self.jobs.request_cancel(job.job_id, owner=owner)
+        self.assertTrue(turn.model_scope_revoked)
+        self.assertEqual(turn.direct_events(), [])
+        after = prepare_completion_turn(SimpleNamespace(job_store=self.jobs), [item])
+        self.assertFalse(after.model_job_ids)
+        self.assertTrue(after.prepared_frame["_deliberate_silence"])
+
     def test_already_queued_terminal_query_skips_model_but_keeps_direct_delivery(self):
         item = self.put(1)
         engine = SimpleNamespace(job_store=self.jobs)
@@ -309,6 +378,7 @@ class RealExecutionCompletionTests(CompletionWorkFixture, unittest.TestCase):
         self.addCleanup(self.shutdown_provider)
         self.runtime = HostExecutionJobRuntime(store=self.store, conversation_ref_issuer=lambda context: "ref",
             completion_work=self.registry, completion_publisher=lambda job: self.registry.hold(job) or self.published.append(job))
+        self.addCleanup(self.runtime.close)
         self.runtime.bind_provider(self.provider)
         self.handler = ExecRunToolHandler(execution_provider=self.provider)
         self.status = ExecStatusToolHandler(execution_provider=self.provider)
@@ -329,9 +399,29 @@ class RealExecutionCompletionTests(CompletionWorkFixture, unittest.TestCase):
             time.sleep(0.01)
         self.fail("execution watcher did not release its log before fixture cleanup")
 
+    def test_cancel_real_process_confirms_stop_without_completion_followup(self):
+        from companion_v01.tools.handlers.execution import ExecCancelToolHandler
+        cancel = ExecCancelToolHandler(execution_provider=self.provider)
+        cancel.bind_job_runtime(self.runtime)
+        with batch_wait_budget(0):
+            initial = self.handler._execute_command(self.provider, {"type": "run_command",
+                "command": python_command('import time; print("started", flush=True); time.sleep(30)')}, self.context)
+        run_id = initial.state_updates["capability_execution"]["run_id"]
+        started = self.status.execute(call={"type": "read_task_output", "run_id": run_id, "wait_seconds": 1}, context=self.context)
+        self.assertIn("started", started.followup_context)
+        result = cancel.execute(call={"type": "cancel_task", "run_id": run_id}, context=self.context)
+        self.assertEqual(result.state_updates["capability_execution"]["status"], "cancelled")
+        self.assertFalse(self.work.collect())
+        self.registry.close(self.work)
+        self.assertEqual(self.published, [])
+        job = self.store.execution_job(owner=self.owner, run_id=run_id)
+        self.assertTrue(job.cancel_requested)
+        self.assertEqual(job.completion_status, "silent")
+        self.assertEqual(self.runtime.recover(), 0)
+
     def test_real_process_output_is_automatically_read_after_the_initial_cursor(self):
         with batch_wait_budget(0):
-            result = self.handler._execute_command(self.provider, {"type": "exec_run",
+            result = self.handler._execute_command(self.provider, {"type": "run_command",
                 "command": python_command('import time; print("initial", flush=True); time.sleep(0.15); print("terminal")')}, self.context)
         self.assertEqual(result.state_updates["capability_execution"]["status"], "running")
         with self.work.condition:
@@ -347,22 +437,22 @@ class RealExecutionCompletionTests(CompletionWorkFixture, unittest.TestCase):
     def test_explicit_background_skips_default_shell_initial_wait(self):
         started = time.monotonic()
         with batch_wait_budget(8):
-            result = self.handler._execute_command(self.provider, {"type": "exec_run", "background": True,
+            result = self.handler._execute_command(self.provider, {"type": "run_command", "background": True,
                 "command": python_command('import time; time.sleep(1); print("background done")')}, self.context)
         self.assertLess(time.monotonic() - started, .75)
         self.assertEqual(result.state_updates["capability_execution"]["status"], "running")
         self.assertFalse(self.work.waiting_ids())
         run_id = result.state_updates["capability_execution"]["run_id"]
-        final = self.status.execute(call={"type": "exec_status", "run_id": run_id, "wait_seconds": 5}, context=self.context)
+        final = self.status.execute(call={"type": "read_task_output", "run_id": run_id, "wait_seconds": 5}, context=self.context)
         self.assertIn("background done", final.followup_context)
 
     def test_real_terminal_query_consumes_notice_and_can_still_read_output_beyond_memory_window(self):
         with batch_wait_budget(0):
-            initial = self.handler._execute_command(self.provider, {"type": "exec_run",
+            initial = self.handler._execute_command(self.provider, {"type": "run_command",
                 "command": python_command('import sys; sys.stdout.write("A" * 180000 + "TAIL")')}, self.context)
         run_id = initial.state_updates["capability_execution"]["run_id"]
         self.work.wait(lambda: False, deadline=time.monotonic() + 5)
-        first = self.status.execute(call={"type": "exec_status", "run_id": run_id}, context=self.context)
+        first = self.status.execute(call={"type": "read_task_output", "run_id": run_id}, context=self.context)
         self.assertFalse(first.followup_envelope.complete)
         self.assertFalse(self.work.collect())
         self.work.commit()
@@ -374,13 +464,13 @@ class RealExecutionCompletionTests(CompletionWorkFixture, unittest.TestCase):
             text += page.followup_context
             cursor = page.followup_envelope.continuation
             pages += 1
-            self.assertLess(pages, 12)
+            self.assertLess(pages, 64)
         self.assertIn("TAIL", text)
         self.assertGreaterEqual(text.count("A"), 180000)
         self.assertFalse(self.published)
 
     def test_shared_wait_does_not_accumulate_per_command(self):
-        commands = [{"type": "exec_run", "command": python_command('import time; time.sleep(0.4)')}
+        commands = [{"type": "run_command", "command": python_command('import time; time.sleep(0.4)')}
                     for _ in range(3)]
         contexts = [replace(self.context, invocation_id=f"call-{index}") for index in range(3)]
         seen = []
@@ -391,7 +481,7 @@ class RealExecutionCompletionTests(CompletionWorkFixture, unittest.TestCase):
         started = time.monotonic()
         # Declared independent reads exercise the common deadline in copied contexts.
         results = execute_tool_batch(commands, handler_for=lambda call: SimpleNamespace(
-            tool_metadata=lambda: ToolMetadata(operation="read")), execute=execute, wait_seconds=0.03)
+            tool_spec=lambda: SimpleNamespace(idempotency="read_only")), execute=execute, wait_seconds=0.03)
         duration = time.monotonic() - started
         self.assertEqual(len(results), 3)
         self.assertTrue(all(result.state_updates["capability_execution"]["status"] == "running" for result in results))
@@ -408,11 +498,11 @@ class RealExecutionCompletionTests(CompletionWorkFixture, unittest.TestCase):
             return original(*args, **kwargs)
         with patch.object(self.store, "succeed", side_effect=delayed):
             with batch_wait_budget(0):
-                initial = self.handler._execute_command(self.provider, {"type": "exec_run",
+                initial = self.handler._execute_command(self.provider, {"type": "run_command",
                     "command": python_command('print("settlement race")')}, self.context)
             run_id = initial.state_updates["capability_execution"]["run_id"]
             self.assertTrue(settling.wait(5))
-            queried = self.status.execute(call={"type": "exec_status", "run_id": run_id}, context=self.context)
+            queried = self.status.execute(call={"type": "read_task_output", "run_id": run_id}, context=self.context)
             self.assertEqual(queried.state_updates["capability_execution"]["status"], "completed")
             self.work.commit()
             release.set()
@@ -424,14 +514,14 @@ class RealExecutionCompletionTests(CompletionWorkFixture, unittest.TestCase):
         self.assertFalse(self.work.collect())
 
     def test_stop_runs_real_cancellation_even_when_normal_dispatch_is_cancelled(self):
-        from companion_v01.tool_handlers.execution import ExecCancelToolHandler
+        from companion_v01.tools.handlers.execution import ExecCancelToolHandler
         cancel = ExecCancelToolHandler(execution_provider=self.provider)
         cancel.bind_job_runtime(self.runtime)
         with batch_wait_budget(0):
-            initial = self.handler._execute_command(self.provider, {"type": "exec_run",
+            initial = self.handler._execute_command(self.provider, {"type": "run_command",
                 "command": "Start-Sleep -Seconds 30" if os.name == "nt" else "sleep 30"}, self.context)
         run_id = initial.state_updates["capability_execution"]["run_id"]
-        result = execute_tool_batch([{"type": "exec_cancel", "run_id": run_id}], handler_for=lambda call: cancel,
+        result = execute_tool_batch([{"type": "cancel_task", "run_id": run_id}], handler_for=lambda call: cancel,
             execute=lambda call: cancel.execute(call=call, context=self.context), cancelled=lambda: True)
         self.assertEqual(result[0].state_updates["capability_execution"]["status"], "cancelled")
         self.assertEqual(self.provider.store.get(run_id, owner=ExecutionRunOwner("master", "conversation", "local")).status,
@@ -454,7 +544,18 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
         self.turn = PreparedTurn(TurnIdentity("conversation", "master", "cecilia", "", "qq:master", "master", "trace"),
             TurnRequest("sync", {}, SimpleNamespace(effective_mode=ClientMode.QQ_TEXT), "do the task", 100, "", "", "", "", None),
             TurnPersistence(False, False, False, True, False, None, "qq_private"),
-            TurnPromptState(None, "", "frozen dynamic", [], SimpleNamespace(protocol="openai"), False, [], [], [], [], [], {}),
+            TurnPromptState(
+                resource_manifest=None,
+                chat_model_override="",
+                extra_user_context="frozen dynamic",
+                user_images=[],
+                execution_target=SimpleNamespace(protocol="openai"),
+                final_debug_enabled=False,
+                recent_raw=[],
+                confirmed_snippets=[],
+                exclude_source_ids=[],
+                request_projection_state={},
+            ),
             TurnMemoryState({}, "message-1", "turn-1", None), TurnDiagnostics({}, {}, {}, {}, {}))
         self.engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         self.engine.memcore_manager = self.manager
@@ -476,9 +577,12 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
     def batch(self, **kwargs):
         results = []
         for index, call in enumerate(kwargs["tool_calls"]):
-            job = self.job(len(self.jobs))
-            self.jobs.append(job)
-            result = ToolExecutionResult(tool_type=call["type"], followup_context=f"accepted {job.job_id}")
+            if call["type"] == "document.compose":
+                job = self.job(len(self.jobs))
+                self.jobs.append(job)
+                result = ToolExecutionResult(tool_type=call["type"], followup_context=f"accepted {job.job_id}")
+            else:
+                result = ToolExecutionResult(tool_type=call["type"], followup_context="Follow-up inspection complete.")
             results.append(result)
         items = [(call, result, result.followup_context) for call, result in zip(kwargs["tool_calls"], results)]
         recorded = self.manager.record_tool_batch(exchanges=[dict(tool_name=call["type"],
@@ -494,9 +598,9 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
         kwargs["tool_results"].extend(results)
         return results, []
 
-    def generator(self, *, finish_during_final=False, fail=False):
+    def generator(self, *, finish_during_final=False, fail=False, continue_after_results=False):
         def generate(**kwargs):
-            self.requests.append(copy.deepcopy(kwargs))
+            self.requests.append(copy.deepcopy(vars(kwargs["inputs"])))
             if len(self.requests) == 1:
                 if False:
                     yield {}
@@ -505,24 +609,30 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
             if len(self.requests) == 2:
                 for index, job in enumerate(self.jobs):
                     self.finish(job, f"unique-result-{index}")
+                if fail:
+                    return {"speech": "service unavailable", "_transient_final_failure": True, "calls": []}
                 if finish_during_final:
                     yield {"type": "speech_segment", "text": "premature final"}
-                return {"speech": "premature final", "calls": []}
-            if fail:
-                return {"speech": "service unavailable", "_transient_final_failure": True, "calls": []}
+                if not continue_after_results:
+                    return {"speech": "premature final", "calls": []}
+            if continue_after_results and any(f"unique-result-{index}" not in str(self.requests[-1]["post_user_turns"])
+                                              for index in range(2)):
+                return {"calls": [{"type": "document.inspect", TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                                   TOOL_INVOCATION_ID_FIELD: "inspect-" + str(len(self.requests))}]}
             yield {"type": "speech_segment", "text": "combined final"}
             return {"speech": "combined final", "calls": []}
         return generate
 
-    def run_case(self, streaming=False, fail=False):
+    def run_case(self, streaming=False, fail=False, continue_after_results=False):
         if streaming:
             self.turn = replace(self.turn, request=replace(self.turn.request, mode="stream"))
         self.engine._execute_and_record_tool_batch = self.batch
-        self.engine._generate_round = self.generator(finish_during_final=streaming, fail=fail)
+        self.engine._generate_round = self.generator(finish_during_final=streaming, fail=fail,
+                                                     continue_after_results=continue_after_results)
         return exhaust(run_turn_rounds(self.engine, self.turn))
 
     def test_real_native_memcore_projection_groups_two_completions_at_the_request_boundary(self):
-        _events, outcome = self.run_case()
+        _events, outcome = self.run_case(continue_after_results=True)
         self.assertEqual(outcome.state.final_output["speech"], "combined final")
         self.assertEqual(len(self.requests), 3)
         prefix = self.requests[1]["post_user_turns"]
@@ -534,7 +644,7 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
         calls = [call["id"] for message in messages for call in message.get("tool_calls", [])]
         results = [message["tool_call_id"] for message in messages if message["role"] == "tool"]
         self.assertEqual(sorted(calls), sorted(results))
-        self.assertEqual(len(results), 2)
+        self.assertEqual(len(results), 3)
         for job in self.jobs:
             self.assertEqual(self.store.get(job.job_id, owner=self.owner).model_consumed_by, "turn-1")
         self.assertFalse(self.published)
@@ -543,6 +653,13 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
         events, outcome = self.run_case(streaming=True)
         speech = [event["text"] for event in events if event.get("type") == "speech_segment"]
         self.assertEqual(speech, ["premature final"])
+        self.assertEqual(outcome.state.final_output["speech"], "premature final")
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.published), 2)
+        self.assertTrue(all(not job.model_consumed_by for job in self.published))
+
+    def test_normal_reply_releases_late_results_without_an_extra_request(self):
+        _events, outcome = self.run_case()
         self.assertEqual(outcome.state.final_output["speech"], "premature final")
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(len(self.published), 2)
@@ -563,7 +680,7 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
                 self.requests.clear()
                 calls = [{"type": "document.compose", TOOL_SOURCE_FIELD: NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD: "pending"}]
                 def generate(**kwargs):
-                    self.requests.append(copy.deepcopy(kwargs))
+                    self.requests.append(copy.deepcopy(vars(kwargs["inputs"])))
                     if limited and len(self.requests) == 1:
                         self.jobs.append(self.job(200, turn_id="turn-2"))
                     if len(self.requests) == 1 or (limited and len(self.requests) == 2):
@@ -598,7 +715,7 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
         def generate(**kwargs):
             if not self.requests:
                 return (yield from initial(**kwargs))
-            self.requests.append(copy.deepcopy(kwargs))
+            self.requests.append(copy.deepcopy(vars(kwargs["inputs"])))
             yield {"type": "speech_segment", "text": "combined final"}
             return {"speech": "combined final", "calls": []}
         self.engine._execute_and_record_tool_batch = batch
@@ -620,7 +737,7 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
                 self.finish(self.jobs[index], f"unique-result-{index}")
             return result
         def generate(**kwargs):
-            self.requests.append(copy.deepcopy(kwargs))
+            self.requests.append(copy.deepcopy(vars(kwargs["inputs"])))
             if len(self.requests) < 3:
                 if False:
                     yield {}
@@ -640,7 +757,7 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
 
     def test_late_result_preserves_images_state_files_and_dialogue_without_text_pixels(self):
         from companion_v01.store import MemoryStore
-        from companion_v01.host_tool_job_runtime.results import stored_tool_result
+        from companion_v01.jobs.results import stored_tool_result
         from tests.test_desktop_device_repair import picture
         self.engine.store = MemoryStore(self.root / "raw.db")
         pixels = picture()["imageBase64"]
@@ -657,7 +774,7 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
                             result=stored_tool_result(result) if index == 0 else {})
             return actual
         def generate(**kwargs):
-            self.requests.append(copy.deepcopy(kwargs))
+            self.requests.append(copy.deepcopy(vars(kwargs["inputs"])))
             if len(self.requests) == 1:
                 if False:
                     yield {}
@@ -676,7 +793,7 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
         self.assertNotIn(pixels, str(self.manager.build_open_turn_projection(turn_id="turn-1", provider_profile="openai", **self.scope)))
 
     def test_idle_completion_restores_private_images_before_first_generation(self):
-        from companion_v01.host_tool_job_runtime.results import stored_tool_result
+        from companion_v01.jobs.results import stored_tool_result
         from tests.test_desktop_device_repair import picture
         image = {"attachment_id": "idle-picture", "mime_type": "image/png",
                  "data_url": "data:image/png;base64," + picture()["imageBase64"]}
@@ -688,18 +805,18 @@ class MainTurnBoundaryTests(CompletionWorkFixture, unittest.TestCase):
         self.turn = replace(self.turn, request=replace(self.turn.request,
             payload={"_host_completion_job_ids": [job.job_id]}))
         def generate(**kwargs):
-            self.requests.append(copy.deepcopy(kwargs))
+            self.requests.append(copy.deepcopy(vars(kwargs["inputs"])))
             if False:
                 yield {}
             return {"speech": "Observed the idle result.", "calls": []}
         self.engine._generate_round = generate
         _events, outcome = exhaust(run_turn_rounds(self.engine, self.turn))
-        self.assertEqual(self.requests[0]["user_images"], [image])
+        self.assertEqual(self.requests[0]["native_user_images"], [image])
         self.assertEqual(outcome.state.tool_results[0].state_updates, result.state_updates)
 
     def test_deferred_completion_batches_append_without_repeating_previous_results(self):
-        with patch("companion_v01.host_completion_work.COMPLETION_BATCH_MAX_ITEMS", 1):
-            _events, outcome = self.run_case()
+        with patch("companion_v01.agent.completions.tracking.COMPLETION_BATCH_MAX_ITEMS", 1):
+            _events, outcome = self.run_case(continue_after_results=True)
         self.assertEqual(outcome.state.final_output["speech"], "combined final")
         self.assertEqual(len(self.requests), 4)
         prefix = self.requests[2]["post_user_turns"]

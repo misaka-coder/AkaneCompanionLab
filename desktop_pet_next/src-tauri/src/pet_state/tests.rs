@@ -32,6 +32,8 @@ fn perception_state_drops_retired_preferences_and_preserves_direct_settings() {
     assert_eq!(saved["screenVisionMaxEdge"], 1920);
     assert_eq!(saved["screenVisionPacking"], "frames");
     assert_eq!(saved["screenVisionSheetCount"], 3);
+    assert_eq!(saved["voiceVolume"], 0.85);
+    assert_eq!(saved["musicVolume"], 0.85);
 }
 
 #[test]

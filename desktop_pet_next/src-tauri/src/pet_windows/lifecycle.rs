@@ -1,5 +1,11 @@
-use std::{fs, path::PathBuf, process::Command};
-use tauri::{AppHandle, Manager, Window};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Window};
 #[cfg(windows)]
 use windows::{
     core::PCWSTR,
@@ -15,6 +21,102 @@ use crate::runtime::config::{
 use crate::runtime::paths::akane_data_root;
 
 pub(crate) const DESKTOP_ACTIVATION_EVENT_PREFIX: &str = "Local\\Akane.Desktop.Activate.";
+pub(crate) const WORKBENCH_ACTIVATION_EVENT_PREFIX: &str = "Local\\Akane.Workbench.Activate.";
+pub(crate) const PET_DOCK_CHANGED_EVENT: &str = "akane-pet-dock-changed";
+
+static PET_DOCKED_IN_WORKBENCH: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PetDockState {
+    pub(crate) docked: bool,
+    pub(crate) main_visible: bool,
+    pub(crate) reason: String,
+}
+
+fn current_pet_dock_state(main_visible: bool, reason: impl Into<String>) -> PetDockState {
+    PetDockState {
+        docked: PET_DOCKED_IN_WORKBENCH.load(Ordering::Acquire),
+        main_visible,
+        reason: reason.into(),
+    }
+}
+
+fn read_main_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn emit_pet_dock_state(app: &AppHandle, state: &PetDockState) {
+    let _ = app.emit(PET_DOCK_CHANGED_EVENT, state);
+}
+
+#[tauri::command]
+pub(crate) fn get_pet_dock_state(app: AppHandle) -> Result<PetDockState, String> {
+    let main_visible = read_main_visible(&app);
+    // Keep the flag honest if another path made main visible again.
+    if main_visible && PET_DOCKED_IN_WORKBENCH.load(Ordering::Acquire) {
+        PET_DOCKED_IN_WORKBENCH.store(false, Ordering::Release);
+    }
+    Ok(current_pet_dock_state(main_visible, ""))
+}
+
+#[tauri::command]
+pub(crate) fn set_pet_docked(app: AppHandle, docked: bool) -> Result<PetDockState, String> {
+    let main_window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main_window_missing".to_string())?;
+    if docked {
+        // Never hide the desktop pet into a desk that is not open.
+        if app.get_webview_window("workbench").is_none() {
+            return Err("workbench_window_required".to_string());
+        }
+        main_window.hide().map_err(|error| error.to_string())?;
+        PET_DOCKED_IN_WORKBENCH.store(true, Ordering::Release);
+        let state = current_pet_dock_state(read_main_visible(&app), "docked_in_workbench");
+        emit_pet_dock_state(&app, &state);
+        return Ok(state);
+    }
+
+    PET_DOCKED_IN_WORKBENCH.store(false, Ordering::Release);
+    if !crate::runtime::launch::ui_presentation_ready() {
+        let state = current_pet_dock_state(read_main_visible(&app), "main_presentation_not_ready");
+        emit_pet_dock_state(&app, &state);
+        return Ok(state);
+    }
+    main_window.show().map_err(|error| error.to_string())?;
+    let _ = main_window.unminimize();
+    #[cfg(windows)]
+    if let Ok(hwnd) = main_window.hwnd() {
+        crate::pet_windows::hit_test::refresh_native_child_hit_test_hooks(
+            windows::Win32::Foundation::HWND(hwnd.0 as _),
+        );
+    }
+    let state = current_pet_dock_state(read_main_visible(&app), "released_to_desktop");
+    emit_pet_dock_state(&app, &state);
+    Ok(state)
+}
+
+pub(crate) fn release_pet_dock_if_needed(app: &AppHandle) {
+    if !PET_DOCKED_IN_WORKBENCH.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if crate::runtime::launch::ui_presentation_ready() {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                crate::pet_windows::hit_test::refresh_native_child_hit_test_hooks(
+                    windows::Win32::Foundation::HWND(hwnd.0 as _),
+                );
+            }
+        }
+    }
+    let state = current_pet_dock_state(read_main_visible(app), "workbench_closed");
+    emit_pet_dock_state(app, &state);
+}
 
 #[tauri::command]
 pub(crate) fn close_window(window: Window) -> Result<(), String> {
@@ -82,21 +184,32 @@ pub(crate) fn activate_main_window(app: &AppHandle) {
     if !crate::runtime::launch::ui_presentation_ready() {
         return;
     }
+    let was_docked = PET_DOCKED_IN_WORKBENCH.swap(false, Ordering::AcqRel);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+    if was_docked {
+        let state = current_pet_dock_state(read_main_visible(app), "main_activated");
+        emit_pet_dock_state(app, &state);
+    }
 }
 
 #[cfg(windows)]
 pub(crate) fn start_desktop_activation_listener(app: AppHandle) {
+    start_activation_listener(app.clone(), DESKTOP_ACTIVATION_EVENT_PREFIX, false);
+    start_activation_listener(app, WORKBENCH_ACTIVATION_EVENT_PREFIX, true);
+}
+
+#[cfg(windows)]
+fn start_activation_listener(app: AppHandle, prefix: &str, workbench: bool) {
     use std::os::windows::ffi::OsStrExt;
 
     let Ok(instance_id) = runtime_instance_id() else {
         return;
     };
-    let event_name = format!("{DESKTOP_ACTIVATION_EVENT_PREFIX}{instance_id}");
+    let event_name = format!("{prefix}{instance_id}");
     let mut wide_name: Vec<u16> = std::ffi::OsStr::new(&event_name)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -117,7 +230,16 @@ pub(crate) fn start_desktop_activation_listener(app: AppHandle) {
             if result != WAIT_OBJECT_0 {
                 break;
             }
-            activate_main_window(&app);
+            if workbench {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = super::secondary::open_workbench_window(app).await {
+                        eprintln!("Akane workbench activation failed: {error}");
+                    }
+                });
+            } else {
+                activate_main_window(&app);
+            }
         }
         let _ = unsafe { CloseHandle(event) };
     });
@@ -125,3 +247,22 @@ pub(crate) fn start_desktop_activation_listener(app: AppHandle) {
 
 #[cfg(not(windows))]
 pub(crate) fn start_desktop_activation_listener(_app: AppHandle) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pet_dock_state_serializes_with_camel_case_fields() {
+        PET_DOCKED_IN_WORKBENCH.store(true, Ordering::Release);
+        let state = current_pet_dock_state(false, "docked_in_workbench");
+        let value = serde_json::to_value(&state).expect("serialize PetDockState");
+        assert_eq!(value["docked"], serde_json::json!(true));
+        assert_eq!(value["mainVisible"], serde_json::json!(false));
+        assert_eq!(value["reason"], serde_json::json!("docked_in_workbench"));
+        PET_DOCKED_IN_WORKBENCH.store(false, Ordering::Release);
+        let released = current_pet_dock_state(true, "released_to_desktop");
+        assert!(!released.docked);
+        assert!(released.main_visible);
+    }
+}

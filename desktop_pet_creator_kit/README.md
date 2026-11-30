@@ -71,6 +71,13 @@ npm run check -- ./templates/character_pack
 
 ## Export A Pack
 
+Exports recursively include ordinary pack files, including a folder named
+`research/`; the reserved `_local` directory is treated as private by both
+the Creator Kit exporter and the desktop native exporter. Keep private research,
+raw source excerpts and secrets outside the pack intended for sharing, and
+review the archive before distribution. Not being loaded into a prompt does not
+mean a file is excluded from export.
+
 From this folder:
 
 ```powershell

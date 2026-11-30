@@ -9,32 +9,31 @@ from pathlib import Path
 import symtable
 import unittest
 
-from companion_v01.engine_services import (
-    response_assembly,
-    response_budget,
-    response_builder,
-    response_catalog,
-    response_materials,
-    response_projection,
-)
+from companion_v01.prompts.context import composition as response_assembly, budget as response_budget, tool_catalog as response_catalog, materials as response_materials, memory_projection as response_projection
+from companion_v01.prompts import assembly as response_builder
 
 
-PACKAGE = Path(__file__).resolve().parents[1] / "companion_v01/engine_services"
-ENTRY = PACKAGE / "response_builder.py"
+PACKAGE = Path(__file__).resolve().parents[1] / "companion_v01/prompts"
+ENTRY = PACKAGE / "assembly.py"
 MODULES = (
-    "response_contracts",
-    "response_materials",
-    "response_projection",
-    "response_catalog",
-    "response_exposure",
-    "response_assembly",
-    "response_budget",
+    "contracts",
+    "context/environment",
+    "context/persona",
+    "context/diagnostics",
+    "context/materials",
+    "context/snapshot",
+    "context/memory_projection",
+    "context/tool_catalog",
+    "context/tool_context",
+    "context/composition",
+    "context/budget",
+    "history/dialogue",
 )
 
 
 class ResponseBuilderModuleTests(unittest.TestCase):
     def test_stages_have_no_unbound_globals(self):
-        for name in ("response_builder", *MODULES):
+        for name in ("assembly", *MODULES):
             path = PACKAGE / f"{name}.py"
             table = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
             bound = {
@@ -63,13 +62,18 @@ class ResponseBuilderModuleTests(unittest.TestCase):
                 return
             graph[path] = set()
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if not isinstance(node, ast.ImportFrom) or not node.level:
+                if not isinstance(node, ast.ImportFrom):
                     continue
                 self.assertTrue(all(alias.name != "*" for alias in node.names), f"{path.name}: wildcard import")
-                base = path.parent
-                for _ in range(node.level - 1):
-                    base = base.parent
-                dependency = base.joinpath(*(node.module or "").split(".")).with_suffix(".py")
+                if node.level:
+                    base = path.parent
+                    for _ in range(node.level - 1):
+                        base = base.parent
+                    dependency = base.joinpath(*(node.module or "").split(".")).with_suffix(".py")
+                elif (node.module or "").startswith("companion_v01.prompts"):
+                    dependency = PACKAGE.parent.parent.joinpath(*node.module.split(".")).with_suffix(".py")
+                else:
+                    continue
                 if path != ENTRY:
                     self.assertNotEqual(dependency, ENTRY, f"{path.name}: reverse entry import")
                 if dependency in expected or dependency == ENTRY:
@@ -114,51 +118,12 @@ class ResponseBuilderModuleTests(unittest.TestCase):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     self.assertLessEqual(node.end_lineno - node.lineno + 1, 300, f"{name}.{node.name}")
 
-    def test_legacy_prepare_signature_and_defaults_are_preserved(self):
-        required = (
-            "engine",
-            "session_id",
-            "user_message",
-            "recent_raw",
-            "recent_episodic_summaries",
-            "recent_semantic_summaries",
-            "confirmed_snippets",
-            "now_ts",
-            "profile_user_id",
-        )
-        defaults = {
-            "current_visual_payload": None,
-            "extra_user_context": "",
-            "stable_system_context": "",
-            "client_context": None,
-            "resource_manifest": None,
-            "character_pack_id": "",
-            "allow_tool_call": True,
-            "final_debug_enabled": None,
-            "enable_native_tools": False,
-            "chat_model_override": "",
-            "execution_target": None,
-            "post_user_turns": None,
-            "prompt_exclude_source_ids": None,
-            "domain_profile_id": "",
-            "prompt_scope": "",
-            "current_user_source_id": "",
-            "current_input_transient": False,
-            "current_actor_relation": "",
-            "authorization_profile_user_id": "",
-            "actor_stable_id": "",
-            "actor_profile_user_id": "",
-            "request_projection_state": None,
-            "native_user_images": None,
-        }
+    def test_prepare_accepts_one_request_and_host_binds_the_same_stage(self):
         parameters = inspect.signature(response_builder.prepare_context).parameters
-        self.assertEqual(tuple(parameters), (*required, *defaults))
-        for name, parameter in parameters.items():
-            self.assertEqual(parameter.default, defaults.get(name, inspect.Parameter.empty), name)
-            expected = inspect.Parameter.POSITIONAL_OR_KEYWORD if name == "engine" else inspect.Parameter.KEYWORD_ONLY
-            self.assertEqual(parameter.kind, expected, name)
+        self.assertEqual(tuple(parameters), ("engine", "request"))
+        self.assertIs(response_builder.ModelContextMixin._prepare_generation_context, response_builder.prepare_context)
 
-    def test_compatible_helpers_resolve_to_single_implementation_owners(self):
+    def test_helpers_resolve_at_their_implementation_owners(self):
         owners = {
             response_catalog: (
                 "_capability_catalog_source",
@@ -193,7 +158,10 @@ class ResponseBuilderModuleTests(unittest.TestCase):
         }
         for module, names in owners.items():
             for name in names:
-                self.assertIs(getattr(response_builder, name), getattr(module, name), name)
+                value = getattr(module, name)
+                self.assertFalse(hasattr(response_builder, name), name)
+                if inspect.isfunction(value):
+                    self.assertIs(inspect.getmodule(value), module, name)
 
 
 if __name__ == "__main__":

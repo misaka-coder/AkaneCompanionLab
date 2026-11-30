@@ -12,8 +12,8 @@ from typing import Any, Callable
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_api import (
+from companion_v01.instances.profiles import PluginSelection
+from akane_plugin import (
     AFTER_DELIVERY_HOOK,
     AFTER_TOOL_CALL_HOOK,
     AKANE_PLUGIN_API_VERSION,
@@ -28,14 +28,14 @@ from companion_v01.plugin_api import (
     PluginOutboundPlanSnapshot,
     PluginToolCallSnapshot,
 )
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_hooks import (
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.contributions.hooks import (
     PluginHookBroker,
     _PluginHookRegistration,
 )
-from companion_v01.plugin_host import PluginHost
-from companion_v01.tool_handlers.core import ToolExecutionResult
-from companion_v01.tool_invocation import TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.tools.contracts import ToolExecutionResult
+from companion_v01.tools.protocol.invocation import TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
 
 PLUGIN_ID = "akane.test.hooks"
 
@@ -55,10 +55,10 @@ def _hook(hook_type: str = BEFORE_TOOL_CALL_HOOK) -> PluginHookEnvelope:
         hook_id="call-1:before",
         hook_type=hook_type,
         occurred_at=int(time.time()),
-        subject="tool:read_workspace",
+        subject="tool:read_material_files",
         payload=PluginToolCallSnapshot(
             invocation_id="call-1",
-            tool_name="read_workspace",
+            tool_name="read_material_files",
             source="native_openai",
             profile_user_id="profile",
             session_id="session",
@@ -427,7 +427,7 @@ class PluginHookEngineTests(unittest.TestCase):
         broker = _RecordingBroker()
         engine.plugin_hook_broker = broker
         expected = ToolExecutionResult(
-            tool_type="read_workspace",
+            tool_type="read_material_files",
             stream_events=[{"type": "workspace_read", "status": "succeeded"}],
             followup_context="真实内容",
         )
@@ -435,7 +435,7 @@ class PluginHookEngineTests(unittest.TestCase):
 
         result = engine._execute_tool_call_with_hooks(
             call={
-                "type": "read_workspace",
+                "type": "read_material_files",
                 "path": "README.md",
                 "access_token": "do-not-copy",
                 "nested": {"api_key": "also-secret", "mode": "read"},
@@ -457,6 +457,7 @@ class PluginHookEngineTests(unittest.TestCase):
         self.assertIs(result, expected)
         self.assertEqual([item.hook_type for item in broker.received], [BEFORE_TOOL_CALL_HOOK, AFTER_TOOL_CALL_HOOK])
         before = broker.received[0].payload
+        self.assertEqual(before.source, "native_openai")
         self.assertEqual(
             json.loads(before.arguments_json),
             {
@@ -470,14 +471,29 @@ class PluginHookEngineTests(unittest.TestCase):
         self.assertEqual(after.model_feedback, "真实内容")
         self.assertEqual(after.event_types, ("workspace_read",))
 
+    def test_tool_hook_does_not_invent_source_for_internal_call(self) -> None:
+        engine = object.__new__(AkaneMemoryEngine)
+        broker = _RecordingBroker()
+        engine.plugin_hook_broker = broker
+        expected = ToolExecutionResult(tool_type="read_material_files", followup_context="ok")
+        engine._execute_tool_call = lambda **_kwargs: expected
+        result = engine._execute_tool_call_with_hooks(
+            call={"type": "read_material_files", "path": "README.md"},
+            final_output={}, profile_user_id="profile", session_id="session",
+            character_pack_id="", now_ts=int(time.time()), current_user_source_id="",
+            client_context=SimpleNamespace(), memory_exclude_source_ids=[], request_context={},
+        )
+        self.assertIs(result, expected)
+        self.assertEqual(broker.received[0].payload.source, "")
+
     def test_no_registered_hooks_add_no_snapshot_work(self) -> None:
         engine = object.__new__(AkaneMemoryEngine)
         engine.plugin_hook_broker = SimpleNamespace(observes=lambda _hook_type: False)
-        expected = ToolExecutionResult(tool_type="read_workspace", followup_context="ok")
+        expected = ToolExecutionResult(tool_type="read_material_files", followup_context="ok")
         engine._execute_tool_call = lambda **_kwargs: expected
 
         result = engine._execute_tool_call_with_hooks(
-            call={"type": "read_workspace", "not_json": object()},
+            call={"type": "read_material_files", "not_json": object()},
             final_output={},
             profile_user_id="profile",
             session_id="session",
@@ -497,11 +513,11 @@ class PluginHookEngineTests(unittest.TestCase):
             observes=lambda _hook_type: True,
             dispatch_from_consumer=lambda _hook: (_ for _ in ()).throw(RuntimeError("boom")),
         )
-        expected = ToolExecutionResult(tool_type="read_workspace", followup_context="ok")
+        expected = ToolExecutionResult(tool_type="read_material_files", followup_context="ok")
         engine._execute_tool_call = lambda **_kwargs: expected
 
         result = engine._execute_tool_call_with_hooks(
-            call={"type": "read_workspace", "path": "README.md"},
+            call={"type": "read_material_files", "path": "README.md"},
             final_output={},
             profile_user_id="profile",
             session_id="session",

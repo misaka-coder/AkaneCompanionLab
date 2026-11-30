@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.tts_provider_runtime import (
+from companion_v01.voice.tts.providers import (
     EDGE_TTS_PROVIDER_ID,
     GPT_SOVITS_PROVIDER_ID,
     resolve_character_tts_client,
@@ -78,7 +78,7 @@ class GptSovitsTTSClientTests(unittest.TestCase):
 
     def test_character_runtime_resolves_each_segment_through_public_service(self) -> None:
         from types import SimpleNamespace
-        from companion_v01.tts_service import SynthesizedTTSResult
+        from companion_v01.voice.tts.service import SynthesizedTTSResult
         preference = {"provider": "gpt_sovits", "profileId": "first"}
         engine = SimpleNamespace(desktop_pet_character_resources=SimpleNamespace(
             build_character_voice_preference=lambda _: dict(preference)))
@@ -88,7 +88,7 @@ class GptSovitsTTSClientTests(unittest.TestCase):
             return SynthesizedTTSResult(b"fixture", "audio/wav", request["voice"]["provider"],
                 request["voice"]["profile_id"], "", "", "")
         resolved = resolve_character_tts_client(engine=engine, profile_user_id="master", session_id="desktop", character_pack_id="reimu")
-        with patch("companion_v01.tts_provider_runtime.synthesize_tts_service", side_effect=public_service):
+        with patch('companion_v01.voice.tts.providers.synthesize_tts_service', side_effect=public_service):
             self.assertEqual(asyncio.run(resolved.synthesize("第一句")).voice_profile_id, "first")
             preference["profileId"] = "second"
             self.assertEqual(asyncio.run(resolved.synthesize("第二句")).voice_profile_id, "second")
@@ -97,7 +97,7 @@ class GptSovitsTTSClientTests(unittest.TestCase):
 
     def test_character_runtime_refuses_edge_when_gpt_sovits_was_requested(self) -> None:
         with patch(
-            "companion_v01.tts_provider_runtime.resolve_tts_runtime_provider",
+            'companion_v01.voice.tts.providers.resolve_tts_runtime_provider',
             return_value={
                 "status": "degraded",
                 "reason": "requested_provider_unreachable",

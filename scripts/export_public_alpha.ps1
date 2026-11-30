@@ -1,7 +1,7 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$OutputPath = "",
-    [string]$SourceRef = "",
+    [ValidateNotNullOrEmpty()][string]$SourceRef = "HEAD",
     [switch]$InitializeGit
 )
 
@@ -34,177 +34,7 @@ function Test-PathWithin {
     return $Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
-function Test-PublicFileExcluded {
-    param([Parameter(Mandatory = $true)][string]$RelativePath)
-
-    $path = $RelativePath.Replace("\", "/")
-    $lower = $path.ToLowerInvariant()
-    $fileName = [System.IO.Path]::GetFileName($lower)
-    if ($fileName.StartsWith(".env") -and $fileName -ne ".env.example" -and -not $fileName.EndsWith(".example")) {
-        return $true
-    }
-
-    $exactExclusions = @(
-        ".env",
-        "claude.md",
-        "agents.md",
-        "scripts/relogin_cloud_bot.ps1",
-        "deploy/recovery/akane-bot-recovery-root.sh",
-        "docs/akane_multi_bot_host_recovery_v1.md",
-        "docs/mechanical_section_view_guide.md"
-    )
-    if ($exactExclusions -contains $lower) {
-        return $true
-    }
-
-    # The akane_v1 demo character pack ships with real, ASSETS_LICENSE-documented
-    # portraits. Allow its files (including .png) through the binary-exclusion gate,
-    # but never its per-character private _local/ memory data.
-    $allowedPrefixes = @(
-        "desktop_pet_creator_kit/characters/akane_v1/",
-        "web/assets/stickers/akane_v1/"
-    )
-    foreach ($allowed in $allowedPrefixes) {
-        if ($lower.StartsWith($allowed.ToLowerInvariant()) -and $lower -notmatch "/_local/") {
-            return $false
-        }
-    }
-
-    # UI assets that ship as real images (not placeholders) in the public release.
-    $allowedBinaryAssets = @(
-        "desktop_pet_next/src/assets/control-center-lab/heroes/akane-sakura-wide.png",
-        "desktop_pet_next/src/assets/control-center-lab/heroes/akane-sky-wide.png",
-        "web/assets/scenes/家/白天客厅.png",
-        "web/assets/scenes/家/夜晚客厅.png"
-    )
-    if ($allowedBinaryAssets -contains $lower) {
-        return $false
-    }
-
-    $prefixExclusions = @(
-        ".git/",
-        ".venv/",
-        ".claude/",
-        ".codex/",
-        ".pytest_cache/",
-        "__pycache__/",
-        "local_research/",
-        "runtime_logs/",
-        "users_data/",
-        "node_modules/",
-        "desktop_pet/node_modules/",
-        "desktop_pet_next/node_modules/",
-        "desktop_pet_next/dist/",
-        "desktop_pet_next/src-tauri/target/",
-        "desktop_pet_creator_kit/dist/",
-        "desktop_pet_creator_kit/characters/",
-        "web/assets/bgm/",
-        "web/assets/characters/",
-        "web/assets/live2d/",
-        "web/assets/scenes/",
-        "web/assets/备份/",
-        "web/vendor/live2d/",
-        "desktop_pet_next/src/assets/",
-        "docs/magnetic_chaos_pendulum_video/",
-        "docs/productization_work_session_",
-        "docs/video_01_assets/",
-        "docs/research_learning_agent_prompts/",
-        "documents/projects/retrieval_eval_"
-    )
-    foreach ($prefix in $prefixExclusions) {
-        if ($lower.StartsWith($prefix.ToLowerInvariant())) {
-            return $true
-        }
-    }
-
-    # Internal AI-process / handoff docs (milestone tickets, handoff prompts,
-    # backlogs, agent prompts, personal learning notes, multi-agent collaboration
-    # scaffolding, IP-source research) carry no open-source value and read as
-    # machine-generated project process noise. Keep the design/architecture docs;
-    # drop the process exhaust.
-    $internalDocPatterns = @(
-        "_ticket\.md$",
-        "handoff",
-        "_backlog\.md$",
-        "recon_brief",
-        "agent_prompt",
-        "_notes\.md$",
-        "collaboration_protocol",
-        "multi_agent",
-        "reimu_source_research",
-        "claude_code_tool_system_research",
-        "_findings",
-        "_comparison",
-        "_refinement",
-        "_visual_batches",
-        "cliproxyapi",
-        "_diagnostics",
-        "_202[0-9]{5}"
-    )
-    if ($lower.StartsWith("docs/")) {
-        foreach ($docPattern in $internalDocPatterns) {
-            if ($lower -match $docPattern) {
-                return $true
-            }
-        }
-    }
-
-    $extension = [System.IO.Path]::GetExtension($lower)
-    $binaryExclusions = @(
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".moc3",
-        ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus",
-        ".webm", ".mp4", ".mov", ".mkv",
-        ".pptx", ".pdf", ".docx", ".xlsx",
-        ".zip", ".7z", ".rar", ".exe", ".dll", ".pdb",
-        ".db", ".sqlite", ".sqlite3"
-    )
-    return $binaryExclusions -contains $extension
-}
-
-function Copy-PublicSourceFiles {
-    param(
-        [Parameter(Mandatory = $true)][string]$SourceRoot,
-        [Parameter(Mandatory = $true)][string]$DestinationRoot
-    )
-
-    $relativePaths = @(
-        git -c core.quotepath=false -C $SourceRoot ls-files --cached
-    )
-    if ($LASTEXITCODE -ne 0) {
-        throw "git_file_listing_failed"
-    }
-
-    $copied = 0
-    $excluded = 0
-    foreach ($relativePathValue in $relativePaths) {
-        $relativePath = ([string]$relativePathValue).Trim()
-        if (-not $relativePath) {
-            continue
-        }
-        if (Test-PublicFileExcluded -RelativePath $relativePath) {
-            $excluded += 1
-            continue
-        }
-
-        $sourcePath = Join-Path $SourceRoot $relativePath
-        if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
-            continue
-        }
-
-        $destinationPath = Join-Path $DestinationRoot $relativePath
-        $destinationDirectory = Split-Path -Parent $destinationPath
-        if (-not (Test-Path -LiteralPath $destinationDirectory)) {
-            $null = New-Item -ItemType Directory -Path $destinationDirectory
-        }
-        [System.IO.File]::Copy($sourcePath, $destinationPath, $false)
-        $copied += 1
-    }
-
-    return [pscustomobject]@{
-        Copied   = $copied
-        Excluded = $excluded
-    }
-}
+. (Join-Path $PSScriptRoot "public_release_policy.ps1")
 
 function Copy-PublicCommittedFiles {
     param(
@@ -217,7 +47,7 @@ function Copy-PublicCommittedFiles {
     if ($LASTEXITCODE -ne 0 -or $revision.Count -ne 1 -or $revision[0] -notmatch '^[0-9a-f]{40,64}$') {
         throw "invalid_source_commit"
     }
-    $archivePath = Join-Path $DestinationRoot ".public-source.zip"
+    $archivePath = [IO.Path]::GetTempFileName()
     $archive = $null
     $copied = 0
     $excluded = 0
@@ -354,17 +184,11 @@ function Add-PublicPlaceholderAssets {
     foreach ($backgroundName in @("morning", "afternoon", "evening", "night")) {
         $destinations.Add("web/assets/backgrounds/default/$backgroundName.png")
     }
-
-    foreach ($assetPath in @(
-        "desktop_pet_next/src/assets/control-center-lab/backgrounds/sky-city-balcony.png",
-        "desktop_pet_next/src/assets/control-center-lab/covers/akane-night-window.png",
-        "desktop_pet_next/src/assets/control-center-lab/covers/akane-sakura-close.png",
-        "desktop_pet_next/src/assets/control-center-lab/covers/akane-sky-paper-plane.png",
-        "desktop_pet_next/src/assets/control-center-lab/covers/cloud-letter.png",
-        "desktop_pet_next/src/assets/control-center-lab/covers/moon-balcony.png",
-        "desktop_pet_next/src/assets/control-center-lab/covers/starry-cloud-cat.png"
-    )) {
-        $destinations.Add($assetPath)
+    foreach ($name in @('bg_day','bg_day_neutral','bg_night','bg_night_neutral')) {
+        $destinations.Add("desktop_pet_next/src/workbench/assets/$name.png")
+    }
+    foreach ($name in @('meal','drink','dessert','gift')) {
+        $destinations.Add("web/assets/shop/$name.png")
     }
 
     foreach ($relativePath in $destinations) {
@@ -472,12 +296,22 @@ if (Test-Path -LiteralPath $outputRoot) {
 }
 
 $null = New-Item -ItemType Directory -Path $outputRoot
-if ($SourceRef) {
-    $copyResult = Copy-PublicCommittedFiles -SourceRoot $sourceRoot -DestinationRoot $outputRoot -Ref $SourceRef
-} else {
-    $copyResult = Copy-PublicSourceFiles -SourceRoot $sourceRoot -DestinationRoot $outputRoot
-}
+$copyResult = Copy-PublicCommittedFiles -SourceRoot $sourceRoot -DestinationRoot $outputRoot -Ref $SourceRef
 $placeholderCount = Add-PublicPlaceholderAssets -DestinationRoot $outputRoot
+# Keep the registered window and its close action usable without importing the
+# excluded third-party character study or publishing its derived mesh geometry.
+$desktop = Join-Path $outputRoot 'desktop_pet_next'
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $desktop 'src/mesh-trial')
+[IO.File]::WriteAllText((Join-Path $desktop 'mesh-trial.html'), @'
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>动态立绘试用</title>
+<main><h1>动态立绘试用</h1><p>公开版不包含此实验使用的角色素材。默认桌宠仍可正常使用。</p>
+<button type="button" id="close">关闭窗口</button></main><script type="module" src="/src/mesh-trial/main.js"></script></html>
+'@)
+[IO.File]::WriteAllText((Join-Path $desktop 'src/mesh-trial/main.js'), @'
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+document.getElementById('close').onclick = () => isTauri() ? getCurrentWindow().close() : window.close();
+'@)
 Normalize-PublicTextFiles -DestinationRoot $outputRoot
 
 $auditScript = Join-Path $outputRoot "scripts/audit_public_release.ps1"
@@ -501,5 +335,5 @@ if ($InitializeGit) {
     PlaceholderImages = $placeholderCount
     GitInitialized    = [bool]$InitializeGit
     GitHistoryCopied  = $false
-    SourceRef         = $SourceRef
+    SourceRef         = $copyResult.Commit
 } | Format-List

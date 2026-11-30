@@ -11,14 +11,16 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from capcore import CapabilityResult, InvocationContext
 
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
-from companion_v01.client_protocol import ClientMode
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_installation import PluginInstallationError
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.extensions import ManageExtensionToolHandler
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.installation.contracts import PluginInstallationError
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.extensions import ManageExtensionToolHandler
 
 
 PLUGIN_ID = "akane.test.extension"
@@ -119,7 +121,7 @@ class ExtensionManagementPublicSnapshotTests(unittest.TestCase):
 
 class ExtensionManagementLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_schema_failure_details_reach_the_existing_management_tool_result(self):
-        from companion_v01.tool_handlers.extensions import _result
+        from companion_v01.tools.handlers.extensions import _result
 
         errors = [{"code": "invalid_schema", "field": "properties.formatting.minLength", "message": "invalid JSON Schema declaration"}]
         diagnostics = [{"stage": "dependency_preflight", "code": "dependency_source_required", "package": "dep-fixture", "diagnostic_id": "plugin-diag-test"}]
@@ -557,7 +559,7 @@ class ManageExtensionToolTests(unittest.TestCase):
             call={"type": "manage_extension", "action": "list"},
             context=self._context(client_mode="desktop_pet"),
         )
-        with patch("companion_v01.tool_handlers.extensions.config.MASTER_QQ", "123456"):
+        with patch('config.MASTER_QQ', "123456"):
             denied = handler.execute(
                 call={"type": "manage_extension", "action": "disable", "plugin_id": PLUGIN_ID},
                 context=self._context(client_mode="qq_text", sender="999999"),

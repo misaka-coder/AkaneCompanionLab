@@ -4,11 +4,8 @@ import unittest
 from types import SimpleNamespace
 from typing import Any
 
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.voice_runtime import (
-    FUN_ASR_REALTIME_PROVIDER_ID,
-    build_voice_asr_provider,
-)
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.voice.asr.providers import FUN_ASR_REALTIME_PROVIDER_ID, build_voice_asr_provider
 
 
 class _CapturingClient:

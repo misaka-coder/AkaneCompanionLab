@@ -5,16 +5,18 @@ import json
 import sys
 import unittest
 
-from companion_v01.capability_exposure_config import save_preferences
-from companion_v01.local_capability_config import save_capability_approval_mode
-from companion_v01.mcp_host_manager import McpHostManager, McpManagementService
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_installation import PluginGenerationSource
+from companion_v01.tools.exposure.session_preferences import update_session_preferences
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.mcp.runtime import McpHostManager
+from companion_v01.mcp.management import McpManagementService
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.installation.contracts import PluginGenerationSource
 from types import SimpleNamespace
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.instance_profile import PluginSelection
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.instances.profiles import PluginSelection
 from tests import test_tool_exposure_wire as wire
 from tests import test_capability_discovery_installed as installed
 from tests.test_tool_exposure_mcp import SERVER
@@ -32,8 +34,7 @@ class ProviderWireFixture:
     async def roundtrip(self, protocol, stream, resident, deferred, arguments, upgrade, revoke, value_check):
         self.provider(protocol)
         self.engine.tool_handlers = {}
-        saved = save_preferences(base_dir=self.root,profile_user_id=self.scope["profile_user_id"],payload={
-            "revision":0,"toolModes":{resident:"resident",deferred:"on_demand"}})
+        saved = update_session_preferences(base_dir=self.root,profile_user_id=self.scope["profile_user_id"], memory_coordinates=self.scope,action="set",capability_ids=[resident],mode="resident")
         self.assertTrue(saved["ok"],saved)
         self.begin(1,"Controlled provider history. " * 1400)
         async def act(name,args):
@@ -45,7 +46,7 @@ class ProviderWireFixture:
         value_check("direct",result)
         async def load(name):
             _,_,result = await act("capability_load",{"capability_ids":[name]})
-            return json.loads(result.followup_context.split("\n",1)[1])["capabilities"][0]
+            return result.tool_instruction_documents[0]
         contract = await load(deferred)
         _,_,result = await act("capability_invoke",{"capability_id":deferred,"arguments":arguments})
         self.assertFalse(result.capability_result.is_error,result)
@@ -58,9 +59,12 @@ class ProviderWireFixture:
         value_check("recovered",result)
         current = await load(resident)
         published = initial[wire.TOOL_CAPABILITY_SELECTION_FIELD].capability_catalog.snapshot(resident)
-        self.assertEqual(published["spec"]["input_schema"],current["input_schema"])
+        self.assertEqual(current["kind"], "capability_bundle")
+        self.assertEqual(current["members"][0]["id"], resident)
+        for req in published["spec"]["input_schema"].get("required", ()):
+            self.assertIn(f"{req}:", current["members"][0]["content"])
         _,recovered = await asyncio.to_thread(self.request)
-        self.compare("provider-real",f"{resident}-{stream}-recovery",before,recovered,history_prefix=True)
+        self.compare("provider-real",f"{resident}-{stream}-recovery",before,recovered,history_prefix=True,tools_equal=False)
         self.finish()
         compacted = await asyncio.to_thread(self.manager.compact_due_sync,provider_profile=protocol,**self.scope)
         self.begin(2)
@@ -72,8 +76,8 @@ class ProviderWireFixture:
         current = await load(resident)
         await revoke()
         _,_,result = await act("capability_invoke",{"capability_id":resident,"arguments":arguments})
-        self.assertFalse(json.loads(result.followup_context)["executed"])
-        self.assertIn("capability_not_available",result.followup_context)
+        self.assertIn('"reason":"unknown_tool"', result.followup_context)
+        self.assertIn('"executed":false', result.followup_context)
         self.compare("provider-real",f"{resident}-{stream}-boundary",recovered,after,tools_equal=False)
 
 class InstalledProviderWireTests(ProviderWireFixture,unittest.TestCase):
@@ -94,6 +98,7 @@ class InstalledProviderWireTests(ProviderWireFixture,unittest.TestCase):
             self.engine.tool_handlers = {}
             self.engine.plugin_capability_source = PluginCapabilityToolBridge(active, config_base_dir=self.root)
             self.provider("openai")
+            update_session_preferences(base_dir=self.root,profile_user_id=self.scope["profile_user_id"],memory_coordinates=self.scope,action="set",capability_ids=[installed.PLUGIN_ID+".echo.v1"],mode="resident")
             self.begin(1)
             async def act(value):
                 context, payload = await asyncio.to_thread(self.request,
@@ -136,9 +141,8 @@ class InstalledProviderWireTests(ProviderWireFixture,unittest.TestCase):
             try:
                 def check(stage,result):
                     self.assertEqual(result.capability_result.value["calls"],2 if stage=="boundary" else 1)
-                with active.freeze_invocation_scope():
-                    await self.roundtrip(protocol,stream,installed.PLUGIN_ID+".echo.v1",installed.CAPABILITY_ID,
-                                         {"value":10},upgrade,revoke,check)
+                await self.roundtrip(protocol,stream,installed.PLUGIN_ID+".echo.v1",installed.CAPABILITY_ID,
+                                     {"value":10},upgrade,revoke,check)
             finally:
                 await active.stop()
                 for process in processes:

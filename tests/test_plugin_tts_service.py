@@ -11,15 +11,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.image_plugin_harness import ImageHarness, ROOT
+from tests.dependency_supply_fixture import wheelhouse_for_plugins
 from tests.tts_service_benchmark import wav_bytes
-from companion_v01.local_capability_config import (
-    save_provider_config, save_voice_profile_config, save_capability_approval_mode,
-)
-from companion_v01.plugin_connections import ModelServicePluginConnectionProvider
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.tool_runtime import ToolExecutionContext
-from companion_v01.tts_provider_selection import GPT_SOVITS_PROVIDER_ID
-from companion_v01.tts_service import synthesize_tts_service, TTSServiceError
+from companion_v01.capabilities.configuration.providers import save_provider_config
+from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.plugins.host_services.connections import ModelServicePluginConnectionProvider
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.voice.tts.selection import GPT_SOVITS_PROVIDER_ID
+from companion_v01.voice.tts.service import synthesize_tts_service, synthesize_reply_tts_service, TTSServiceError
 
 
 class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -59,8 +60,8 @@ class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
                 async def resolve(self, name, *, invocation):
                     scopes.append(invocation)
                     return await super().resolve(name, invocation=invocation)
-            connection = Connections(source_engine, SimpleNamespace())
-            harness = ImageHarness(root, connection, ROOT / "work/tts-migration-20260911/wheelhouse")
+            connection = Connections(source_engine, SimpleNamespace(QQ_TTS_PROFILE_USER_ID="owner"))
+            harness = ImageHarness(root, connection, wheelhouse_for_plugins("akane_tts"))
             harness.plugin_id = "akane.tts"
             import tomllib
             entries = tomllib.loads((ROOT / "plugins/market.toml").read_text(encoding="utf-8"))["plugins"]
@@ -139,8 +140,12 @@ class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(transient.generated_handle, "")
                 self.assertEqual(harness.files.store.list_generated_files(profile_user_id="owner", session_id="session", limit=100), before_temporary)
 
-                from companion_v01.voice_runtime import AkaneVoiceTTSCommandExecutor, FileVoiceTextArtifactPort, FileVoiceAudioArtifactPort
-                from companion_v01.tts_provider_runtime import ResolvedTTSClient
+                from companion_v01.voice.tts.executor import AkaneVoiceTTSCommandExecutor
+                from companion_v01.voice.storage.artifacts import (
+                    FileVoiceTextArtifactPort,
+                    FileVoiceAudioArtifactPort,
+                )
+                from companion_v01.voice.tts.providers import ResolvedTTSClient
                 from tests.test_voice_runtime_tts_executor import _command, _snapshot
                 harness.engine.desktop_pet_character_resources = SimpleNamespace(
                     build_character_voice_preference=lambda pack: {"provider": "gpt_sovits", "profileId": "voice_one"})
@@ -195,6 +200,7 @@ class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
                 state.pop("response_audio")
                 state.pop("media_type")
                 self.assertEqual(len(harness.files.store.list_generated_files(profile_user_id="owner", session_id="session", limit=100)), artifact_count)
+                await self._verify_reply_consumer(harness, arguments, audio, scopes)
                 count = len(calls)
                 reference.unlink()
                 with self.assertRaises(TTSServiceError) as missing:
@@ -210,13 +216,51 @@ class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
                 server.server_close()
                 thread.join(timeout=3)
 
+    async def _verify_reply_consumer(self, harness, arguments, audio, scopes):
+        """Real managed worker and generation grant, not an admission test double."""
+        from unittest.mock import patch
+        from companion_v01.voice.tts.service import _read_audio
+        for group in ("1108", "2209"):
+            context = ToolExecutionContext("qq_group_shared_" + group, "qq_group_" + group, 1, {},
+                client_mode="qq", result_consumer="program", character_pack_id="character")
+            ordinary = await EnginePluginCapabilityProvider(harness.engine).call_service("tts", "synthesize", arguments, context=context)
+            self.assertTrue(ordinary.result.is_error, ordinary)
+            reply = await synthesize_reply_tts_service(engine=harness.engine, **arguments, context=context)
+            self.assertEqual(reply.audio, audio)
+            self.assertEqual(reply.generated_handle, "")
+            self.assertEqual(scopes[-1].context.profile_user_id, context.profile_user_id)
+            self.assertEqual(scopes[-1].context.session_id, context.session_id)
+            self.assertEqual(scopes[-1].context.character_pack_id, "character")
+        reading, finish = threading.Event(), threading.Event()
+        def delayed_read(*args, **kwargs):
+            value = _read_audio(*args, **kwargs)
+            reading.set()
+            if not finish.wait(15):
+                raise RuntimeError("fixture_read_timeout")
+            return value
+        with patch("companion_v01.voice.tts.service._read_audio", delayed_read):
+            pending = asyncio.create_task(synthesize_reply_tts_service(engine=harness.engine, **arguments, context=context))
+            try:
+                self.assertTrue(await asyncio.to_thread(reading.wait, 5))
+                disabled = await harness.service.set_enabled(plugin_id="akane.tts", enabled=False)
+                self.assertTrue(disabled["ok"], disabled)
+            finally:
+                finish.set()
+            with self.assertRaises(TTSServiceError) as revoked:
+                await asyncio.wait_for(pending, 5)
+            self.assertEqual(revoked.exception.reason, "plugin_capability_revoked")
+        with self.assertRaises(TTSServiceError):
+            await synthesize_reply_tts_service(engine=harness.engine, **arguments, context=context)
+        enabled = await harness.service.set_enabled(plugin_id="akane.tts", enabled=True)
+        self.assertTrue(enabled["ok"], enabled)
+
     async def _verify_admin_switch(self, harness, root, reference, first_audio, calls, state, blocked, release):
         import httpx
         from fastapi import FastAPI
         from companion_v01.routes.plugins import build_plugins_router
         from companion_v01.routes.voice import build_voice_router
         from companion_v01.routes.capabilities import build_capabilities_router
-        from companion_v01.deployment_security import AdminWriteAuth
+        from companion_v01.host.security.deployment import AdminWriteAuth
         from tests.test_petdesk_bridge import FakeRuntimeMetrics
 
         app = FastAPI()
@@ -279,7 +323,7 @@ class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
             # Hold the actual managed-media read after the worker has returned;
             # revocation must still withdraw delivery after scope cleanup.
             from unittest.mock import patch
-            from companion_v01.tts_service import _read_audio
+            from companion_v01.voice.tts.service import _read_audio
             reading, finish_read = threading.Event(), threading.Event()
             def delayed_read(*args, **kwargs):
                 audio = _read_audio(*args, **kwargs)
@@ -287,7 +331,7 @@ class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
                 if not finish_read.wait(15):
                     raise RuntimeError("fixture_read_timeout")
                 return audio
-            with patch("companion_v01.tts_service._read_audio", delayed_read):
+            with patch('companion_v01.voice.tts.service._read_audio', delayed_read):
                 reading_a = asyncio.create_task(client.post("/tts", json=payload))
                 try:
                     self.assertTrue(await asyncio.to_thread(reading.wait, 5))
@@ -398,7 +442,7 @@ class TTSServiceTests(unittest.IsolatedAsyncioTestCase):
             VoiceRuntimeProductionTests, _Adapter, _AheadOfTTSThinkingEngine,
             _open_request, _commit_realtime_turn, VOICE_PLAYBACK_OUTPUT_MODE,
         )
-        from companion_v01.tts_provider_runtime import ResolvedTTSClient
+        from companion_v01.voice.tts.providers import ResolvedTTSClient
         from dataclasses import replace
 
         fixture = VoiceRuntimeProductionTests()

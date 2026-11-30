@@ -5,8 +5,9 @@ import unittest.mock as mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.care_runtime import CareModulePort, CareRuntimeStore
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.care.feature import CareFeature
+from companion_v01.care.runtime import CareModulePort, CareRuntimeStore
 from companion_v01.engine import AkaneMemoryEngine
 
 
@@ -88,7 +89,7 @@ class CareRuntimeStoreTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
             care_runtime = CareRuntimeStore(Path(tmp) / "care_runtime.json")
-            engine.care_module = CareModulePort(enabled=True, _runtime=care_runtime)
+            engine.care_feature = CareFeature(module=CareModulePort(enabled=True, _runtime=care_runtime), resources=None)
             qq_context = ClientProtocolContext(
                 requested_mode=ClientMode.QQ_TEXT,
                 effective_mode=ClientMode.QQ_TEXT,
@@ -107,7 +108,7 @@ class CareRuntimeStoreTests(unittest.TestCase):
                 now_ms=1716192000000,
             )
 
-            first_payload = engine._prepare_care_context_for_turn(
+            first_payload = engine.care_feature.prepare_turn(
                 {
                     "client_mode": "qq_text",
                     "qq_delivery_context": {
@@ -118,7 +119,7 @@ class CareRuntimeStoreTests(unittest.TestCase):
                     },
                 },
                 qq_context,
-                profile_user_id="qq_group_shared_10001",
+                scope=None, profile_user_id="qq_group_shared_10001",
                 character_pack_id="reimu_demo",
                 now_ts=1716192000,
             )
@@ -128,17 +129,17 @@ class CareRuntimeStoreTests(unittest.TestCase):
             self.assertEqual(first_payload["desktop_care"]["affection"], 10)
 
             final_output = {"state_request": {"affinity": 2}}
-            engine._apply_care_state_request(
+            engine.care_feature.settle_turn(
                 final_output,
                 qq_context,
-                profile_user_id="qq_group_shared_10001",
+                scope=None, profile_user_id="qq_group_shared_10001",
                 character_pack_id="reimu_demo",
                 payload=first_payload,
                 now_ts=1716192001,
             )
             self.assertEqual(final_output["care_state"]["affection"], 12)
 
-            second_payload = engine._prepare_care_context_for_turn(
+            second_payload = engine.care_feature.prepare_turn(
                 {
                     "client_mode": "qq_text",
                     "qq_delivery_context": {
@@ -149,7 +150,7 @@ class CareRuntimeStoreTests(unittest.TestCase):
                     },
                 },
                 qq_context,
-                profile_user_id="qq_group_shared_10001",
+                scope=None, profile_user_id="qq_group_shared_10001",
                 character_pack_id="reimu_demo",
                 now_ts=1716192002,
             )
@@ -301,7 +302,7 @@ class DesktopCareAuthorityTests(unittest.TestCase):
             self.assertFalse(missing["ok"])
             self.assertEqual(missing["reason"], "item_not_in_inventory")
 
-            with mock.patch("companion_v01.care_runtime.random.randint", return_value=7):
+            with mock.patch("companion_v01.care.desktop_actions.random.randint", return_value=7):
                 started = store.perform_desktop_action(
                     profile_user_id="master",
                     character_pack_id="reimu_demo",
@@ -360,20 +361,20 @@ class DesktopCareAuthorityTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
             runtime = CareRuntimeStore(Path(tmp) / "care_runtime.json")
-            engine.care_module = CareModulePort(enabled=True, _runtime=runtime)
-            engine._load_desktop_care_config = mock.Mock(return_value=self.CONFIG)
+            engine.care_feature = CareFeature(module=CareModulePort(enabled=True, _runtime=runtime), resources=None)
+            engine.care_feature._load_desktop_care_config = mock.Mock(return_value=self.CONFIG)
             desktop_context = ClientProtocolContext(
                 requested_mode=ClientMode.DESKTOP_PET,
                 effective_mode=ClientMode.DESKTOP_PET,
             )
-            prepared = engine._prepare_care_context_for_turn(
+            prepared = engine.care_feature.prepare_turn(
                 {
                     "message": "hello",
                     "turn_kind": "desktop_pet_chat",
                     "desktop_care": {"coins": 9, "hunger": 44, "energy": 70, "affection": 20},
                 },
                 desktop_context,
-                profile_user_id="master",
+                scope=None, profile_user_id="master",
                 character_pack_id="reimu_demo",
                 now_ts=1_000,
             )
@@ -381,10 +382,10 @@ class DesktopCareAuthorityTests(unittest.TestCase):
             self.assertEqual(prepared["desktop_care"]["coins"], 9)
 
             final_output = {"speech": "hi", "state_request": {"affinity": 3}}
-            engine._apply_care_state_request(
+            engine.care_feature.settle_turn(
                 final_output,
                 desktop_context,
-                profile_user_id="master",
+                scope=None, profile_user_id="master",
                 character_pack_id="reimu_demo",
                 payload=prepared,
                 now_ts=1_001,
@@ -396,29 +397,30 @@ class DesktopCareAuthorityTests(unittest.TestCase):
     def test_engine_desktop_character_gate_rejects_disabled_care(self) -> None:
         with TemporaryDirectory() as tmp:
             engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-            engine.care_module = CareModulePort(
+            module = CareModulePort(
                 enabled=True,
                 _runtime=CareRuntimeStore(Path(tmp) / "care_runtime.json"),
             )
-            engine._load_desktop_care_config = mock.Mock(return_value={"enabled": False})
+            engine.care_feature = CareFeature(module=module, resources=None)
+            engine.care_feature._load_desktop_care_config = mock.Mock(return_value={"enabled": False})
             desktop_context = ClientProtocolContext(
                 requested_mode=ClientMode.DESKTOP_PET,
                 effective_mode=ClientMode.DESKTOP_PET,
             )
-            prepared = engine._prepare_care_context_for_turn(
+            prepared = engine.care_feature.prepare_turn(
                 {"message": "hello", "desktop_care": {"coins": 999}},
                 desktop_context,
-                profile_user_id="master",
+                scope=None, profile_user_id="master",
                 character_pack_id="plain_character",
                 now_ts=1_000,
             )
             self.assertEqual(prepared, {"message": "hello"})
 
             final_output = {"speech": "hi", "state_request": {"affinity": 5}}
-            engine._apply_care_state_request(
+            engine.care_feature.settle_turn(
                 final_output,
                 desktop_context,
-                profile_user_id="master",
+                scope=None, profile_user_id="master",
                 character_pack_id="plain_character",
                 payload=prepared,
                 now_ts=1_001,
@@ -442,19 +444,19 @@ class CareActivationBoundaryTests(unittest.TestCase):
 
     def test_disabled_engine_strips_care_input_and_output(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine.care_module = CareModulePort.disabled()
+        engine.care_feature = CareFeature(module=CareModulePort.disabled(), resources=None)
         desktop_context = ClientProtocolContext(
             requested_mode=ClientMode.DESKTOP_PET,
             effective_mode=ClientMode.DESKTOP_PET,
         )
-        prepared = engine._prepare_care_context_for_turn(
+        prepared = engine.care_feature.prepare_turn(
             {
                 "message": "hello",
                 "desktop_care": {"enabled": True, "hunger": 1},
                 "care_state": {"affection": 99},
             },
             desktop_context,
-            profile_user_id="master",
+            scope=None, profile_user_id="master",
             now_ts=1716192000,
         )
         self.assertEqual(prepared, {"message": "hello"})
@@ -464,10 +466,10 @@ class CareActivationBoundaryTests(unittest.TestCase):
             "state_request": {"affinity": 5},
             "care_state": {"affection": 99},
         }
-        engine._apply_care_state_request(
+        engine.care_feature.settle_turn(
             final_output,
             desktop_context,
-            profile_user_id="master",
+            scope=None, profile_user_id="master",
             now_ts=1716192000,
         )
         self.assertEqual(final_output, {"speech": "hello"})
@@ -1030,7 +1032,7 @@ class CareRuntimeGameplayTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             store = self._store(tmp)
             self._give_coins(store, 20)
-            with mock.patch("companion_v01.care_runtime.random.random", return_value=0.05), mock.patch.object(
+            with mock.patch("companion_v01.care.interactions.random.random", return_value=0.05), mock.patch.object(
                 store, "_save", wraps=store._save
             ) as save:
                 result = store.apply_poke_plan(
@@ -1100,7 +1102,7 @@ class CareRuntimeGameplayTests(unittest.TestCase):
             store = self._store(tmp)
             self._give_coins(store, 20)
 
-            with mock.patch("companion_v01.care_runtime.random.random", return_value=0.05):
+            with mock.patch("companion_v01.care.interactions.random.random", return_value=0.05):
                 result = store.draw_fortune_slip(
                     profile_user_id=self._PROFILE,
                     character_pack_id=self._CHAR,
@@ -1120,7 +1122,7 @@ class CareRuntimeGameplayTests(unittest.TestCase):
             store = self._store(tmp)
             self._give_coins(store, 20)
 
-            with mock.patch("companion_v01.care_runtime.random.random", return_value=0.95):
+            with mock.patch("companion_v01.care.interactions.random.random", return_value=0.95):
                 result = store.draw_fortune_slip(
                     profile_user_id=self._PROFILE,
                     character_pack_id=self._CHAR,

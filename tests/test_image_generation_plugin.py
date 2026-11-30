@@ -14,26 +14,32 @@ import time
 from types import SimpleNamespace
 import unittest
 
-from capcore import InvocationContext
 from PIL import Image
 
 from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.image_materials import SessionImageMaterialResolver
-from companion_v01.legacy_tool_prompt import render_legacy_json_tool_instruction
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.plugin_api import PluginConnectionResult
-from companion_v01.plugin_connections import ModelServicePluginConnectionProvider
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.tool_runtime import LoadMaterialToolHandler, ToolExecutionContext
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.materials.references.images import SessionImageMaterialResolver
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from akane_plugin import PluginConnectionResult
+from companion_v01.plugins.host_services.connections import ModelServicePluginConnectionProvider
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.tools.handlers.attachments import LoadMaterialToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 from tests import test_media_convert_plugin as delivery_acceptance
 from tests.dependency_supply_fixture import wheelhouse_for_plugins
 from tests.image_plugin_harness import ImageHarness, ROOT, PLUGIN_ID, CAPABILITY_ID
-from plugins.akane_image_generation.tests.test_client import server, picture, encoded, events, final
+from plugins.akane_image_generation.tests.test_client import (
+    server,
+    picture,
+    encoded,
+    events,
+    final,
+)
 
 
 IMAGE_DEPENDENCY_WHEELHOUSE = wheelhouse_for_plugins("akane_image_generation")
@@ -162,6 +168,46 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(runner.close, timeout=10)
                 await harness.close()
 
+    async def test_installed_delivery_intent_releases_only_success_model_consumer(self):
+        replies = [{}, {}, {"status": 401}]
+        with tempfile.TemporaryDirectory() as temporary, server(*replies) as (url, calls, *_):
+            root = Path(temporary)
+            async def resolve(name, *, invocation):
+                return PluginConnectionResult(True, "configured", base_url=url, api_key="fixture-private",
+                    model="fixture", options={"allow_loopback_http": True, "transient_retry_count": 0})
+            harness = await ImageHarness(root, SimpleNamespace(resolve=resolve),
+                dependency_wheelhouse=IMAGE_DEPENDENCY_WHEELHOUSE).start()
+            try:
+                await harness.install()
+                self.assertTrue(harness.approve_test_profile()["ok"])
+                sent = await harness.invoke(prompt="deliver", send_to_user=True, size="1024x1024")
+                self.assertFalse(sent.capability_result.is_error, sent)
+                self.assertFalse(sent.followup.requires_model)
+                self.assertEqual(sent.followup.mode, "none")
+                self.assertIn("provider_output_dimensions_changed", str(sent.capability_result.content))
+                ready = [e for e in sent.stream_events if e["type"] == "generated_file_ready"]
+                self.assertEqual(len(ready), 1)
+                self.assertTrue(ready[0]["send_to_user"])
+                handle = ready[0]["generated_file"]["generated_handle"]
+                self.assertEqual(Path(harness.resolve(handle)["absolute_path"]).read_bytes(), picture())
+                registered = await harness.invoke(prompt="register only", send_to_user=False)
+                self.assertFalse(registered.capability_result.is_error, registered)
+                self.assertTrue(registered.followup.requires_model)
+                registered_files = [e for e in registered.stream_events if e["type"] == "generated_file_ready"]
+                self.assertEqual(len(registered_files), 1)
+                self.assertFalse(registered_files[0]["send_to_user"])
+                failed = await harness.invoke(prompt="denied", send_to_user=True)
+                self.assertTrue(failed.capability_result.is_error)
+                self.assertTrue(failed.followup.requires_model)
+                self.assertFalse(any(e.get("type") == "generated_file_ready" for e in failed.stream_events))
+                files = harness.files.store.list_generated_files(profile_user_id="owner", session_id="session", limit=100)
+                self.assertEqual(len(files), 2, "Forwarding must not register dependency output twice")
+                self.assertEqual(len(calls), 3)
+                self.assertNotIn("fixture-private", str(sent))
+                self.assertFalse(list((root / "workers").glob("**/outbox/**/*.*")))
+            finally:
+                await harness.close()
+
     def snapshot(self, harness, installed):
         snapshots = []
         for mode in ("desktop_pet", "qq_text"):
@@ -169,15 +215,7 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
             handlers = harness.engine._resolve_tool_handlers(
                 client_context=client, profile_user_id="owner", session_id="session"
             )
-            prompt = AkaneMemoryEngine._build_tool_prompt_context(
-                harness.engine,
-                allow_tool_call=True,
-                client_context=client,
-                profile_user_id="owner",
-                session_id="session",
-            )
             self.assertEqual(CAPABILITY_ID in handlers, installed)
-            self.assertEqual(CAPABILITY_ID in prompt, installed)
             snapshots.append(json.dumps(build_openai_native_tool_specs(handlers), sort_keys=True))
         return snapshots
 
@@ -204,11 +242,18 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_installed_generation_edits_settings_and_lifecycle(self):
         blue, red = picture(), picture("red")
+        animation = io.BytesIO()
+        Image.new("RGB", (8, 8), "red").save(animation, format="GIF", save_all=True,
+            append_images=[Image.new("RGB", (8, 8), "blue")], duration=200, loop=0)
+        gif = animation.getvalue()
         replies = [
             {"body": events(final(blue, 0), final(red, 1)), "mime": "text/event-stream"},
-            {"body": {"data": [{"b64_json": encoded(red)}]}},
+            # CPA can label the edit's ordinary JSON result as SSE. Verify the
+            # installed worker still materializes the image from that response.
+            {"body": {"data": [{"b64_json": encoded(red)}]}, "mime": "text/event-stream"},
             {"body": {"data": [{"b64_json": encoded(picture(fmt="JPEG"))}]}},
             {"body": {"data": [{"b64_json": encoded(picture(fmt="WEBP"))}]}},
+            {"body": {"data": [{"b64_json": encoded(gif)}]}},
             {"status": 401},
             {},
         ]
@@ -228,8 +273,10 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
             async def resolve(name, *, invocation):
                 resolution_calls.append(name)
                 result = await original.resolve(name, invocation=invocation)
+                if result.ok:
+                    self.assertIs(result.options.get("allow_loopback_http"), True)
                 return (
-                    replace(result, options={**result.options, "allow_loopback_http": True, "transient_retry_count": 0})
+                    replace(result, options={**result.options, "transient_retry_count": 0})
                     if result.ok
                     else result
                 )
@@ -251,8 +298,9 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
                 stable = self.snapshot(harness, True)
                 handler = harness.handlers()[CAPABILITY_ID]
                 self.assertEqual(handler.background_job_policy(), ("agent", "timeline"))
-                self.assertEqual(
-                    handler.build_prompt_instruction(), render_legacy_json_tool_instruction(handler.tool_spec(), argument_envelope=True)
+                self.assertIn(
+                    handler.tool_type,
+                    json.dumps(build_openai_native_tool_specs({handler.tool_type: handler}), ensure_ascii=False),
                 )
                 self.assertEqual(harness.runtime.stable_system_prompt_blocks(), ())
                 outputs = self.images(harness, await harness.invoke(prompt="mugs", n=2), 2)
@@ -262,7 +310,7 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
                         attachment_service=harness.attachments, generated_file_service=harness.files
                     )
                 ).execute(
-                    call={"type": "load_material", "targets": [outputs[0][0]]},
+                    call={"type": "load_images", "targets": [outputs[0][0]]},
                     context=ToolExecutionContext("owner", "session", 1, {}),
                 )
                 self.assertEqual(len(material.model_image_inputs), 1)
@@ -273,6 +321,8 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
                     harness, await harness.invoke(prompt="red mug", reference_images=[outputs[0][0]]), 1
                 )
                 self.assertEqual(edited[0][1], red)
+                self.assertEqual(len(calls), 2, "Editing must not replay the image request")
+                self.assertEqual(calls[-1][0], "/v1/images/edits")
                 self.assertEqual(Path(harness.resolve(outputs[0][0])["absolute_path"]).read_bytes(), blue)
                 (root / "attachments").mkdir(exist_ok=True)
                 source, mask = root / "attachments/source.png", root / "attachments/mask.png"
@@ -297,16 +347,32 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
                 self.images(harness, await harness.invoke(prompt="new webp", output_format="webp"), 1)
                 self.assertEqual(calls[-1][1]["Authorization"], "Bearer rotated-fixture-key")
                 self.assertEqual(self.snapshot(harness, True), stable)
+                animated = self.images(harness, await harness.invoke(prompt="animated fixture",
+                    output_format="gif", frame_count=2, frame_duration_ms=200), 1)
+                self.assertEqual(animated[0][1], gif)
+                with Image.open(io.BytesIO(animated[0][1])) as decoded:
+                    self.assertEqual(decoded.n_frames, 2)
+                    self.assertEqual(decoded.format, "GIF")
+                    decoded.seek(1)
+                    self.assertEqual(decoded.info["duration"], 200)
+                self.assertFalse(json.loads(calls[-1][2])["stream"])
                 count = len(calls)
-                for context in (
-                    InvocationContext("other", "session", "desktop"),
-                    InvocationContext("owner", "other", "desktop"),
+                for profile, session in (
+                    ("other", "session"),
+                    ("owner", "other"),
                 ):
-                    result = await harness.service.invoke_capability(
-                        CAPABILITY_ID, {"prompt": "x", "reference_images": [source_id]}, context=context
+                    # Use the same authenticated tool bridge as ordinary calls;
+                    # a bare CapCore context has no host actor for the nested
+                    # service and correctly stops at approval before resources.
+                    result = await asyncio.to_thread(
+                        handler.execute,
+                        call=handler.normalize_call({"type": CAPABILITY_ID,
+                            "prompt": "x", "reference_images": [source_id]}),
+                        context=ToolExecutionContext(profile, session, 1, {}, client_mode="desktop_pet",
+                            request_context={"actor_profile_user_id": profile}),
                     )
-                    self.assertTrue(result.is_error)
-                    self.assertEqual(result.reason, "image_resource_unavailable")
+                    self.assertEqual(result.state_updates["adapter_capability_reason"], "image_resource_unavailable")
+                    self.assertNotIn("generated_file_ready", str(result.stream_events))
                 for args in (
                     {"reference_images": ["gen_9999"]},
                     {"mask_image": source_id, "reference_images": [source_id]},
@@ -334,7 +400,7 @@ class ImageInstallationTests(unittest.IsolatedAsyncioTestCase):
                 codec = bad_source / "src/akane_image_generation/types.py"
                 codec.write_text(
                     codec.read_text(encoding="utf-8").replace(
-                        'for fmt in ("PNG", "JPEG", "WEBP"):', 'for fmt in ("NOT_A_CODEC",):'
+                        'for fmt in ("PNG", "JPEG", "WEBP", "GIF"):', 'for fmt in ("NOT_A_CODEC",):'
                     ),
                     encoding="utf-8",
                 )

@@ -12,8 +12,10 @@ from types import SimpleNamespace
 from tests.tts_scheduler_benchmark import measure
 from tests.tts_service_benchmark import stats, wav_bytes
 from tests.tts_plugin_harness import ThreadedTTSHarness
-from companion_v01.local_capability_config import save_provider_config, save_voice_profile_config, save_capability_approval_mode
-from companion_v01.tts_provider_runtime import ResolvedTTSClient
+from companion_v01.capabilities.configuration.providers import save_provider_config
+from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.voice.tts.providers import ResolvedTTSClient
 
 
 class ObservedProvider:

@@ -11,16 +11,17 @@ from typing import Any
 
 import pytest
 
-from companion_v01.client_protocol import (
+from companion_v01.channels.protocol import (
     ClientCapability,
     ClientMode,
     ClientProtocolContext,
     normalize_client_capabilities,
     default_capabilities_for_mode,
 )
-from companion_v01.final_output_engine import normalize_activity_action, normalize_final_output
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.prompt_profiles import PromptProfileRegistry
+from companion_v01.replies.fields import normalize_activity_action
+from companion_v01.replies.normalization import normalize_reply_output
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.prompts.profiles import PromptProfileRegistry
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +259,7 @@ class TestLayer3NormalizeFinalOutput:
         return FakeEngine_qq()
 
     def test_minimal_desktop_reply_receives_host_defaults(self, engine_desktop):
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_desktop,
             result={"emotion": "normal", "speech": "我在哦。"},
             visual_defaults=_VISUAL_DEFAULTS,
@@ -284,7 +285,7 @@ class TestLayer3NormalizeFinalOutput:
         }
 
     def test_minimal_scene_reply_receives_host_defaults(self, engine_static):
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_static,
             result={"emotion": "normal", "speech": "欢迎回来。"},
             visual_defaults=_VISUAL_DEFAULTS,
@@ -308,7 +309,7 @@ class TestLayer3NormalizeFinalOutput:
 
     def test_desktop_pet_discards_model_activity(self, engine_desktop):
         """Layer 3A: LLM 输出 activity → desktop_pet 模式下保留。"""
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_desktop,
             result=_LLM_RESULT_WITH_ACTIVITY,
             visual_defaults=_VISUAL_DEFAULTS,
@@ -324,7 +325,7 @@ class TestLayer3NormalizeFinalOutput:
     def test_non_desktop_strips_activity(self, engine_static, engine_qq):
         """Layer 3B: web/QQ 模式下删除 activity。"""
         for label, eng in [("scene_static", engine_static), ("qq_text", engine_qq)]:
-            result = normalize_final_output(
+            result = normalize_reply_output(
                 eng,
                 result=_LLM_RESULT_WITH_ACTIVITY,
                 visual_defaults=_VISUAL_DEFAULTS,
@@ -339,7 +340,7 @@ class TestLayer3NormalizeFinalOutput:
 
     def test_missing_activity_does_not_infer_play_from_user_text(self, engine_desktop):
         """缺少显式 activity 时，用户文字不能自动变成设备动作。"""
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_desktop,
             result=_LLM_RESULT_NO_ACTIVITY,
             visual_defaults=_VISUAL_DEFAULTS,
@@ -354,7 +355,7 @@ class TestLayer3NormalizeFinalOutput:
 
     def test_missing_activity_stays_missing_for_non_media_text(self, engine_desktop):
         """普通文字也不应产生 activity。"""
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_desktop,
             result=_LLM_RESULT_NO_ACTIVITY,
             visual_defaults=_VISUAL_DEFAULTS,
@@ -369,7 +370,7 @@ class TestLayer3NormalizeFinalOutput:
 
     def test_negated_music_request_stays_without_activity(self, engine_desktop):
         """否定句保持无动作。"""
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_desktop,
             result=_LLM_RESULT_NO_ACTIVITY,
             visual_defaults=_VISUAL_DEFAULTS,
@@ -384,7 +385,7 @@ class TestLayer3NormalizeFinalOutput:
 
     def test_music_keyword_does_not_infer_pause(self, engine_desktop):
         """“停一下”不能绕过显式动作协议。"""
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_desktop,
             result=_LLM_RESULT_NO_ACTIVITY,
             visual_defaults=_VISUAL_DEFAULTS,
@@ -408,7 +409,7 @@ class TestLayer3NormalizeFinalOutput:
                 capabilities=("speech_segments", "tts"),  # no audio_playback
             ),
         })()
-        result = normalize_final_output(
+        result = normalize_reply_output(
             eng,
             result=_LLM_RESULT_WITH_ACTIVITY,
             visual_defaults=_VISUAL_DEFAULTS,
@@ -431,7 +432,7 @@ class TestLayer4Serialization:
 
     def test_final_json_serialization_discards_activity(self, engine_desktop):
         """模拟 engine.py process_turn_stream 最终 yield 前的 payload。"""
-        result = normalize_final_output(
+        result = normalize_reply_output(
             engine_desktop,
             result=_LLM_RESULT_WITH_ACTIVITY,
             visual_defaults=_VISUAL_DEFAULTS,
@@ -459,7 +460,7 @@ class TestLayer4Serialization:
 
     def test_desktop_pet_output_adapter_preserves_activity(self):
         """DesktopPetOutputAdapter 不应移 activity。"""
-        from companion_v01.output_adapters import DesktopPetOutputAdapter
+        from companion_v01.replies.client_projection import DesktopPetOutputAdapter
         adapter = DesktopPetOutputAdapter()
         ctx = ClientProtocolContext(
             requested_mode=ClientMode.DESKTOP_PET,
@@ -473,7 +474,7 @@ class TestLayer4Serialization:
 
     def test_scene_static_output_adapter_strips_activity(self):
         """SCENE_STATIC output adapter 也会 pop activity。"""
-        from companion_v01.output_adapters import OutputAdapterRegistry
+        from companion_v01.replies.client_projection import OutputAdapterRegistry
         registry = OutputAdapterRegistry()
         ctx = ClientProtocolContext(
             requested_mode=ClientMode.SCENE_STATIC,

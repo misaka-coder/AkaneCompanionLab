@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import vm, { petRuntimeSource, petFunctionSource, petFunctions, petListenerSource } from "./pet-production-functions.mjs";
 import { ScreenObservationBuffer, packScreenObservation, normalizeScreenObservationSettings, SCREEN_OBSERVATION_COMMANDS, proactiveWakeDelay, ScreenObservationPreparation, observationConfigurationIssue } from "../src/screen-observation.js";
-import { createControlCenterViewModel, isObservedActionConfirmation } from "../src/control-center-v2/view-model.js";
-import { renderPerception } from "../src/control-center-v2/components/perception.js";
 import { SpeechStageReplay } from "../src/speech-delivery.js";
 
 const config = normalizeScreenObservationSettings({});
@@ -39,41 +37,18 @@ assert.equal((await packScreenObservation(samples, { ...config, screenVisionPack
 assert.equal((await packScreenObservation([], config)).length, 0);
 await assert.rejects(packScreenObservation(samples, config, { loadImage: async () => { throw Error("decode failed"); } }), /decode failed/);
 
-for (const [id, { command, field }] of Object.entries(SCREEN_OBSERVATION_COMMANDS)) {
-  const value = field?.endsWith("Enabled") ? true : field === "screenVisionPacking" ? "frames" : 4;
-  const after = { state: { [field]: value }, active: { screenVisionBufferRevision: 2 }, settingsCommandResult: { command, operationId: "op-1", ok: true, status: "succeeded" } };
-  assert.equal(isObservedActionConfirmation(id, {}, after, { value, operationId: "op-1" }), true);
-  assert.equal(isObservedActionConfirmation(id, {}, after, { value, operationId: "old-op" }), false);
-  assert.equal(isObservedActionConfirmation(id, {}, { ...after, settingsCommandResult: {} }, { value, operationId: "op-1" }), false);
-}
-const offline = { viewModel: createControlCenterViewModel({}), actionStates: {} };
-assert.match(renderPerception(offline), /等待桌宠实时连接/);
-assert.match(renderPerception(offline), /disabled/);
-
-const { perceptionRenderScope, renderDecision } = await import("../src/control-center-v2/app/render-policy.js");
-const editState = { activePage: "system", viewModel: { shell: { connected: true, instanceLabel: "test" }, bots: { activeId: "bot-1" }, character: { packId: "alice" }, chat: { sessionId: "session-1" }, perception: { available: true } } };
-const previousRender = { page: "system", scope: perceptionRenderScope(editState) };
-const openSelect = { matches: selector => selector.includes("[data-perception-choice]") };
-assert.equal(renderDecision(editState, previousRender, openSelect, false), "defer");
-assert.equal(renderDecision({ ...editState, viewModel: { ...editState.viewModel, character: { packId: "bob" } } }, previousRender, openSelect, false), "render");
-assert.equal(renderDecision({ ...editState, viewModel: { ...editState.viewModel, shell: { connected: false } } }, previousRender, openSelect, false), "render");
-
 // Run production stream/render functions, replacing only UI effects with spies.
 const source = petRuntimeSource();
-const commands = { proactiveWakeRunning: true, sending: true, lastSettingsCommandResult: null,
+const commands = { proactiveWakeRunning: true, sending: true, isTauriRuntime: false,
   pendingAttachments: { importing: () => false },
   scheduleSettingsSnapshot() {}, messages: [], sendMessage: (text) => commands.messages.push(text),
   interruptReply: () => { commands.proactiveWakeRunning = false; commands.sending = false; } };
 vm.createContext(commands);
 vm.runInContext(petFunctionSource("handleSettingsCommand"), commands);
-await commands.handleSettingsCommand({ command: "sendChatMessage", value: "先回答我", operationId: "user-1" });
-assert.equal(commands.lastSettingsCommandResult.status, "accepted");
+const result = await commands.handleSettingsCommand({ command: "sendChatMessage", value: "先回答我", operationId: "user-1" });
+assert.equal(result.status, "accepted");
 assert.equal(commands.proactiveWakeRunning, false);
 assert.deepEqual(commands.messages, ["先回答我"]);
-const observingVm = createControlCenterViewModel({ sourceKind: "backend", controlCenterV2: { liveSnapshotStatus: "connected" } },
-  { state: { instanceId: "test" }, active: { sending: true, proactiveWakeRunning: true } });
-assert.equal(observingVm.actions["chat.send"].available, true);
-assert.equal(observingVm.activity.phase, "observing");
 const streamFunction = petFunctionSource("processThinkStream");
 const effects = [];
 const context = {

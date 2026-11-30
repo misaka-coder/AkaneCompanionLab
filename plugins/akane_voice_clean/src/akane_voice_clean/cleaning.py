@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 
-from companion_v01.plugin_subprocess import PluginProcessRunner
+from akane_plugin.processes import PluginProcessRunner
 
 
 FORMATS = {"wav": ("pcm_s16le", "audio/wav"), "flac": ("flac", "audio/flac"), "mp3": ("libmp3lame", "audio/mpeg")}

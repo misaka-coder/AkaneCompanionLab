@@ -7,7 +7,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from companion_v01.local_media_executor import LocalMediaExecutorClient
+from companion_v01.capabilities.adapters.media import LocalMediaExecutorClient
 from plugins.akane_cover_song.src.akane_cover_song import RemoteRvcClient, RemoteRvcProvider
 
 

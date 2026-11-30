@@ -13,13 +13,9 @@ import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from companion_v01.plugin_installation import (
-    ManagedPluginArtifactStore,
-    PluginInstallationError,
-    StagedPluginArtifact,
-    _pip_failure,
-    _wheel_runtime_requirements,
-)
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.installation.contracts import PluginInstallationError, StagedPluginArtifact
+from companion_v01.plugins.installation.dependencies import _pip_failure, _wheel_runtime_requirements
 
 
 PLUGIN_ID = "example.artifact"
@@ -436,7 +432,7 @@ class PluginArtifactBoundaryTests(unittest.TestCase):
 
 class PluginArtifactManagementBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_committed_stage_cleanup_warning_reaches_the_real_management_result(self):
-        from companion_v01.extension_management import ExtensionManagementService
+        from companion_v01.plugins.management.service import ExtensionManagementService
 
         runtime = Mock()
         runtime.selections = ()

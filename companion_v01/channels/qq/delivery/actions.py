@@ -18,7 +18,7 @@ from companion_v01.channels.qq.onebot.model_actions import (
     resolve_model_onebot_message_selector,
     resolve_model_onebot_params,
 )
-from companion_v01.plugin_api import (
+from akane_plugin import (
     AFTER_DELIVERY_HOOK,
     BEFORE_OUTBOUND_PLAN_HOOK,
     PluginDeliverySnapshot,
@@ -99,6 +99,11 @@ class QQOutboundRuntime:
                 }
             recent_message_id = self._recent_bot_message_id(context, position=position)
         replied_message_id = str((context.reply_reference or {}).get("message_id") or "").strip()
+        conversation_key = self._onebot_conversation_key(is_group=bool(context.is_group), target_id=context.target_id)
+        with self._recent_bot_message_lock:
+            verified_message_ids = tuple(self._recent_bot_message_ids.get(conversation_key) or ())
+        if replied_message_id:
+            verified_message_ids += (replied_message_id,)
         selected_params, selector_applied, selector_error = resolve_model_onebot_message_selector(
             clean_action,
             params,
@@ -132,6 +137,7 @@ class QQOutboundRuntime:
             source_message_id=str(context.source_message_id or ""),
             message_selector_applied=selector_applied,
             verified_forward_ids=context.verified_forward_ids,
+            verified_message_ids=verified_message_ids,
         )
         if not allowed:
             return {

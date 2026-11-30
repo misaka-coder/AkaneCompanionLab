@@ -12,9 +12,9 @@ import subprocess
 import unittest
 
 from akane_plugin import POKE_CONVERSATION_EVENT, PluginInvocationContext
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
 import { dirname, resolve, extname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BUBBLE_STYLE_LABELS } from "../src/bubble-themes.js";
 
 const { chromium } = await import(process.env.AKANE_PLAYWRIGHT_MODULE || "playwright");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -124,7 +125,7 @@ try {
       document.querySelector('#bubble').dataset.size = 'medium';
       document.querySelector('#bubble-text').textContent = '晚上好。今天想聊点什么？我在这里陪着你。';
     });
-    for (const style of ['soft', 'paper', 'clear', 'dark']) {
+    for (const style of Object.keys(BUBBLE_STYLE_LABELS)) {
       await page.evaluate((style) => { document.querySelector('.stage').dataset.bubbleStyle = style; }, style);
       await page.screenshot({ path: resolve(output, `${style}.png`), omitBackground: true });
     }
@@ -155,7 +156,7 @@ try {
   let previewCases = 0;
   for (const size of [{ width: 340, height: 560 }, { width: 600, height: 400 }, { width: 260, height: 800 }]) {
     await page.setViewportSize(size);
-    for (const style of ['soft', 'paper', 'clear', 'dark']) {
+    for (const style of Object.keys(BUBBLE_STYLE_LABELS)) {
       for (const text of ['晚上好呀。今天想聊些什么？', '这是一段较长的预览文字，边缘应当保持完整。'.repeat(12)]) {
         const layout = { window: size, portrait: { scale: 0.83, offset_x: 12, offset_y: -21 },
           bubble: { style, anchor_x: style === 'paper' ? 0 : 1, anchor_y: 0.98, max_width: 280 } };
@@ -163,6 +164,7 @@ try {
           document.querySelector('#bubble').dataset.size = text.length > 50 ? 'long' : 'short';
           document.querySelector('#bubble-text').textContent = text;
         }, { layout, text });
+        assert.equal(await page.locator('.stage').getAttribute('data-bubble-style'), style);
         await previewPage.evaluate(({ layout, text }) => { preview.setLayout(layout); preview.setText(text); }, { layout, text });
         for (const target of [page, previewPage]) {
           await target.waitForFunction(() => {

@@ -1,4 +1,4 @@
-"""Tests for companion_v01.plugin_notifications and PluginHost notification port integration."""
+"""Tests for companion_v01.plugins.host_services.notifications and PluginHost notification port integration."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from unittest.mock import MagicMock, patch
 
 from capcore import CapabilityDescriptor, CapabilityResult, HealthStatus
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_api import (
+from companion_v01.instances.profiles import PluginSelection
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     CAPABILITY_PROMPT_INVOKE_PERMISSION,
     NETWORK_READ_PERMISSION,
@@ -19,13 +19,10 @@ from companion_v01.plugin_api import (
     NotificationResult,
     PluginManifest,
 )
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_notifications import (
-    MAX_NOTIFICATION_TEXT_CHARS,
-    NullNotificationPort,
-    QQTextNotificationPort,
-)
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.channels.qq.delivery.plugin_notifications import MAX_NOTIFICATION_TEXT_CHARS, QQTextNotificationPort
+from companion_v01.plugins.host_services.notifications import NullNotificationPort
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +160,7 @@ def _make_gateway(*, raises: bool = False) -> MagicMock:
 def _intent(
     *,
     channel: str = "qq_text",
-    recipient_id: str = "group:100200300",
+    recipient_id: str = "group:900100010",
     text: str = "hello world",
     idempotency_key: str = "test-key-1",
 ) -> NotificationIntent:
@@ -232,13 +229,13 @@ class QQTextNotificationPortTests(unittest.IsolatedAsyncioTestCase):
         gw = _make_gateway()
         port = QQTextNotificationPort(gw)
         with patch(
-            "companion_v01.plugin_notifications._build_proactive_context",
+            "companion_v01.channels.qq.delivery.plugin_notifications._build_proactive_context",
             return_value=object(),
         ) as mock_build:
-            result = await port.send(_intent(recipient_id="group:100200300"))
+            result = await port.send(_intent(recipient_id="group:900100010"))
         self.assertTrue(result.ok)
         self.assertEqual(result.status, "delivered")
-        mock_build.assert_called_once_with("group", 100200300)
+        mock_build.assert_called_once_with("group", 900100010)
         gw.send_replies.assert_called_once()
 
     # Test 6: user:<id> routes correctly
@@ -246,7 +243,7 @@ class QQTextNotificationPortTests(unittest.IsolatedAsyncioTestCase):
         gw = _make_gateway()
         port = QQTextNotificationPort(gw)
         with patch(
-            "companion_v01.plugin_notifications._build_proactive_context",
+            "companion_v01.channels.qq.delivery.plugin_notifications._build_proactive_context",
             return_value=object(),
         ) as mock_build:
             result = await port.send(_intent(recipient_id="user:999888777"))
@@ -259,7 +256,7 @@ class QQTextNotificationPortTests(unittest.IsolatedAsyncioTestCase):
     async def test_gateway_exception_returns_error(self) -> None:
         port = QQTextNotificationPort(_make_gateway(raises=True))
         with patch(
-            "companion_v01.plugin_notifications._build_proactive_context",
+            "companion_v01.channels.qq.delivery.plugin_notifications._build_proactive_context",
             return_value=object(),
         ):
             result = await port.send(_intent())
@@ -273,7 +270,7 @@ class QQTextNotificationPortTests(unittest.IsolatedAsyncioTestCase):
         port = QQTextNotificationPort(gw)
         long_text = "a" * (MAX_NOTIFICATION_TEXT_CHARS + 500)
         with patch(
-            "companion_v01.plugin_notifications._build_proactive_context",
+            "companion_v01.channels.qq.delivery.plugin_notifications._build_proactive_context",
             return_value=object(),
         ):
             result = await port.send(_intent(text=long_text))

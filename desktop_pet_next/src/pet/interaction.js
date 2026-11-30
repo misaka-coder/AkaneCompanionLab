@@ -1,5 +1,6 @@
 import { LOCAL_CLICK_DELAY_MS } from './constants.js';
 import { getProfileLocalClickLines, getProfileDefaultEmotion } from './profile.js';
+import { detectPortraitTouchZone, pickZoneInteraction } from '../pet-expression.js';
 
 /** Owns interaction behavior and its temporary runtime state. */
 export function createInteractionController({
@@ -28,15 +29,16 @@ export function createInteractionController({
 
   let clickTimer = 0;
 
-  function scheduleLocalClick() {
+  function scheduleLocalClick(event = null) {
     const bubbleBusy = els.bubble.classList.contains("visible") && !canLocalInteractionReplaceBubble();
     if (chatPort.sending || ttsPort.ttsActive || ttsPort.ttsQueue.length > 0 || bubbleBusy || !els.chatForm.hidden || !els.menu.hidden) {
       return;
     }
+    const zone = detectPortraitTouchZone(event, els.petImage);
     cancelLocalClick();
     clickTimer = lifecycle.setTimeout(() => {
       clickTimer = 0;
-      showLocalInteraction();
+      showLocalInteraction({ zone });
     }, LOCAL_CLICK_DELAY_MS);
   }
 
@@ -50,14 +52,17 @@ export function createInteractionController({
     return localInteractionActive || (!chatPort.sending && !ttsPort.ttsActive && ttsPort.ttsQueue.length === 0 && !bubblePort.replyDisplayActive);
   }
 
-  function showLocalInteraction() {
+  function showLocalInteraction({ zone = "body" } = {}) {
     if (chatPort.sending || !els.chatForm.hidden) return;
     cancelEmotionPreview({ restore: true });
-    const item = pickLocalClickLine();
+    const picked = pickLocalClickLine(zone);
+    const item = picked.item;
+    if (!item) return;
     const token = ++localInteractionToken;
     lifecycle.clearTimeout(localInteractionTimer);
     localInteractionActive = true;
-    bubblePort.setPetMotion("click", { durationMs: 680 });
+    const isHeadpat = picked.motion === "headpat";
+    bubblePort.setPetMotion(picked.motion, { durationMs: isHeadpat ? 780 : 680 });
     characterPort.setPetEmotion(item.emotion, { persist: false });
     bubblePort.showBubbleText(item.text, { transient: true, durationMs: 2600, local: true });
     localInteractionTimer = lifecycle.setTimeout(() => {
@@ -74,18 +79,11 @@ export function createInteractionController({
     lifecycle.clearTimeout(localInteractionTimer);
   }
 
-  function pickLocalClickLine() {
+  function pickLocalClickLine(zone = "body") {
     const lines = getProfileLocalClickLines();
-    if (lines.length <= 1) {
-      lastLocalClickIndex = 0;
-      return lines[0];
-    }
-    let index = Math.floor(Math.random() * lines.length);
-    if (index === lastLocalClickIndex) {
-      index = (index + 1 + Math.floor(Math.random() * (lines.length - 1))) % lines.length;
-    }
-    lastLocalClickIndex = index;
-    return lines[index];
+    const picked = pickZoneInteraction(lines, { zone, lastIndex: lastLocalClickIndex });
+    lastLocalClickIndex = picked.index;
+    return picked;
   }
 
   function previewEmotion(emotion) {

@@ -1,24 +1,14 @@
+"""Attachment ledger, private sources, handles and row conversion."""
 from __future__ import annotations
 
-from ..owner_private_session import private_asset_scope
-
 import json
-import logging
-import re
 import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from ..conversation.private.scope import private_asset_scope
+from .json_utils import safe_json_loads
 
 
 class AttachmentStoreMixin:
@@ -145,8 +135,6 @@ class AttachmentStoreMixin:
                     raise RuntimeError("attachment handle allocation failed after retries")
         return self._row_to_attachment_inbox_item(payload)
 
-
-
     @private_asset_scope
     def set_attachment_private_source(
         self,
@@ -201,8 +189,6 @@ class AttachmentStoreMixin:
             now=effective_ts,
         )
 
-
-
     @private_asset_scope
     def get_attachment_private_source(
         self,
@@ -231,7 +217,7 @@ class AttachmentStoreMixin:
             return None
         raw = dict(row)
         expires_at = int(raw.get("expires_at", 0) or 0)
-        locator = self._safe_json_loads(raw.get("locator_json"), fallback={})
+        locator = safe_json_loads(raw.get("locator_json"), fallback={})
         if not isinstance(locator, dict):
             locator = {}
         if expires_at > 0 and effective_ts >= expires_at:
@@ -261,8 +247,6 @@ class AttachmentStoreMixin:
             "last_attempt_reason": str(raw.get("last_attempt_reason") or ""),
         }
 
-
-
     @private_asset_scope
     def get_attachment_private_source_status(
         self,
@@ -291,8 +275,6 @@ class AttachmentStoreMixin:
             "last_attempt_status": str(source.get("last_attempt_status") or ""),
             "last_attempt_reason": str(source.get("last_attempt_reason") or ""),
         }
-
-
 
     @private_asset_scope
     def mark_attachment_private_source_attempt(
@@ -342,8 +324,6 @@ class AttachmentStoreMixin:
             now=effective_ts,
         )
 
-
-
     def _next_attachment_sequence_no(
         self,
         *,
@@ -363,13 +343,9 @@ class AttachmentStoreMixin:
         ).fetchone()
         return int(row["max_seq"] or 0) + 1 if row else 1
 
-
-
     def _is_attachment_handle_conflict(self, exc: sqlite3.IntegrityError) -> bool:
         message = str(exc or "").lower()
         return "attachment_inbox_items.profile_user_id" in message and "attachment_handle" in message
-
-
 
     @private_asset_scope
     def update_attachment_inbox_item(
@@ -393,6 +369,11 @@ class AttachmentStoreMixin:
         expires_at: int | None = None,
         updated_at: int | None = None,
     ) -> dict[str, Any] | None:
+        """Update an active item; cleared identities cannot be revived or edited.
+
+        The state predicate belongs in the write, not a preflight read: cleanup
+        may commit while an asynchronous producer is still working.
+        """
         normalized_id = str(attachment_id or "").strip()
         if not normalized_id:
             return None
@@ -407,6 +388,8 @@ class AttachmentStoreMixin:
         if status is not None:
             fields.append("status = ?")
             params.append(self._normalize_attachment_status(status))
+            if self._normalize_attachment_status(status) == "cleared" and focus_rank is None:
+                fields.append("focus_rank = 0")
         if summary_title is not None:
             fields.append("summary_title = ?")
             params.append(str(summary_title or "").strip())
@@ -445,24 +428,17 @@ class AttachmentStoreMixin:
         params.extend([str(profile_user_id), str(session_id), normalized_id])
 
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM attachment_inbox_items
-                WHERE profile_user_id = ? AND session_id = ? AND attachment_id = ?
-                LIMIT 1
-                """,
-                (str(profile_user_id), str(session_id), normalized_id),
-            ).fetchone()
-            if row is None:
-                return None
-            conn.execute(
+            result = conn.execute(
                 f"""
                 UPDATE attachment_inbox_items
                 SET {", ".join(fields)}
                 WHERE profile_user_id = ? AND session_id = ? AND attachment_id = ?
+                  AND status != 'cleared'
                 """,
                 tuple(params),
             )
+            if result.rowcount == 0:
+                return None
             updated = conn.execute(
                 """
                 SELECT * FROM attachment_inbox_items
@@ -472,8 +448,6 @@ class AttachmentStoreMixin:
                 (str(profile_user_id), str(session_id), normalized_id),
             ).fetchone()
         return self._row_to_attachment_inbox_item(dict(updated)) if updated else None
-
-
 
     @private_asset_scope
     def mark_attachment_inbox_item_ready(
@@ -498,12 +472,13 @@ class AttachmentStoreMixin:
         threshold = effective_ts - max(0, int(focus_batch_seconds or 0))
         with self._attachment_inbox_write_lock:
             with self._connect() as conn:
-                conn.execute(
+                result = conn.execute(
                     """
                     UPDATE attachment_inbox_items
                     SET status = 'ready', summary_title = ?, short_hint = ?,
                         detail_json = ?, error_message = '', updated_at = ?
                     WHERE profile_user_id = ? AND session_id = ? AND attachment_id = ?
+                      AND status != 'cleared'
                     """,
                     (
                         str(summary_title or "").strip(),
@@ -515,6 +490,8 @@ class AttachmentStoreMixin:
                         normalized_id,
                     ),
                 )
+                if result.rowcount == 0:
+                    return None
                 candidates = conn.execute(
                     """
                     SELECT attachment_id
@@ -576,8 +553,6 @@ class AttachmentStoreMixin:
                 ).fetchone()
         return self._row_to_attachment_inbox_item(dict(updated)) if updated else None
 
-
-
     @private_asset_scope
     def get_attachment_inbox_item(
         self,
@@ -599,8 +574,6 @@ class AttachmentStoreMixin:
                 (str(profile_user_id), str(session_id), normalized_id),
             ).fetchone()
         return self._row_to_attachment_inbox_item(dict(row)) if row else None
-
-
 
     @private_asset_scope
     def get_attachment_inbox_item_by_storage_relpath(
@@ -630,8 +603,6 @@ class AttachmentStoreMixin:
         with self._connect() as conn:
             row = conn.execute("\n".join(query), tuple(params)).fetchone()
         return self._row_to_attachment_inbox_item(dict(row)) if row else None
-
-
 
     @private_asset_scope
     def list_attachment_inbox_items(
@@ -675,8 +646,6 @@ class AttachmentStoreMixin:
             rows = conn.execute("\n".join(query), tuple(params)).fetchall()
         return [self._row_to_attachment_inbox_item(dict(row)) for row in rows]
 
-
-
     @private_asset_scope
     def find_attachment_inbox_item(
         self,
@@ -702,8 +671,6 @@ class AttachmentStoreMixin:
         if len(top_matches) > 1 and best_rank >= 2:
             return None
         return {key: value for key, value in matches[0].items() if key != "_match_rank"}
-
-
 
     @private_asset_scope
     def find_attachment_inbox_item_matches(
@@ -814,7 +781,38 @@ class AttachmentStoreMixin:
             output.append(item)
         return output
 
-
+    def clear_stale_qq_media_cache(
+        self, *, unused_before: int, timestamp: int, limit: int = 2000,
+    ) -> list[dict[str, Any]]:
+        """Claim inactive group media atomically before removing managed bytes."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT * FROM attachment_inbox_items
+                WHERE source = 'qq' AND kind IN ('image', 'audio')
+                  AND status IN ('ready', 'failed') AND focus_rank = 0
+                  AND storage_relpath != '' AND storage_relpath NOT LIKE 'workspace:%'
+                  AND CAST(COALESCE(json_extract(detail_json, '$.qq_group_id'), '') AS TEXT) NOT IN ('', '0')
+                  AND MAX(created_at, last_used_at) < ?
+                ORDER BY MAX(created_at, last_used_at), attachment_id
+                LIMIT ?
+                """,
+                (int(unused_before), max(1, int(limit))),
+            ).fetchall()
+            items = [self._row_to_attachment_inbox_item(dict(row)) for row in rows]
+            for item in items:
+                key = (item["profile_user_id"], item["session_id"], item["attachment_id"])
+                conn.execute(
+                    "UPDATE attachment_inbox_items SET status = 'cleared', updated_at = ? "
+                    "WHERE profile_user_id = ? AND session_id = ? AND attachment_id = ?",
+                    (int(timestamp), *key),
+                )
+                conn.execute(
+                    "DELETE FROM attachment_inbox_private_sources "
+                    "WHERE profile_user_id = ? AND session_id = ? AND attachment_id = ?", key,
+                )
+            return [dict(item, status="cleared", updated_at=int(timestamp)) for item in items]
 
     @private_asset_scope
     def clear_attachment_inbox_items(
@@ -879,8 +877,6 @@ class AttachmentStoreMixin:
             )
         return [dict(item, status="cleared", updated_at=effective_ts) for item in targets if item]
 
-
-
     @private_asset_scope
     def sync_attachment_workspace_focus(
         self,
@@ -939,140 +935,111 @@ class AttachmentStoreMixin:
             ).fetchall()
         return [self._row_to_attachment_inbox_item(dict(row)) for row in rows]
 
+    def _row_to_attachment_inbox_item(self, row: dict[str, Any]) -> dict[str, Any]:
+        detail = safe_json_loads(row.get("detail_json"), fallback={})
+        if not isinstance(detail, dict):
+            detail = {}
+        return {
+            "attachment_id": str(row.get("attachment_id") or ""),
+            "profile_user_id": str(row.get("profile_user_id") or ""),
+            "session_id": str(row.get("session_id") or ""),
+            "source": str(row.get("source") or ""),
+            "kind": self._normalize_attachment_kind(row.get("kind")),
+            "attachment_handle": str(row.get("attachment_handle") or ""),
+            "sequence_no": int(row.get("sequence_no", 0) or 0),
+            "status": self._normalize_attachment_status(row.get("status")),
+            "origin_name": str(row.get("origin_name") or ""),
+            "mime_type": str(row.get("mime_type") or ""),
+            "file_ext": str(row.get("file_ext") or ""),
+            "file_size": int(row.get("file_size", 0) or 0),
+            "storage_relpath": str(row.get("storage_relpath") or ""),
+            "source_event_id": str(row.get("source_event_id") or ""),
+            "source_message_id": str(row.get("source_message_id") or ""),
+            "summary_title": str(row.get("summary_title") or ""),
+            "short_hint": str(row.get("short_hint") or ""),
+            "detail": detail,
+            "error_message": str(row.get("error_message") or ""),
+            "created_at": int(row.get("created_at", 0) or 0),
+            "updated_at": int(row.get("updated_at", row.get("created_at", 0)) or 0),
+            "last_used_at": int(row.get("last_used_at", 0) or 0),
+            "focus_rank": int(row.get("focus_rank", 0) or 0),
+            "expires_at": int(row.get("expires_at", 0) or 0),
+        }
 
+    def _normalize_attachment_status(self, value: Any) -> str:
+        normalized = str(value or "").strip().lower()
+        aliases = {
+            "pending": "pending_observation",
+            "processing": "pending_observation",
+            "observing": "pending_observation",
+            "done": "ready",
+            "ok": "ready",
+            "error": "failed",
+            "deleted": "cleared",
+            "removed": "cleared",
+        }
+        normalized = aliases.get(normalized, normalized)
+        if normalized in {"pending_observation", "ready", "failed", "cleared"}:
+            return normalized
+        return "pending_observation"
 
-    @private_asset_scope
-    def list_workspace_file_states(
+    def _normalize_attachment_kind(self, value: Any) -> str:
+        normalized = str(value or "").strip().lower()
+        aliases = {
+            "photo": "image",
+            "picture": "image",
+            "pic": "image",
+            "img": "image",
+            "file": "file",
+            "doc": "document",
+            "text": "document",
+            "txt": "document",
+            "pdf": "document",
+            "music": "audio",
+            "song": "audio",
+            "voice": "audio",
+            "any": "any",
+        }
+        normalized = aliases.get(normalized, normalized)
+        if normalized in {"any", "image", "file", "document", "audio"}:
+            return normalized
+        return "file"
+
+    def _attachment_handle_prefix(self, kind: Any) -> str:
+        normalized = self._normalize_attachment_kind(kind)
+        if normalized == "image":
+            return "img"
+        if normalized == "audio":
+            return "audio"
+        return "file"
+
+    def _sequence_no_from_attachment_handle(self, value: Any) -> int:
+        text = str(value or "").strip()
+        if "_" not in text:
+            return 0
+        try:
+            return int(text.rsplit("_", 1)[-1])
+        except ValueError:
+            return 0
+
+    def _normalize_attachment_status_list(
         self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        focused_only: bool = False,
-    ) -> list[dict[str, Any]]:
-        query = """
-            SELECT profile_user_id, session_id, workspace_uri, focus_rank,
-                   created_at, updated_at, last_used_at
-            FROM workspace_file_states
-            WHERE profile_user_id = ? AND session_id = ?
-        """
-        params: list[Any] = [str(profile_user_id), str(session_id)]
-        if focused_only:
-            query += " AND focus_rank > 0"
-        query += " ORDER BY CASE WHEN focus_rank > 0 THEN 0 ELSE 1 END, focus_rank ASC, updated_at DESC"
-        with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-        return [dict(row) for row in rows]
+        values: list[str] | tuple[str, ...] | set[str] | None,
+    ) -> list[str]:
+        normalized: list[str] = []
+        for value in values or []:
+            status = self._normalize_attachment_status(value)
+            if status not in normalized:
+                normalized.append(status)
+        return normalized
 
-
-
-    @private_asset_scope
-    def update_workspace_file_focus(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        workspace_uris: list[str],
-        action: str,
-        timestamp: int | None = None,
-    ) -> list[dict[str, Any]]:
-        normalized_action = str(action or "").strip().lower()
-        if normalized_action not in {"add", "set", "remove"}:
-            raise ValueError(f"unsupported workspace focus action: {normalized_action}")
-
-        normalized_uris: list[str] = []
-        for workspace_uri in workspace_uris or []:
-            normalized = str(workspace_uri or "").strip()
-            if normalized and normalized not in normalized_uris:
-                normalized_uris.append(normalized)
-
-        effective_ts = int(timestamp or time.time())
-        profile_id = str(profile_user_id)
-        session = str(session_id)
-        with self._workspace_file_write_lock:
-            with self._connect() as conn:
-                if normalized_action == "set":
-                    conn.execute(
-                        """
-                        UPDATE workspace_file_states
-                        SET focus_rank = 0, updated_at = ?
-                        WHERE profile_user_id = ? AND session_id = ? AND focus_rank > 0
-                        """,
-                        (effective_ts, profile_id, session),
-                    )
-
-                if normalized_action in {"add", "set"}:
-                    row = conn.execute(
-                        """
-                        SELECT COALESCE(MAX(focus_rank), 0) AS max_rank
-                        FROM workspace_file_states
-                        WHERE profile_user_id = ? AND session_id = ?
-                        """,
-                        (profile_id, session),
-                    ).fetchone()
-                    next_rank = int(row["max_rank"] or 0) + 1 if row else 1
-                    for workspace_uri in normalized_uris:
-                        existing = conn.execute(
-                            """
-                            SELECT focus_rank
-                            FROM workspace_file_states
-                            WHERE profile_user_id = ? AND session_id = ? AND workspace_uri = ?
-                            """,
-                            (profile_id, session, workspace_uri),
-                        ).fetchone()
-                        if normalized_action == "add" and existing and int(existing["focus_rank"] or 0) > 0:
-                            conn.execute(
-                                """
-                                UPDATE workspace_file_states
-                                SET last_used_at = ?, updated_at = ?
-                                WHERE profile_user_id = ? AND session_id = ? AND workspace_uri = ?
-                                """,
-                                (effective_ts, effective_ts, profile_id, session, workspace_uri),
-                            )
-                            continue
-                        conn.execute(
-                            """
-                            INSERT INTO workspace_file_states (
-                                profile_user_id, session_id, workspace_uri, focus_rank,
-                                created_at, updated_at, last_used_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(profile_user_id, session_id, workspace_uri)
-                            DO UPDATE SET
-                                focus_rank = excluded.focus_rank,
-                                updated_at = excluded.updated_at,
-                                last_used_at = excluded.last_used_at
-                            """,
-                            (
-                                profile_id,
-                                session,
-                                workspace_uri,
-                                next_rank,
-                                effective_ts,
-                                effective_ts,
-                                effective_ts,
-                            ),
-                        )
-                        next_rank += 1
-                else:
-                    for workspace_uri in normalized_uris:
-                        conn.execute(
-                            """
-                            INSERT INTO workspace_file_states (
-                                profile_user_id, session_id, workspace_uri, focus_rank,
-                                created_at, updated_at, last_used_at
-                            ) VALUES (?, ?, ?, 0, ?, ?, 0)
-                            ON CONFLICT(profile_user_id, session_id, workspace_uri)
-                            DO UPDATE SET focus_rank = 0, updated_at = excluded.updated_at
-                            """,
-                            (
-                                profile_id,
-                                session,
-                                workspace_uri,
-                                effective_ts,
-                                effective_ts,
-                            ),
-                        )
-
-        return self.list_workspace_file_states(
-            profile_user_id=profile_id,
-            session_id=session,
+    def _purge_expired_attachment_sources(self, conn: sqlite3.Connection) -> None:
+        """Clear expired private locators on the existing startup connection."""
+        conn.execute(
+            """
+            UPDATE attachment_inbox_private_sources
+            SET locator_json = '{}'
+            WHERE expires_at > 0 AND expires_at <= ? AND locator_json != '{}'
+            """,
+            (int(time.time()),),
         )

@@ -1,28 +1,24 @@
-"""Slice 5: 小范围部署验证(文档 §15 Slice 5)。
-
-在隔离的"测试 namespace"(profile_user_id/session_id 专属)下启用 compact_after_terminal,
-覆盖四类观察场景: 长记忆检索回读、多轮 Web 搜索、失败工具、跨轮追问;
-并观察缓存成本(settlement metrics)与压缩频率(token accounting)。
-默认策略仍为 full, 本测试仅在 patch 的测试 namespace 内开启 compact。
-"""
+"""Staged replay in isolated SQLite: old cards, new finals, and diagnostics."""
 
 from __future__ import annotations
 
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
-import config
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from tests.memcore_historical_projection_fixture import capture_test_chat_snapshot, seed_historical_settlement
 
-PROFILE = "stage-user-1"
-SESSION = "stage-session-1"
+SCOPE = {"profile_user_id": "stage-user-1", "session_id": "stage-session-1", "character_pack_id": "char"}
+PROFILE = "openai_chat"
+LONG_BODY = "网页正文 " + "记忆引擎上下文管理策略说明内容填充。" * 200
 
 
-class _NoopLLM:
-    pass
+class _OfflineLLM:
+    def call_memcore_json(self, **_kwargs):
+        return {"diary_summary": "完成了检索。", "memory_title": "检索结果"}
 
 
 class _FakeEmbedding:
@@ -50,303 +46,166 @@ def _exchange(tool_name: str, call_id: str, result: str, *, status: str = "succe
     }
 
 
-LONG_BODY = "网页正文 " + "记忆引擎上下文管理策略说明内容填充。" * 200
-
-
-class StagedDeploymentTests(unittest.TestCase):
+class _StagingFixture(unittest.TestCase):
     def setUp(self) -> None:
-        self._temp = tempfile.TemporaryDirectory()
-        self._manager_inst = None
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self._path = Path(temporary.name) / "stage.sqlite3"
+        self.manager = self._make_manager()
 
-    def tearDown(self) -> None:
-        if self._manager_inst is not None:
-            try:
-                self._manager_inst.close()
-            except Exception:
-                pass
-            self._manager_inst = None
-        try:
-            self._temp.cleanup()
-        except Exception:
-            pass
-
-    def _make_manager(self, *, policy: str) -> MemcoreManager:
-        if self._manager_inst is None:
-            self._manager_inst = MemcoreManager(
-                backend="memcore",
-                storage_path=Path(self._temp.name) / "stage.sqlite3",
-                visible_scope="conversation",
-                enable_flavor=False,
-                shadow_compare=False,
-                llm=_NoopLLM(),
-                embedding_provider=_FakeEmbedding(),
-            )
-        return self._manager_inst
-
-    def _run_turn(self, manager: MemcoreManager, exchanges: list[dict], *, content: str = "查完了。") -> dict:
-        opened = manager.begin_input_turn(
-            _user_record(f"stage-{time.time_ns()}-u", "帮我查一下"),
-            profile_user_id=PROFILE,
-            session_id=SESSION,
+    def _make_manager(self) -> MemcoreManager:
+        manager = MemcoreManager(
+            backend="memcore", storage_path=self._path, visible_scope="conversation",
+            enable_flavor=False, shadow_compare=False, llm=_OfflineLLM(), embedding_provider=_FakeEmbedding(),
         )
+        self.addCleanup(manager.close)
+        return manager
+
+    def _open(self, source_id: str, content: str) -> str:
+        opened = self.manager.begin_input_turn(_user_record(source_id, content), **SCOPE)
         self.assertTrue(opened["ok"], opened)
-        batch = manager.record_tool_batch(
-            exchanges=exchanges,
-            turn_id=opened["turn_id"],
-            profile_user_id=PROFILE,
-            session_id=SESSION,
-        )
+        return opened["turn_id"]
+
+    def _record(self, turn_id: str, exchanges: list[dict]) -> list[dict]:
+        batch = self.manager.record_tool_batch(exchanges=exchanges, turn_id=turn_id, **SCOPE)
         self.assertTrue(batch["ok"], batch)
-        # 宿主工具轮链路在 complete 前已冻结 turn 投影; 测试里显式对齐
-        manager.build_context_projection(
-            provider_profile="openai",
-            profile_user_id=PROFILE,
-            session_id=SESSION,
-        )
-        completed = manager.complete_input_turn(
-            turn_id=opened["turn_id"],
-            assistant_record=_user_record(f"stage-{time.time_ns()}-a", content),
-            memory_metadata={},
-            profile_user_id=PROFILE,
-            session_id=SESSION,
-            provider_output_raw=content,
-            provider_profile="openai",
-            provider_projection={"role": "assistant", "content": content},
+        return batch["exchanges"]
+
+    def _complete(self, turn_id: str, content: str) -> None:
+        # As in a real request, freeze the input and any tool batches before final.
+        self._projection()
+        completed = self.manager.complete_input_turn(
+            turn_id=turn_id, assistant_record=_user_record(f"{turn_id}-final", content), memory_metadata={},
+            provider_output_raw=content, provider_profile=PROFILE, provider_projection={"role": "assistant", "content": content},
+            **SCOPE,
         )
         self.assertTrue(completed["ok"], completed)
-        return {"turn_id": opened["turn_id"], "exchanges": batch["exchanges"]}
 
-    def _projection(self, manager: MemcoreManager) -> dict:
-        return manager.build_context_projection(
-            provider_profile="openai",
-            profile_user_id=PROFILE,
-            session_id=SESSION,
-        )
+    def _run_turn(self, label: str, exchanges: list[dict] | None = None, *, content: str = "查完了。") -> tuple[str, list[dict]]:
+        turn_id = self._open(f"stage-{label}-u", f"帮我查一下 {label}")
+        stored = self._record(turn_id, exchanges) if exchanges else []
+        self._complete(turn_id, content)
+        return turn_id, stored
 
-    def _tool_payloads(self, projection: dict) -> list[dict]:
-        return [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
+    def _projection(self) -> dict:
+        projection = self.manager.build_context_projection(provider_profile=PROFILE, **SCOPE)
+        self.assertTrue(projection["ok"], projection)
+        return projection
 
-    # --- 场景 A: 长记忆检索回读 ---
+    def _tool_payloads(self, projection: dict) -> dict[str, str]:
+        return {row["tool_call_id"]: row["content"] for row in projection["payloads"] if row.get("role") == "tool"}
 
-    def test_long_memory_retrieval_is_compact_and_readable_back(self) -> None:
-        with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-            manager = self._make_manager(policy="compact_after_terminal")
-            result = self._run_turn(manager, [_exchange("retrieve_memory", "call_ret", LONG_BODY)])
-            observation_sid = result["exchanges"][0]["tool_result_source_id"]
+    def _system(self):
+        return self.manager._get_system(**SCOPE)
 
-            projection = self._projection(manager)
-            self.assertTrue(projection["ok"])
-            self.assertTrue(projection["has_compact_history"])
-            tool_payloads = self._tool_payloads(projection)
-            self.assertEqual(len(tool_payloads), 1)
-            self.assertIn("[compact_reloadable]", tool_payloads[0]["content"])
-            self.assertNotIn(LONG_BODY, tool_payloads[0]["content"])
+    def _read(self, source_id: str) -> str:
+        readback = self.manager.open_memory(arguments={"memory_id": source_id, "view": "content", "detail": "full"}, **SCOPE)
+        self.assertTrue(readback["ok"], readback)
+        return readback["text"]
 
-            readback = manager.open_memory(
-                profile_user_id=PROFILE,
-                session_id=SESSION,
-                arguments={"memory_id": observation_sid, "view": "content", "detail": "full"},
-            )
-            self.assertTrue(readback["ok"], readback)
-            self.assertIn(LONG_BODY, str(readback.get("text") or readback.get("result") or ""))
 
-    # --- 场景 B: 多轮 Web 搜索 ---
+class StagedDeploymentTests(_StagingFixture):
+    def test_historical_long_memory_result_is_compact_and_readable_back(self) -> None:
+        turn_id, (observation,) = self._run_turn("ret", [_exchange("retrieve_memory", "call_ret", LONG_BODY)])
+        source_id = observation["tool_result_source_id"]
+        seed_historical_settlement(self._system(), turn_id=turn_id)
 
-    def test_multi_parallel_web_search_all_compact(self) -> None:
-        with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-            manager = self._make_manager(policy="compact_after_terminal")
-            self._run_turn(
-                manager,
-                [
-                    _exchange("web_search", "call_a", LONG_BODY + "_A"),
-                    _exchange("web_search", "call_b", LONG_BODY + "_B"),
-                ],
-            )
-            projection = self._projection(manager)
-            tool_payloads = self._tool_payloads(projection)
-            self.assertEqual(len(tool_payloads), 2)
-            for tool_payload in tool_payloads:
-                self.assertIn("[compact_reloadable]", tool_payload["content"])
+        projection = self._projection()
+        self.assertTrue(projection["has_compact_history"])
+        tools = self._tool_payloads(projection)
+        self.assertEqual(set(tools), {"call_ret"})
+        self.assertIn("[compact_reloadable]", tools["call_ret"])
+        self.assertIn(f"source_id: {source_id}", tools["call_ret"])
+        self.assertNotIn(LONG_BODY, tools["call_ret"])
+        self.assertIn(LONG_BODY, self._read(source_id))
 
-    # --- 场景 C: 失败工具 ---
+    def test_historical_parallel_web_search_preserves_both_pairs(self) -> None:
+        turn_id, exchanges = self._run_turn("parallel", [
+            _exchange("web_search", "call_a", LONG_BODY + "_A"),
+            _exchange("web_search", "call_b", LONG_BODY + "_B"),
+        ])
+        seed_historical_settlement(self._system(), turn_id=turn_id)
+        tools = self._tool_payloads(self._projection())
+        self.assertEqual(set(tools), {"call_a", "call_b"})
+        for call_id, observation, suffix in zip(("call_a", "call_b"), exchanges, ("_A", "_B"), strict=True):
+            source_id = observation["tool_result_source_id"]
+            self.assertIn("[compact_reloadable]", tools[call_id])
+            self.assertIn(f"source_id: {source_id}", tools[call_id])
+            self.assertIn(LONG_BODY + suffix, self._read(source_id))
 
     def test_failed_tool_keeps_terminal_status_and_never_fakes_success(self) -> None:
-        with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-            manager = self._make_manager(policy="compact_after_terminal")
-            self._run_turn(manager, [_exchange("web_search", "call_err", "超时", status="error")])
-            projection = self._projection(manager)
-            tool_payloads = self._tool_payloads(projection)
-            self.assertEqual(len(tool_payloads), 1)
-            content = tool_payloads[0]["content"]
-            self.assertNotIn("[compact_reloadable]", content)  # 短错误文本不压缩
-            self.assertIn("超时", content)
+        turn_id, (observation,) = self._run_turn("error", [_exchange("web_search", "call_err", "超时", status="error")])
+        tools = self._tool_payloads(self._projection())
+        self.assertEqual(tools, {"call_err": "超时"})
+        source_id = observation["tool_result_source_id"]
+        stored = next(entry for entry in self._system().get_turn_entries(turn_id) if entry.source_id == source_id)
+        self.assertEqual(stored.trace_metadata["status"], "error")
 
-    # --- 场景 D: 跨轮追问 ---
+    def test_cross_turn_followup_reads_old_card_without_resettling_at_final(self) -> None:
+        turn_id, (observation,) = self._run_turn("follow", [_exchange("web_search", "call_follow", LONG_BODY)])
+        seed_historical_settlement(self._system(), turn_id=turn_id)
+        old_card = self._tool_payloads(self._projection())["call_follow"]
+        self.assertIn("[compact_reloadable]", old_card)
+        followup = self._open("stage-followup-u", "刚才那个结果的第三段是什么？")
+        readback = self._read(observation["tool_result_source_id"])
+        self.assertIn(LONG_BODY, readback)
+        self._record(followup, [_exchange("open_memory", "call_readback", readback)])
+        active = self._tool_payloads(self._projection())
+        self.assertEqual(active["call_follow"], old_card)
+        self.assertIn(LONG_BODY, active["call_readback"])
+        self.assertNotIn("[compact_reloadable]", active["call_readback"])
 
-    def test_cross_turn_followup_reads_back_then_settles_again(self) -> None:
-        with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-            manager = self._make_manager(policy="compact_after_terminal")
-            first = self._run_turn(manager, [_exchange("web_search", "call_follow", LONG_BODY)])
-            observation_sid = first["exchanges"][0]["tool_result_source_id"]
-
-            # 新一轮: 模型追问, 历史中 turn1 已是 compact 回执
-            followup_open = manager.begin_input_turn(
-                _user_record("stage-followup-u", "刚才那个结果的第三段是什么？"),
-                profile_user_id=PROFILE,
-                session_id=SESSION,
-            )
-            self.assertTrue(followup_open["ok"], followup_open)
-
-            # 模型按 source_id 回读完整正文(模拟工具调用)
-            readback = manager.open_memory(
-                profile_user_id=PROFILE,
-                session_id=SESSION,
-                arguments={"memory_id": observation_sid, "view": "content", "detail": "full"},
-            )
-            self.assertTrue(readback["ok"], readback)
-            self.assertIn(LONG_BODY, str(readback.get("text") or readback.get("result") or ""))
-
-            # 回读正文作为本轮工具结果, 当轮全量可见
-            manager.record_tool_batch(
-                exchanges=[_exchange("open_memory", "call_readback", str(readback.get("text") or ""))],
-                turn_id=followup_open["turn_id"],
-                profile_user_id=PROFILE,
-                session_id=SESSION,
-            )
-            open_projection = self._projection(manager)
-            open_tool_payloads = self._tool_payloads(open_projection)
-            self.assertIn(LONG_BODY, open_tool_payloads[-1]["content"])  # 当前开放轮全量
-
-            manager.complete_input_turn(
-                turn_id=followup_open["turn_id"],
-                assistant_record=_user_record("stage-followup-a", "这一段是……"),
-                memory_metadata={},
-                profile_user_id=PROFILE,
-                session_id=SESSION,
-                provider_output_raw="这一段是……",
-                provider_profile="openai",
-                provider_projection={"role": "assistant", "content": "这一段是……"},
-            )
-            final_projection = self._projection(manager)
-            self.assertTrue(final_projection["has_compact_history"])
-            final_tool_payloads = self._tool_payloads(final_projection)
-            self.assertEqual(len(final_tool_payloads), 2)
-            for tool_payload in final_tool_payloads:
-                self.assertIn("[compact_reloadable]", tool_payload["content"])
+        self._complete(followup, "这一段是……")
+        final = self._projection()
+        self.assertTrue(final["has_compact_history"])
+        self.assertEqual(self._tool_payloads(final), active)
 
 
-class StagedObservabilityTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._temp = tempfile.TemporaryDirectory()
+class StagedObservabilityTests(_StagingFixture):
+    def test_final_remains_full_without_reported_provider_usage(self) -> None:
+        self._run_turn("unmeasured", [_exchange("web_search", "call_full", LONG_BODY)])
+        projection = self._projection()
+        self.assertFalse(projection["has_compact_history"])
+        self.assertEqual(self._tool_payloads(projection), {"call_full": LONG_BODY})
+        self.assertEqual(self._system().settlement_metrics(), [])
 
-    def tearDown(self) -> None:
-        try:
-            self._temp.cleanup()
-        except Exception:
-            pass
+    def test_historical_settlement_metrics_report_saved_tokens_without_body(self) -> None:
+        turn_id, _ = self._run_turn("metrics", [_exchange("web_search", "call_metric", LONG_BODY)])
+        system = self._system()
+        self.assertEqual(system.settlement_metrics(), [])
+        seed_historical_settlement(system, turn_id=turn_id)
+        self.manager.close()
+        self.manager = self._make_manager()
+        metric, = self._system().settlement_metrics()
+        self.assertEqual(metric["settlement_status"], "settled")
+        self.assertGreater(metric["saved_projected_tokens"], 0)
+        self.assertGreater(metric["saved_ratio"], 0)
+        self.assertNotIn(LONG_BODY, str(metric))
 
-    def _manager(self) -> MemcoreManager:
-        return MemcoreManager(
-            backend="memcore",
-            storage_path=Path(self._temp.name) / "stage.sqlite3",
-            visible_scope="conversation",
-            enable_flavor=False,
-            shadow_compare=False,
-            llm=_NoopLLM(),
-            embedding_provider=_FakeEmbedding(),
-        )
+    def test_measured_history_accounting_counts_old_cards_not_raw_bodies(self) -> None:
+        self.manager._memory_config = replace(self.manager._memory_config, compaction_request_mode="independent")
+        turn_id, _ = self._run_turn("old", [_exchange("web_search", "call_old", LONG_BODY)],
+            content="早先的结果整理已经完成。" * 60)
+        self._run_turn("retained-one")
+        self._run_turn("retained-two")
+        system = self._system()
+        full = system.build_context_projection(provider_profile=PROFILE)
+        full_tokens = sum(system._compaction._count_projection_tokens(row) for row in full.messages)
+        seed_historical_settlement(system, turn_id=turn_id)
+        historical = system.build_context_projection(provider_profile=PROFILE)
+        historical_tokens = sum(system._compaction._count_projection_tokens(row) for row in historical.messages)
+        self.assertLess(historical_tokens, full_tokens)
 
-    def test_default_policy_stays_full_in_staging(self) -> None:
-        manager = self._manager()
-        try:
-            memory_config = manager._build_memory_config(manager._import_memcore())
-            self.assertEqual(memory_config.operation_projection_policy, "full_until_raw_compaction")
-        finally:
-            manager.close()
-
-    def test_staging_metrics_report_cache_savings_without_body(self) -> None:
-        with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-            manager = self._manager()
-            try:
-                opened = manager.begin_input_turn(
-                    _user_record("stage-m-u", "帮我查一下"),
-                    profile_user_id=PROFILE,
-                    session_id=SESSION,
-                )
-                manager.record_tool_batch(
-                    exchanges=[_exchange("web_search", "call_metric", LONG_BODY)],
-                    turn_id=opened["turn_id"],
-                    profile_user_id=PROFILE,
-                    session_id=SESSION,
-                )
-                manager.build_context_projection(
-                    provider_profile="openai",
-                    profile_user_id=PROFILE,
-                    session_id=SESSION,
-                )
-                manager.complete_input_turn(
-                    turn_id=opened["turn_id"],
-                    assistant_record=_user_record("stage-m-a", "查完了。"),
-                    memory_metadata={},
-                    profile_user_id=PROFILE,
-                    session_id=SESSION,
-                    provider_output_raw="查完了。",
-                    provider_profile="openai",
-                    provider_projection={"role": "assistant", "content": "查完了。"},
-                )
-                system = manager._get_system_or_none(
-                    operation="stage-metrics",
-                    profile_user_id=PROFILE,
-                    session_id=SESSION,
-                    character_pack_id="",
-                )
-                metrics = system.settlement_metrics()
-                self.assertEqual(len(metrics), 1)
-                metric = metrics[0]
-                self.assertEqual(metric["settlement_status"], "settled")
-                self.assertGreater(metric["saved_projected_tokens"], 0)
-                self.assertGreater(metric["saved_ratio"], 0)
-                self.assertNotIn(LONG_BODY, str(metrics))
-            finally:
-                manager.close()
-
-    def test_compaction_counts_settled_tokens_in_staging(self) -> None:
-        with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-            manager = self._manager()
-            try:
-                for index in range(3):
-                    opened = manager.begin_input_turn(
-                        _user_record(f"stage-c-{index}-u", "帮我查一下"),
-                        profile_user_id=PROFILE,
-                        session_id=SESSION,
-                    )
-                    manager.record_tool_batch(
-                        exchanges=[_exchange("web_search", f"call_c{index}", LONG_BODY)],
-                        turn_id=opened["turn_id"],
-                        profile_user_id=PROFILE,
-                        session_id=SESSION,
-                    )
-                    manager.complete_input_turn(
-                        turn_id=opened["turn_id"],
-                        assistant_record=_user_record(f"stage-c-{index}-a", "ok"),
-                        memory_metadata={},
-                        profile_user_id=PROFILE,
-                        session_id=SESSION,
-                        provider_output_raw="ok",
-                        provider_profile="openai",
-                        provider_projection={"role": "assistant", "content": "ok"},
-                    )
-                compact_out = manager.compact_due_sync(
-                    profile_user_id=PROFILE,
-                    session_id=SESSION,
-                    provider_profile="openai_chat",
-                )
-                # settled 后 before_raw 反映实际投影(低); 跨策略对比在 memcore 侧 Slice 4 已覆盖
-                stats = compact_out.get("stats") or {}
-                self.assertIn("before_projected_tokens", stats)
-                self.assertGreaterEqual(stats.get("before_raw_projected_tokens") or 0, 0)
-            finally:
-                manager.close()
+        provider_total = system.config.tool_card_input_token_trigger
+        capture_test_chat_snapshot(system, input_tokens=provider_total)
+        compact = self.manager.compact_due_sync(provider_profile=PROFILE, **SCOPE)
+        self.assertTrue(compact["ok"], compact)
+        stats = compact["stats"]
+        self.assertEqual(stats["status"], "compacted", stats)
+        self.assertEqual(stats["compaction_stage"], "history")
+        self.assertEqual(stats["reported_input_tokens"], provider_total)
+        self.assertEqual(stats["before_raw_projected_tokens"], historical_tokens)
+        self.assertLess(stats["after_raw_projected_tokens"], historical_tokens)
 
 
 if __name__ == "__main__":

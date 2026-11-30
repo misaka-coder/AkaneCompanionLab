@@ -143,8 +143,8 @@ export function createPortraitCutoutController({
       return;
     }
     try {
-      await invoke("open_settings_window");
-      setPortraitStatus("已打开设置窗口。请在“能力”页查看本地能力环境。");
+      await invoke("open_settings_window", { page: "capabilities" });
+      setPortraitStatus("已打开「她的书桌」能力设置页，请查看本地能力环境。");
     } catch (error) {
       setPortraitStatus(`打开设置失败：${formatError(error)}`, true);
     }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
@@ -49,6 +50,7 @@ class QQSessionPreferences:
         self.group_attention_mode_overrides: dict[str, str] = {}
         self._group_attention_mode_lock = self._lock
         self.group_private_memory: dict[str, dict[str, Any]] = {}
+        self.subagent_selections: dict[str, str] = {}
 
     @property
     def default_character_pack_id(self) -> str:
@@ -173,6 +175,26 @@ class QQSessionPreferences:
                     mode = _safe_reply_mode(raw_value, default="")
                     if key and mode:
                         self.reply_mode_overrides[key] = mode
+            self.subagent_selections.clear()
+            raw_selections = payload.get("subagent_selections")
+            for key, agent_id in (raw_selections.items() if isinstance(raw_selections, dict) else ()):
+                try:
+                    coordinates = json.loads(key)
+                except (TypeError, ValueError):
+                    continue
+                if not (isinstance(coordinates, list) and all(isinstance(value, str) for value in coordinates)
+                        and isinstance(agent_id, str) and re.fullmatch(r"subagent_[a-f0-9]{32}", agent_id)):
+                    continue
+                # Old private choices still belong to that private session.
+                # Old group choices cannot pick a target for the whole room.
+                if len(coordinates) == 4 and (
+                    coordinates[1] == "master" or re.fullmatch(r"qq_pri_\d+", coordinates[1])
+                ):
+                    key = self._subagent_key(profile_user_id=coordinates[0],
+                        session_id=coordinates[1], character_pack_id=coordinates[2])
+                    self.subagent_selections.setdefault(key, agent_id)
+                elif len(coordinates) == 3:
+                    self.subagent_selections[json.dumps(coordinates, ensure_ascii=False)] = agent_id
             self._state_error = ""
 
     def _persist_gateway_state(self) -> bool:
@@ -203,6 +225,7 @@ class QQSessionPreferences:
                     "group_attention_mode_overrides": group_attention_mode_overrides,
                     "reply_mode_overrides": dict(self.reply_mode_overrides),
                     "group_private_memory": dict(self.group_private_memory),
+                    "subagent_selections": dict(self.subagent_selections),
                     "updated_at": int(time.time()),
                 }
                 self._state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,6 +247,30 @@ class QQSessionPreferences:
                 return False
             self._state_error = ""
             return True
+
+    @staticmethod
+    def _subagent_key(*, profile_user_id, session_id, character_pack_id):
+        return json.dumps([profile_user_id, session_id, character_pack_id], ensure_ascii=False)
+
+    def selected_subagent(self, **scope) -> str:
+        with self._lock:
+            return self.subagent_selections.get(self._subagent_key(**scope), "")
+
+    def select_subagent(self, agent_id: str, **scope) -> bool:
+        key = self._subagent_key(**scope)
+        with self._lock:
+            previous = self.subagent_selections.get(key)
+            if agent_id:
+                self.subagent_selections[key] = agent_id
+            else:
+                self.subagent_selections.pop(key, None)
+            if self._persist_gateway_state():
+                return True
+            if previous is None:
+                self.subagent_selections.pop(key, None)
+            else:
+                self.subagent_selections[key] = previous
+            return False
 
     def private_memory_receivers(self) -> dict[str, int]:
         with self._lock:
@@ -268,14 +315,23 @@ class QQSessionPreferences:
 
     def set_group_vision_enabled(self, group_id: Any, enabled: bool) -> bool:
         normalized_group_id = self._safe_int(group_id)
-        if normalized_group_id <= 0:
+        if normalized_group_id <= 0 or not isinstance(enabled, bool):
             return False
+        key = str(normalized_group_id)
         with self._group_vision_lock:
+            had_previous = key in self.group_vision_overrides
+            previous = self.group_vision_overrides.get(key)
             if enabled:
-                self.group_vision_overrides.pop(str(normalized_group_id), None)
+                self.group_vision_overrides.pop(key, None)
             else:
-                self.group_vision_overrides[str(normalized_group_id)] = False
-        return self._persist_gateway_state()
+                self.group_vision_overrides[key] = False
+            if self._persist_gateway_state():
+                return True
+            if had_previous:
+                self.group_vision_overrides[key] = bool(previous)
+            else:
+                self.group_vision_overrides.pop(key, None)
+            return False
 
     def is_group_emotion_enabled(self, group_id: Any) -> bool:
         normalized_group_id = self._safe_int(group_id)
@@ -286,14 +342,23 @@ class QQSessionPreferences:
 
     def set_group_emotion_enabled(self, group_id: Any, enabled: bool) -> bool:
         normalized_group_id = self._safe_int(group_id)
-        if normalized_group_id <= 0:
+        if normalized_group_id <= 0 or not isinstance(enabled, bool):
             return False
+        key = str(normalized_group_id)
         with self._group_emotion_lock:
+            had_previous = key in self.group_emotion_overrides
+            previous = self.group_emotion_overrides.get(key)
             if enabled:
-                self.group_emotion_overrides.pop(str(normalized_group_id), None)
+                self.group_emotion_overrides.pop(key, None)
             else:
-                self.group_emotion_overrides[str(normalized_group_id)] = False
-        return self._persist_gateway_state()
+                self.group_emotion_overrides[key] = False
+            if self._persist_gateway_state():
+                return True
+            if had_previous:
+                self.group_emotion_overrides[key] = bool(previous)
+            else:
+                self.group_emotion_overrides.pop(key, None)
+            return False
 
     def resolve_group_attention_mode(self, group_id: Any, *, default: str = "engaged") -> str:
         normalized_default = str(default or "engaged").strip().lower()
@@ -305,18 +370,189 @@ class QQSessionPreferences:
         with self._group_attention_mode_lock:
             return self.group_attention_mode_overrides.get(str(normalized_group_id), normalized_default)
 
+    def get_group_attention_mode_override(self, group_id: Any) -> str | None:
+        normalized_group_id = self._safe_int(group_id)
+        if normalized_group_id <= 0:
+            return None
+        with self._group_attention_mode_lock:
+            value = self.group_attention_mode_overrides.get(str(normalized_group_id))
+            return value if value in {"off", "engaged", "adaptive"} else None
+
     def set_group_attention_mode(self, group_id: Any, mode: str, *, default: str = "engaged") -> bool:
         normalized_group_id = self._safe_int(group_id)
         normalized_mode = str(mode or "").strip().lower()
         normalized_default = str(default or "engaged").strip().lower()
         if normalized_group_id <= 0 or normalized_mode not in {"off", "engaged", "adaptive"}:
             return False
+        key = str(normalized_group_id)
         with self._group_attention_mode_lock:
+            had_previous = key in self.group_attention_mode_overrides
+            previous = self.group_attention_mode_overrides.get(key)
             if normalized_mode == normalized_default:
-                self.group_attention_mode_overrides.pop(str(normalized_group_id), None)
+                self.group_attention_mode_overrides.pop(key, None)
             else:
-                self.group_attention_mode_overrides[str(normalized_group_id)] = normalized_mode
-        return self._persist_gateway_state()
+                self.group_attention_mode_overrides[key] = normalized_mode
+            if self._persist_gateway_state():
+                return True
+            if had_previous and previous is not None:
+                self.group_attention_mode_overrides[key] = previous
+            else:
+                self.group_attention_mode_overrides.pop(key, None)
+            return False
+
+    def clear_group_attention_mode_override(self, group_id: Any) -> bool:
+        normalized_group_id = self._safe_int(group_id)
+        if normalized_group_id <= 0:
+            return False
+        key = str(normalized_group_id)
+        with self._group_attention_mode_lock:
+            had_previous = key in self.group_attention_mode_overrides
+            previous = self.group_attention_mode_overrides.get(key)
+            self.group_attention_mode_overrides.pop(key, None)
+            if self._persist_gateway_state():
+                return True
+            if had_previous and previous is not None:
+                self.group_attention_mode_overrides[key] = previous
+            return False
+
+    def group_override_ids(self) -> set[str]:
+        """Return every valid QQ group ID referenced in any persisted group override."""
+        found: set[str] = set()
+        with self._lock:
+            for mapping in (
+                self.group_attention_mode_overrides,
+                self.group_vision_overrides,
+                self.group_emotion_overrides,
+                self.group_private_memory,
+            ):
+                for raw_group_id in mapping:
+                    gid = self._safe_int(raw_group_id)
+                    if gid > 0:
+                        found.add(str(gid))
+            for session_key in self.character_pack_overrides:
+                if session_key.startswith("qq_group_shared_"):
+                    gid = self._safe_int(session_key.removeprefix("qq_group_shared_"))
+                    if gid > 0:
+                        found.add(str(gid))
+        return found
+
+    def update_group_preferences(
+        self,
+        group_id: Any,
+        *,
+        default_attention_mode: str = "engaged",
+        attention_mode: Any = ...,
+        vision_enabled: Any = ...,
+        emotion_enabled: Any = ...,
+        character_pack_id: Any = ...,
+        reset: bool = False,
+    ) -> bool:
+        """Atomically apply one or more group-level preference changes and roll back on persist failure."""
+        normalized_group_id = self._safe_int(group_id)
+        if normalized_group_id <= 0:
+            return False
+        normalized_default = str(default_attention_mode or "engaged").strip().lower()
+        if normalized_default not in {"off", "engaged", "adaptive"}:
+            normalized_default = "engaged"
+        key = str(normalized_group_id)
+        session_key = f"qq_group_shared_{key}"
+
+        with self._lock:
+            # Validate all supplied fields before mutating any state map.
+            parsed_attention: tuple[str, str | None] | None = None
+            if not reset and attention_mode is not ...:
+                if attention_mode is None or str(attention_mode).strip().lower() in {"", "default"}:
+                    parsed_attention = ("clear", None)
+                else:
+                    mode = str(attention_mode).strip().lower()
+                    if mode not in {"off", "engaged", "adaptive"}:
+                        return False
+                    parsed_attention = ("clear", None) if mode == normalized_default else ("set", mode)
+
+            if not reset and vision_enabled is not ... and not isinstance(vision_enabled, bool):
+                return False
+            if not reset and emotion_enabled is not ... and not isinstance(emotion_enabled, bool):
+                return False
+
+            parsed_pack: tuple[str, str | None] | None = None
+            if not reset and character_pack_id is not ...:
+                raw_pack = "" if character_pack_id is None else str(character_pack_id).strip()
+                if not raw_pack or raw_pack.lower() == "default":
+                    parsed_pack = ("clear", None)
+                else:
+                    safe_pack = _safe_character_pack_id(raw_pack)
+                    if not safe_pack:
+                        return False
+                    parsed_pack = (
+                        ("clear", None)
+                        if safe_pack == self.default_character_pack_id
+                        else ("set", safe_pack)
+                    )
+
+            prev_attention = (key in self.group_attention_mode_overrides, self.group_attention_mode_overrides.get(key))
+            prev_vision = (key in self.group_vision_overrides, self.group_vision_overrides.get(key))
+            prev_emotion = (key in self.group_emotion_overrides, self.group_emotion_overrides.get(key))
+            prev_char = (session_key in self.character_pack_overrides, self.character_pack_overrides.get(session_key))
+            prev_outfit = (session_key in self.outfit_overrides, self.outfit_overrides.get(session_key))
+
+            if reset:
+                self.group_attention_mode_overrides.pop(key, None)
+                self.group_vision_overrides.pop(key, None)
+                self.group_emotion_overrides.pop(key, None)
+                self.character_pack_overrides.pop(session_key, None)
+                self.outfit_overrides.pop(session_key, None)
+            else:
+                if parsed_attention is not None:
+                    if parsed_attention[0] == "clear":
+                        self.group_attention_mode_overrides.pop(key, None)
+                    elif parsed_attention[1] is not None:
+                        self.group_attention_mode_overrides[key] = parsed_attention[1]
+
+                if vision_enabled is not ...:
+                    if vision_enabled:
+                        self.group_vision_overrides.pop(key, None)
+                    else:
+                        self.group_vision_overrides[key] = False
+
+                if emotion_enabled is not ...:
+                    if emotion_enabled:
+                        self.group_emotion_overrides.pop(key, None)
+                    else:
+                        self.group_emotion_overrides[key] = False
+
+                if parsed_pack is not None:
+                    if parsed_pack[0] == "clear":
+                        self.character_pack_overrides.pop(session_key, None)
+                        self.outfit_overrides.pop(session_key, None)
+                    elif parsed_pack[1] is not None:
+                        self.character_pack_overrides[session_key] = parsed_pack[1]
+                        self.outfit_overrides.pop(session_key, None)
+
+            if self._persist_gateway_state():
+                return True
+
+            # Roll back every mutated map on persistence error.
+            if prev_attention[0] and prev_attention[1] is not None:
+                self.group_attention_mode_overrides[key] = prev_attention[1]
+            else:
+                self.group_attention_mode_overrides.pop(key, None)
+            if prev_vision[0]:
+                self.group_vision_overrides[key] = bool(prev_vision[1])
+            else:
+                self.group_vision_overrides.pop(key, None)
+            if prev_emotion[0]:
+                self.group_emotion_overrides[key] = bool(prev_emotion[1])
+            else:
+                self.group_emotion_overrides.pop(key, None)
+            if prev_char[0] and prev_char[1] is not None:
+                self.character_pack_overrides[session_key] = prev_char[1]
+            else:
+                self.character_pack_overrides.pop(session_key, None)
+            if prev_outfit[0] and prev_outfit[1] is not None:
+                self.outfit_overrides[session_key] = prev_outfit[1]
+            else:
+                self.outfit_overrides.pop(session_key, None)
+            return False
 
     def resolve_character_pack_id(self, session_id: str) -> str:
         key = _safe_qq_session_key(session_id)

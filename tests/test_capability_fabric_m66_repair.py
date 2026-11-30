@@ -9,27 +9,25 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.artifact_broker import ArtifactBroker
-from companion_v01.capability_adapters import McpStdioCapabilityAdapter
-from companion_v01.capability_registry import (
-    CapabilityRegistry,
-    CapabilitySelection,
-    CapabilitySnapshot,
-    ExecutorBroker,
-    ServerLocalOfferIndex,
-)
-from companion_v01.client_protocol import ClientMode
+from companion_v01.materials.references.transfer import ArtifactBroker
+from companion_v01.capabilities.adapters.mcp import McpStdioCapabilityAdapter
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySelection, CapabilitySnapshot
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.tools.exposure.offers import ServerLocalOfferIndex
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_workflow_jobs import HostWorkflowJobRuntime, WorkflowJobAssetStore
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.workflows.runtime import HostWorkflowJobRuntime
+from companion_v01.jobs.workflows.assets import WorkflowJobAssetStore
 from companion_v01.routes.desktop_pet import build_desktop_pet_router
-from companion_v01.tool_invocation import TOOL_EXECUTION_RECEIPT_FIELD, ToolInvocation
-from companion_v01.tool_orchestration_engine import (
-    execute_tool_invocation,
-    normalize_tool_invocation,
-    validate_tool_invocation,
-)
-from companion_v01.tool_runtime import AdapterCapabilityToolHandler, ToolExecutionResult
+from companion_v01.tools.protocol.invocation import TOOL_EXECUTION_RECEIPT_FIELD, ToolInvocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+from companion_v01.tools.execution.preparation import validate_tool_invocation
+from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
+from companion_v01.tools.contracts import ToolExecutionResult
 
 
 class _Metrics:

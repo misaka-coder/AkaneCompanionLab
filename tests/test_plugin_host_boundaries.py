@@ -5,10 +5,10 @@ import asyncio
 import unittest
 from dataclasses import replace
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from tests.test_plugin_host import FakeAdapter, FakeEntryPoint, FakePlugin, PLUGIN_ID, _descriptor, _entry_point_for, _host
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from tests.support.plugin_host import FakeAdapter, FakeEntryPoint, FakePlugin, PLUGIN_ID, _descriptor, _entry_point_for, _host
 from tests.test_plugin_jobs import PLUGIN_ID as JOB_PLUGIN_ID, _make_job_plugin, _plugin_entry_points
 
 

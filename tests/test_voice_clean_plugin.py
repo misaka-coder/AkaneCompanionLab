@@ -19,27 +19,28 @@ import zipfile
 
 from capcore import InvocationContext
 
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.legacy_tool_prompt import render_legacy_json_tool_instruction
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_market import StaticPluginMarket
-from companion_v01.plugin_resources import GeneratedFileResourceProvider
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.management.market import StaticPluginMarket
+from companion_v01.plugins.host_services.resources import GeneratedFileResourceProvider
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.mode_profiles import ModeProfileRegistry
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.channels.modes import ModeProfileRegistry
 from tests import test_media_convert_plugin as delivery_acceptance
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.contracts import ToolExecutionContext
 from scripts.build_plugin_market import build_market
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_resources import services
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_resources import services
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -59,13 +60,11 @@ class CleaningInstallationTests(unittest.IsolatedAsyncioTestCase):
             handlers = engine._resolve_tool_handlers(
                 client_context=client, profile_user_id="owner", session_id="session"
             )
-            prompt = AkaneMemoryEngine._build_tool_prompt_context(
-                engine, allow_tool_call=True, client_context=client, profile_user_id="owner", session_id="session"
-            )
-            self.assertNotIn("clean_voice_track", prompt)
+            specs = json.dumps(build_openai_native_tool_specs(handlers), sort_keys=True)
+            self.assertNotIn("clean_voice_track", specs)
             self.assertEqual(CAPABILITY_ID in handlers, installed)
-            self.assertEqual(CAPABILITY_ID in prompt, installed)
-            snapshots.append(json.dumps(build_openai_native_tool_specs(handlers), sort_keys=True))
+            self.assertEqual(CAPABILITY_ID in specs, installed)
+            snapshots.append(specs)
         return snapshots
 
     async def exercise_jobs(self, *, root, engine, files, attachments, source_id, service):
@@ -254,8 +253,9 @@ class CleaningInstallationTests(unittest.IsolatedAsyncioTestCase):
                 handler = handlers[CAPABILITY_ID]
                 mode_snapshots = self.discovery_snapshot(engine, installed=True)
                 snapshot = json.dumps(build_openai_native_tool_specs(handlers), sort_keys=True)
-                self.assertEqual(
-                    handler.build_prompt_instruction(), render_legacy_json_tool_instruction(handler.tool_spec(), argument_envelope=True)
+                self.assertIn(
+                    handler.tool_type,
+                    json.dumps(build_openai_native_tool_specs({handler.tool_type: handler}), ensure_ascii=False),
                 )
                 self.assertEqual(handler.background_job_policy(), ("agent", "timeline"))
                 source_id = item["attachment_id"]

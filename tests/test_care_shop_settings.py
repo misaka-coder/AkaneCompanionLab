@@ -7,15 +7,17 @@ from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from companion_v01.care_shop_settings import (
+from companion_v01.care.shop_settings import (
     create_shop_item,
     delete_shop_item,
     read_shop,
     update_shop_item,
 )
-from companion_v01.care_runtime import MAX_DESKTOP_INVENTORY_ITEMS, CareRuntimeStore
-from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService, load_character_care_config
-from companion_v01.deployment_security import AdminWriteAuth
+from companion_v01.care.catalog import MAX_DESKTOP_INVENTORY_ITEMS
+from companion_v01.care.runtime import CareRuntimeStore
+from charpack_core.character_resources import DesktopPetCharacterResourceService
+from companion_v01.characters.pack_config import load_character_care_config
+from companion_v01.host.security.deployment import AdminWriteAuth
 from companion_v01.routes.desktop_pet import build_desktop_pet_router
 
 class CareShopSettingsTests(unittest.TestCase):

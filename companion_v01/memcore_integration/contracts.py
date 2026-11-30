@@ -1,10 +1,10 @@
 """Memcore configuration normalization, status contracts and shared constants."""
+
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
 import re
+from dataclasses import asdict, dataclass
 from typing import Any
-
 
 SUPPORTED_MEMORY_BACKENDS = frozenset({"legacy", "dual", "memcore"})
 
@@ -35,7 +35,6 @@ _EXPLICIT_RETRIEVAL_KIND_ROOTS = ("tool", "event", "skill", "material")
 _EXPLICIT_KIND_PATTERN = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*(?:\.\*)?")
 
 
-_STALE_OPEN_TURN_MAX_AGE_SECONDS = 30 * 60
 
 
 _PROMPT_CONTEXT_SOURCE_PREFIX = "prompt-context"
@@ -76,6 +75,24 @@ def resolve_memcore_provider_profile(value: Any) -> str:
     return MEMCORE_PROVIDER_PROFILE_ALIASES.get(str(value or "").strip().lower(), "")
 
 
+_MEMCORE_FAILURE_CODE_PATTERN = re.compile(r"[a-z0-9][a-z0-9_.:-]{0,119}")
+
+
+def safe_memcore_failure_code(value: Any, *, fallback: str) -> str:
+    """One whitelist filter for MemCore failure codes carried into evidence.
+
+    Generation, tool tracing, input turns and turn settlement all report the
+    same failure vocabulary.  Keeping the accepted shape here means a code that
+    passes the write boundary cannot be re-judged differently by a second copy
+    of the same rule.
+    """
+
+    text = str(value or "").strip().lower()
+    if _MEMCORE_FAILURE_CODE_PATTERN.fullmatch(text):
+        return text
+    return str(fallback or "memcore_failure")[:120]
+
+
 @dataclass(frozen=True)
 class MemcoreRuntimeStatus:
     backend: str
@@ -91,3 +108,17 @@ class MemcoreRuntimeStatus:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+
+
+
+@dataclass(frozen=True)
+class RetrievalPipelineResult:
+    used_retrieval: bool
+    confirmed_snippets: list[str]
+    router_output: dict[str, Any]
+    router_timing: dict[str, Any]
+    retrieval_result: dict[str, Any]
+    verifier_output: dict[str, Any]
+    verifier_timing: dict[str, Any]

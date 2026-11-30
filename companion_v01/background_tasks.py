@@ -32,7 +32,9 @@ class _BackgroundTask:
 class _TaskLane:
     def __init__(self, *, name: str, workers: int) -> None:
         self.name = str(name or "default")
-        self.worker_count = max(1, int(workers or 1))
+        self.worker_count = int(workers)
+        if self.worker_count < 0:
+            raise ValueError("后台并发 Worker 数不能为负数。")
         self.queue: queue.Queue[_BackgroundTask | None] = queue.Queue()
         self.threads: list[threading.Thread] = []
         self.closed = threading.Event()
@@ -48,19 +50,42 @@ class _TaskLane:
     def submit(self, task: _BackgroundTask) -> None:
         if self.closed.is_set():
             raise RuntimeError(f"后台任务队列 {self.name} 已关闭。")
+        if self.worker_count:
+            self.queue.put(task)
+            return
+        # No lane cap: count work in the same drain ledger, but dispatch it
+        # immediately instead of leaving it for a fixed worker pool. Runner
+        # admission holds its lock through dispatch and shutdown cannot race.
+        self.threads = [thread for thread in self.threads if thread.is_alive()]
+        thread = threading.Thread(
+            target=self._run_task,
+            args=(task,),
+            name=f"akane-bg-{self.name}-{task.handle.task_id}",
+            daemon=True,
+        )
         self.queue.put(task)
+        self.queue.get_nowait()
+        self.threads.append(thread)
+        try:
+            thread.start()
+        except Exception:
+            self.threads.remove(thread)
+            self.queue.task_done()
+            raise
 
     def close(self, *, timeout: float) -> bool:
-        if self.closed.is_set():
-            return not any(thread.is_alive() for thread in self.threads)
-        self.closed.set()
-        for _ in self.threads:
-            self.queue.put(None)
-        deadline = time.time() + max(0.1, float(timeout))
+        self.request_shutdown()
+        deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self.threads:
-            remaining = max(0.1, deadline - time.time())
-            thread.join(timeout=remaining)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
         return not any(thread.is_alive() for thread in self.threads)
+
+    def request_shutdown(self) -> None:
+        if not self.closed.is_set():
+            self.closed.set()
+            if self.worker_count:
+                for _ in self.threads:
+                    self.queue.put(None)
 
     def wait_idle(self, *, timeout: float) -> bool:
         deadline = time.time() + max(0.1, float(timeout))
@@ -73,29 +98,32 @@ class _TaskLane:
     def _worker_loop(self) -> None:
         while True:
             task = self.queue.get()
-            try:
-                if task is None:
-                    return
-                try:
-                    task.fn(*task.args, **task.kwargs)
-                except Exception:
-                    logger.exception(
-                        "background task failed: lane=%s name=%s task_id=%s",
-                        task.handle.lane,
-                        task.handle.name,
-                        task.handle.task_id,
-                    )
-                    traceback.print_exc()
-            finally:
+            if task is None:
                 self.queue.task_done()
+                return
+            self._run_task(task)
+
+    def _run_task(self, task: _BackgroundTask) -> None:
+        try:
+            task.fn(*task.args, **task.kwargs)
+        except Exception:
+            logger.exception(
+                "background task failed: lane=%s name=%s task_id=%s",
+                task.handle.lane,
+                task.handle.name,
+                task.handle.task_id,
+            )
+            traceback.print_exc()
+        finally:
+            self.queue.task_done()
 
 
 class BackgroundTaskRunner:
     """Small named-lane background task runner.
 
-    It deliberately stays simple: bounded worker lanes, daemon threads, explicit
-    close, and central exception logging. This replaces ad-hoc one-thread-per-job
-    call sites without forcing the whole engine into asyncio.
+    Positive lane sizes use fixed workers; an explicit zero dispatches each task
+    on a short-lived thread without a lane cap. Both modes share drain accounting,
+    explicit close and exception logging. The default lane remains bounded.
     """
 
     def __init__(
@@ -119,8 +147,6 @@ class BackgroundTaskRunner:
         args: tuple[Any, ...] | None = None,
         kwargs: dict[str, Any] | None = None,
     ) -> BackgroundTaskHandle:
-        if self._closed.is_set():
-            raise RuntimeError("后台任务调度器已关闭。")
         lane_name = str(lane or "default").strip() or "default"
         task_name = str(name or lane_name).strip() or lane_name
         handle = BackgroundTaskHandle(
@@ -135,19 +161,24 @@ class BackgroundTaskRunner:
             args=tuple(args or ()),
             kwargs=dict(kwargs or {}),
         )
-        self._get_lane(lane_name).submit(task)
+        # Admission and shutdown share the lock: an accepted task must precede
+        # its lane's stop markers, and shutdown cannot miss a newly created lane.
+        with self._lock:
+            if self._closed.is_set():
+                raise RuntimeError("后台任务调度器已关闭。")
+            self._get_lane(lane_name).submit(task)
         return handle
 
     def close(self, *, timeout: float = 2.0) -> bool:
-        if self._closed.is_set():
-            with self._lock:
-                return not any(thread.is_alive() for lane in self._lanes.values() for thread in lane.threads)
-        self._closed.set()
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._lock:
+            self._closed.set()
             lanes = list(self._lanes.values())
+            for lane in lanes:
+                lane.request_shutdown()
         stopped = True
         for lane in lanes:
-            stopped = lane.close(timeout=timeout) and stopped
+            stopped = lane.close(timeout=max(0.0, deadline - time.monotonic())) and stopped
         return stopped
 
     def wait_idle(self, *, lane: str | None = None, timeout: float = 2.0) -> bool:
@@ -172,6 +203,7 @@ class BackgroundTaskRunner:
             "lanes": {
                 name: {
                     "workers": lane.worker_count,
+                    "alive_workers": sum(thread.is_alive() for thread in lane.threads),
                     "queued_or_running": int(lane.queue.unfinished_tasks),
                     "queue_size": int(lane.queue.qsize()),
                 }

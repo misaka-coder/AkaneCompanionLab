@@ -3,13 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
-from companion_v01.subagent_runtime import (
-    InProcessSubagentProvider,
-    SubagentProviderCapabilities,
-    SubagentProviderRegistry,
-    SubagentRunResult,
-    SubagentStartRequest,
-)
+from companion_v01.agent.subagents.providers import InProcessSubagentProvider, SubagentProviderRegistry
+from companion_v01.agent.subagents.contracts import SubagentProviderCapabilities, SubagentRunResult, SubagentStartRequest
 
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 
@@ -22,7 +17,7 @@ def _request(**overrides) -> SubagentStartRequest:
         "parent_session_id": "qq_group_shared_87",
         "label": "concurrency-audit",
         "working_directory": REPO_ROOT,
-        "allowed_tools": ("project_inspect", "exec_run"),
+        "allowed_tools": ("project_inspect", "run_command"),
     }
     values.update(overrides)
     return SubagentStartRequest(**values)
@@ -101,19 +96,19 @@ class SubagentRuntimeTests(unittest.TestCase):
 
         result = registry.execute(
             "in_process",
-            _request(allowed_tools=("exec_run", 7)),
+            _request(allowed_tools=("run_command", 7)),
             cancelled=lambda: False,
         )
 
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.reason, "subagent_tool_filter_invalid")
 
-    def test_empty_success_and_wrong_child_identity_are_rejected(self) -> None:
+    def test_silent_success_is_valid_but_wrong_session_identity_is_rejected(self) -> None:
+        registry = SubagentProviderRegistry()
+        registry.register(InProcessSubagentProvider(lambda request, **kwargs:
+            SubagentRunResult("succeeded", request.child_session_id)))
+        self.assertEqual(registry.execute("in_process", _request(), cancelled=lambda: False).status, "succeeded")
         for provider_result in (
-            SubagentRunResult(
-                status="succeeded",
-                child_session_id=_request().child_session_id,
-            ),
             SubagentRunResult(
                 status="succeeded",
                 child_session_id="subagent_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

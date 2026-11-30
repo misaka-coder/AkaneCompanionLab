@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.skill_runtime import SkillRegistry
+from companion_v01.skills.registry import SkillRegistry
 from scripts import verify_plugin_sdk_docs
 
 import akane_plugin
@@ -40,11 +40,11 @@ class PluginDevelopmentSkillTests(unittest.TestCase):
         tools = {
             "manage_project_workspace",
             "project_inspect",
-            "workspace_write",
-            "workspace_patch",
-            "exec_run",
-            "exec_status",
-            "exec_cancel",
+            "write_file",
+            "apply_patch",
+            "run_command",
+            "read_task_output",
+            "cancel_task",
             "manage_extension",
         }
         catalog = self.registry.prompt_catalog(available_tool_names=tools)
@@ -58,7 +58,7 @@ class PluginDevelopmentSkillTests(unittest.TestCase):
         for marker in (
             "alias:akane-sdk",
             'cwd="alias:akane-sdk"',
-            "imports only `akane_plugin`",
+            "import only public `akane_plugin` APIs",
             "@plugin.tool",
             "@plugin.on",
             "@plugin.service",

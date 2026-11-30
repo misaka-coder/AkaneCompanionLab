@@ -1,19 +1,20 @@
 ---
 name: web-media-download
-description: Use when exec_run is available and the user wants to find, download, save, or deliver a public web video or audio item from a URL, shortened share link, page title, BV/AV id, or other public media identifier.
+description: Use when run_command is available and the user wants to find, download, save, or deliver a public web video or audio item from a URL, shortened share link, page title, BV/AV id, or other public media identifier.
 metadata:
   required_tools:
-    - exec_run
+    - run_command
 ---
 
 # Web Media Download
 
-Use the host's `yt-dlp` through `exec_run` to resolve public media, download it
+Use the host's `yt-dlp` through `run_command` to resolve public media, download it
 into the managed run workspace, register the output as `gen_*`, and deliver it
-only when the user asked to receive the file. When `exec_run` is available, it is
-the primary media path because it exposes the host's real network route and
-toolchain; do not silently switch to a different downloader after a Shell
-result has already established the actual failure.
+only when the user asked to receive the file. Use `fetch_media_from_url` for a simple
+import into conversation materials when available; use this command workflow when
+you need format selection, search extractors or other downloader options. Reuse an
+existing downloaded handle. After a failure, choose the next step from its actual
+cause instead of repeating the same request through another tool without a reason.
 
 ## Boundaries
 
@@ -57,7 +58,7 @@ probe proves it is genuinely absent and the current policy permits it.
 
 ## Download and register
 
-Run the downloader directly so its real exit code reaches `exec_run`. Do not
+Run the downloader directly so its real exit code reaches `run_command`. Do not
 pipe the main command into `head`, `tail`, or another command: a failed
 downloader followed by a successful reader can make the whole Shell command
 look successful. If a log excerpt is necessary, capture the downloader's exit
@@ -66,11 +67,13 @@ code first and return that same code after reading the log.
 Use a deterministic output template in the managed run workspace, for example:
 
 ```text
-mkdir -p outputs && python3 -m yt_dlp --no-progress -f "bv*+ba/b" -o "outputs/media.%(ext)s" "CANONICAL_URL"
+python -m yt_dlp --no-progress -f "bv*+ba/b" -o "media.%(ext)s" "CANONICAL_URL"
 ```
 
-Call `exec_run` with `output_globs=["outputs/media.*"]` and no `cwd`. Treat the
-operation as successful only when all of these are true:
+Use the host's available Python launcher. Set `output_globs=["media.*"]`; omit `cwd`
+to use the current project, or a fresh run directory when no project is selected.
+For another authorized project directory, set its real `cwd`. Treat the operation
+as successful only when all of these are true:
 
 - command status is `completed` and `exit_code` is 0;
 - `artifact_status` is `registered`;

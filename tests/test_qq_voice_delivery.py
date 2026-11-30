@@ -12,9 +12,9 @@ from companion_v01.channels.qq.delivery.stream import _filter_unsent_reply_messa
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.turns.reply_audio import _synthesize_qq_voice_file
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.local_capability_config import save_voice_profile_config
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 
 
 class FakeTTSClient:
@@ -86,7 +86,7 @@ class QQVoiceDeliveryTests(unittest.TestCase):
             session_id="qq_pri_1", profile_user_id="qq_1", reply_mode="text",
             is_group=False, sender_label="伙伴",
         )
-        for reason in ("dedupe_interval", "delivery_in_progress", "group_emotion_disabled", "artifact_delivery_turn"):
+        for reason in ("dedupe_interval", "delivery_in_progress", "group_emotion_disabled"):
             with self.subTest(reason=reason):
                 gateway = FakeQQGateway()
                 with (
@@ -269,20 +269,26 @@ class QQVoiceDeliveryTests(unittest.TestCase):
                 return {"status": "ok", "retcode": 0, "data": {}}
 
         gateway = NapCatQQGateway()
-        context = gateway.build_message_context(
-            {
-                "post_type": "message",
-                "message_type": "group",
-                "self_id": 10001,
-                "group_id": 30003,
-                "user_id": 20002,
-                "message_id": "stream-route-reply-budget-1",
-                "message": [
-                    {"type": "at", "data": {"qq": "10001"}},
-                    {"type": "text", "data": {"text": " 在吗"}},
-                ],
-            }
-        )
+        # Context construction may resolve group/member display names before
+        # the send assertions below. Keep those lookups isolated as well.
+        with patch(
+            "companion_v01.channels.qq.onebot.transport.requests.Session.request",
+            return_value=FakeResponse(),
+        ):
+            context = gateway.build_message_context(
+                {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "self_id": 10001,
+                    "group_id": 30003,
+                    "user_id": 20002,
+                    "message_id": "stream-route-reply-budget-1",
+                    "message": [
+                        {"type": "at", "data": {"qq": "10001"}},
+                        {"type": "text", "data": {"text": " 在吗"}},
+                    ],
+                }
+            )
         with patch(
             "companion_v01.channels.qq.onebot.transport.requests.Session.request",
             side_effect=[FakeResponse(), FakeResponse()],
@@ -1236,22 +1242,105 @@ class QQVoiceDeliveryTests(unittest.TestCase):
         self.assertTrue(result["send_result"].get("final_failure_notice"))
         self.assertTrue(result["final_failure_notice_result"]["ok"])
 
-    def test_group_voice_uses_owner_config_but_keeps_caller_approval_scope(self) -> None:
+    def _run_streamed_voice_delivery(self, *, mode, voice_file, voice_send_result=None):
+        class FakeEngine:
+            def process_turn_stream(self, _payload):
+                yield {"type": "speech_segment", "text": "欢迎回来。"}
+                yield {"type": "assistant_stage_decision", "has_tool_call": False}
+                yield {"type": "final_ui", "payload": {
+                    "speech": "欢迎回来。", "emotion": "normal", "tool_events": [],
+                    "utterances": [{"text": "欢迎回来。", "say": "おかえりなさい。", "style": "calm"}],
+                }}
+
+        gateway = FakeQQGateway()
+        with (
+            patch("companion_v01.channels.qq.delivery.replies.prepare_qq_reply_audio",
+                  return_value=voice_file) as prepare_audio,
+            patch.object(gateway, "send_voice", return_value=voice_send_result or {
+                "ok": True, "status": "sent",
+            }) as send_voice,
+        ):
+            result = _process_qq_turn_streaming(
+                engine=FakeEngine(), qq_gateway=gateway,
+                context=SimpleNamespace(session_id="qq_group_shared_1108496096",
+                    profile_user_id="qq_group_shared_1108496096", character_pack_id="cecilia",
+                    reply_mode=mode),
+                turn_payload={"message": "在吗"},
+                config_module=SimpleNamespace(QQ_STREAM_REPLIES_ENABLED=True),
+            )
+        prepare_audio.assert_called_once()
+        self.assertEqual(prepare_audio.call_args.kwargs["frame"]["utterances"][0]["say"], "おかえりなさい。")
+        self.assertEqual(gateway.text_sends, [["欢迎回来。"]])
+        self.assertEqual(result["model_status"], "completed")
+        return result["send_result"], send_voice
+
+    def test_streamed_both_preserves_tts_revocation_failure(self) -> None:
+        result, send_voice = self._run_streamed_voice_delivery(mode="both", voice_file={
+            "ok": False, "reason": "plugin_capability_revoked",
+        })
+        self.assertFalse(result["voice_result"]["ok"])
+        self.assertEqual(result["delivery"]["voice_reason"], "plugin_capability_revoked")
+        send_voice.assert_not_called()
+        self.assertFalse(result["ok"], "Successful streamed text must not hide failed required voice")
+
+    def test_streamed_both_preserves_voice_send_failure(self) -> None:
+        result, send_voice = self._run_streamed_voice_delivery(mode="both",
+            voice_file={"ok": True, "path": "unused-test-audio.wav"},
+            voice_send_result={"ok": False, "reason": "voice_send_failed"})
+        send_voice.assert_called_once()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["voice_result"]["ok"])
+        self.assertEqual(result["delivery"]["voice_reason"], "voice_send_failed")
+        self.assertEqual(result["streamed_count"], 1)
+
+    def test_voice_only_tts_failure_keeps_successful_text_fallback(self) -> None:
+        result, send_voice = self._run_streamed_voice_delivery(mode="voice", voice_file={
+            "ok": False, "reason": "tts_irodori_connection_failed",
+        })
+        self.assertTrue(result["ok"], "Voice-only mode intentionally accepts delivered fallback text")
+        self.assertTrue(result["text_result"]["fallback_from_voice"])
+        self.assertFalse(result["voice_result"]["ok"])
+        self.assertEqual(result["delivery"]["voice_reason"], "tts_irodori_connection_failed")
+        send_voice.assert_not_called()
+
+    def test_three_groups_reply_tts_do_not_require_separate_approval(self) -> None:
         from tests.tts_plugin_harness import configured_tts_fixture
+
+        with configured_tts_fixture() as fixture:
+            for group in ("qq_group_shared_900010001", "qq_group_shared_1108496096", "qq_group_shared_999999"):
+                with self.subTest(group=group):
+                    result = _synthesize_qq_voice_file(engine=fixture.engine, config_module=fixture.config,
+                        tts_client=None, text="群聊语音测试。", context=SimpleNamespace(
+                            profile_user_id=group, session_id=group, character_pack_id="reimu"))
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["tts_profile_user_id"], "master")
+            self.assertEqual(len(fixture.calls), 3, "Automatic reply consumes selected voice without per-group tool grants")
+
+    def test_group_reply_voice_uses_owner_config_but_keeps_real_execution_identity(self) -> None:
+        from tests.tts_plugin_harness import configured_tts_fixture
+        from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+        identities = []
+        call_reply_tts = EnginePluginCapabilityProvider.call_reply_tts
+
+        async def record(provider, arguments, *, context):
+            identities.append((context.profile_user_id, context.session_id, context.client_mode))
+            return await call_reply_tts(provider, arguments, context=context)
+
         with configured_tts_fixture() as fixture:
             context = SimpleNamespace(profile_user_id="qq_group_shared_123456",
                 session_id="qq-session", character_pack_id="reimu")
             kwargs = dict(engine=fixture.engine, config_module=fixture.config,
                 tts_client=FakeTTSClient(), text="群聊语音测试", context=context)
-            result = _synthesize_qq_voice_file(**kwargs)
-            self.assertTrue(result["ok"], result)
-            self.assertEqual(result["tts_profile_user_id"], "master")
-            self.assertEqual(fixture.calls[-1]["voice_profile_id"], "dania")
-            self.assertEqual(fixture.calls[-1]["reference_bytes"], fixture.audio)
-            context.profile_user_id = "unapproved-other-user"
-            denied = _synthesize_qq_voice_file(**kwargs)
-            self.assertFalse(denied["ok"], denied)
-            self.assertEqual(len(fixture.calls), 1, "Owner configuration must not grant owner execution authority")
+            with patch.object(EnginePluginCapabilityProvider, "call_reply_tts", new=record):
+                for group in ("qq_group_shared_123456", "qq_group_shared_654321"):
+                    context.profile_user_id = group
+                    result = _synthesize_qq_voice_file(**kwargs)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["tts_profile_user_id"], "master")
+                    self.assertEqual(fixture.calls[-1]["voice_profile_id"], "dania")
+                    self.assertEqual(fixture.calls[-1]["reference_bytes"], fixture.audio)
+            self.assertEqual(identities, [(group, "qq-session", "qq")
+                for group in ("qq_group_shared_123456", "qq_group_shared_654321")])
 
     def test_cache_io_failures_preserve_previous_audio_and_clean_temporary_files(self) -> None:
         from tests.tts_plugin_harness import configured_tts_fixture
@@ -1445,7 +1534,7 @@ class QQVoiceDeliveryTests(unittest.TestCase):
 
         from unittest.mock import AsyncMock
 
-        from companion_v01.tts_service import SynthesizedTTSResult
+        from companion_v01.voice.tts.service import SynthesizedTTSResult
         result_audio = SynthesizedTTSResult(b"fixture", "audio/wav", "provider.tts.edge", "", "", "", "")
         with tempfile.TemporaryDirectory() as temp_dir, patch(
             "companion_v01.channels.qq.turns.reply_audio.synthesize_tts_resolution", new=AsyncMock(return_value=result_audio)):

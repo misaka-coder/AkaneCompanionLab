@@ -29,7 +29,8 @@ export function createChatController({
   settings: settingsPort,
   input: inputPort,
   systemMedia: systemMediaPort,
-  care: carePort
+  care: carePort,
+  goal: goalPort
 }) {
   const { window } = platformPort;
 
@@ -57,8 +58,8 @@ export function createChatController({
 
   function interruptReply({ announce = false, reason = "user_stopped_reply" } = {}) {
     const hadActivity = isReplyActive();
-    if (announce && (sending || voiceSending)) {
-      void requestActiveTurnStop(reason);
+    if (announce && (sending || voiceSending || goalPort.canStop())) {
+      void requestActiveTurnStop();
       bubblePort.showBubbleText("正在请求停止当前任务……", {
         transient: true,
         durationMs: 1800
@@ -70,7 +71,7 @@ export function createChatController({
     if (!announce && (sending || voiceSending)) {
       // Lifecycle takeovers still discard local presentation immediately, but
       // must not leave the host turn alive.
-      void requestActiveTurnStop(reason);
+      void requestActiveTurnStop();
     }
     activeTurnToken += 1;
     sending = false;
@@ -132,7 +133,7 @@ export function createChatController({
 
   function isReplyActive() {
     return (
-      sending || voiceSending ||
+      sending || voiceSending || goalPort.canStop() ||
       ttsPort.ttsActive ||
       ttsPort.ttsQueue.length > 0 ||
       bubblePort.replyDisplayActive ||
@@ -235,7 +236,6 @@ export function createChatController({
     attachmentsPort.resetFileDeliveryTracking();
     bubblePort.showThinking();
     statusPort.setRuntimeStatus("正在发送消息", { mode: "thinking" });
-    bubblePort.showBubbleText("正在发送消息……", { kind: "thinking" });
     markTurnLatency("thinking-shown");
     settingsPort.scheduleSettingsSnapshot();
 
@@ -301,6 +301,7 @@ export function createChatController({
       timestamp: Math.floor(Date.now() / 1000),
       client_mode: CLIENT_MODE,
       client_capabilities: bubblePort.buildClientCapabilities(),
+      voice_output_enabled: state.voiceEnabled === true,
       character_pack_id: characterPort.getCurrentCharacterPackId(),
       current_visual: characterPort.buildCurrentVisual(),
       desktop_activity: musicPort.buildDesktopMusicActivity()
@@ -350,13 +351,13 @@ export function createChatController({
     }
   }
 
-  async function requestActiveTurnStop(reason = "user_stopped_reply") {
+  async function requestActiveTurnStop() {
     const requestScope = runtimeScope.capture();
     try {
-      const { response, result } = await postTurnControl("stop", reason);
+      const accepted = await goalPort.stop();
       if (!runtimeScope.isCurrent(requestScope)) return false;
-      if (!response.ok || !result?.ok) {
-        statusPort.setRuntimeStatus("当前任务未能收到停止请求", { mode: "error" });
+      if (!accepted) {
+        // Duplicate/inapplicable scope results are not a failure of the pending request.
         return false;
       }
       statusPort.setRuntimeStatus("停止请求已送达，等待安全结束", { mode: "stopping" });
@@ -434,6 +435,7 @@ export function createChatController({
         client_mode: CLIENT_MODE,
         character_pack_id: characterPort.getCurrentCharacterPackId(),
         client_capabilities: bubblePort.buildClientCapabilities(),
+        voice_output_enabled: state.voiceEnabled === true,
         current_visual: characterPort.buildCurrentVisual(),
         desktop_screen_frames: desktopScreenFrames,
         desktop_activity: musicPort.buildDesktopMusicActivity({ excludePaused: desktopScreenFrames.length > 0 || options.turnKind === "desktop_pet_proactive" })
@@ -542,8 +544,8 @@ export function createChatController({
         if (!rendered && !backgroundObservation) {
           const message = event.phase === "resuming" ? "正在恢复任务，等待后端处理"
             : event.phase === "queued" ? "排队任务已接收，等待后端处理" : "消息已收到，等待后端处理";
+          bubblePort.showThinking();
           statusPort.setRuntimeStatus(message, { mode: "thinking" });
-          bubblePort.showBubbleText(message + "……", { kind: "thinking" });
         }
       } else if (type === "turn_progress") {
         if (event.phase === "retrying_model") waitingPhase = "retrying";
@@ -553,7 +555,6 @@ export function createChatController({
             : waitingPhase === "model" ? "消息已收到，正在等待模型回复" : "消息已收到，后端仍在处理";
           const display = text + (seconds ? `（${seconds} 秒）` : "");
           statusPort.setRuntimeStatus(display, { mode: "thinking" });
-          bubblePort.showBubbleText(display, { kind: "thinking" });
         }
       } else if (type === "turn_start") {
         markTurnLatency("stream-turn-start");
@@ -561,7 +562,6 @@ export function createChatController({
         if (!rendered && !backgroundObservation) {
           bubblePort.showThinking();
           statusPort.setRuntimeStatus("消息已收到，正在等待模型回复", { mode: "thinking" });
-          bubblePort.showBubbleText("消息已收到，正在等待模型回复……", { kind: "thinking" });
         }
       } else if (type === "ui") {
         // Wait until the body protocol is known. A top-level expression must
@@ -609,7 +609,7 @@ export function createChatController({
       } else if (type === "file_ready" || type === "generated_file_ready") {
         void attachmentsPort.handleDesktopFileDeliveryEvent(event);
       } else if (type === "browser_open_requested") {
-        void attachmentsPort.handleBrowserOpenEvent(event);
+        void attachmentsPort.handleBrowserOpenEvent(event, `turn:${turnToken}`);
       } else if (type === "assistant_working") {
         waitingPhase = "tool";
         bubblePort.showToolWorking(event, { hasShownReply: rendered });

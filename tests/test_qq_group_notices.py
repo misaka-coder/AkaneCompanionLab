@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.deployment_security import QQChannelRuntimeConfig
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.routes.qq import build_qq_router
 

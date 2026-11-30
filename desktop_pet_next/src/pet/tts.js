@@ -557,6 +557,7 @@ export function createTtsController({
         ttsPlaybackToken = token;
         statusPort.setRuntimeStatus("语音播放中", { mode: "speaking" });
         bubblePort.setPetMotion("speaking");
+        bubblePort.setAudioSpeaking?.(true);
         if (reply) presentTtsReplyText(displayText || prepared.text, { presentationKey, turnToken });
         logTtsTiming("playback-started", {
           requestMs: prepared.requestMs,
@@ -566,6 +567,7 @@ export function createTtsController({
       });
     } finally {
       if (ttsPlaybackToken === token) ttsPlaybackToken = 0;
+      bubblePort.setAudioSpeaking?.(false);
       settingsPort.scheduleSettingsSnapshot();
       // A cancelled play() can settle after another reply has acquired the player.
       if (ttsObjectUrl === objectUrl) {
@@ -598,8 +600,10 @@ export function createTtsController({
     if (turnToken !== undefined && !chatPort.isTurnActive(turnToken)) return;
     if (presentationKey !== undefined) bubblePort.markSpeechUnitPresented(presentationKey);
     lifecycle.clearTimeout(bubblePort.bubbleTimer);
-    if (bubblePort.bubbleKind === "reply" && els.bubbleText.textContent === text) return;
-    bubblePort.showBubbleText(text, { transient: false, kind: "reply" });
+    const normalizedText = String(text || "").trim();
+    if (!normalizedText) return;
+    if (bubblePort.bubbleKind === "reply" && String(els.bubbleText?.textContent || "").trim() === normalizedText) return;
+    bubblePort.showBubbleText(normalizedText, { transient: false, kind: "reply" });
   }
 
   function discardPreparedTtsAudio(prepared) {
@@ -687,6 +691,7 @@ export function createTtsController({
   }
 
   function stopTtsAudio() {
+    bubblePort.setAudioSpeaking?.(false);
     if (!els.voicePlayer) return;
     els.voicePlayer.pause();
     els.voicePlayer.removeAttribute("src");
@@ -712,6 +717,7 @@ export function createTtsController({
       bubblePort.setPetMotion("thinking");
       statusPort.setRuntimeStatus("语音生成中…", { mode: "thinking" });
     } else {
+      bubblePort.setAudioSpeaking?.(false);
       bubblePort.setPetMotion("idle");
       musicPort.scheduleMusicEmotionRestore();
       statusPort.updateActivityControls();

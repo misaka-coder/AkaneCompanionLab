@@ -23,9 +23,11 @@ artifact. Consumers never need that source root.
 
 ## Python Distribution Flow
 
-`requirements-packages.txt` is the authoritative, exact internal runtime
-release set. `requirements-runtime.txt` owns third-party dependencies, and
-`requirements.txt` includes both.
+`requirements-packages.txt` pins the Akane-owned runtime wheels named in the
+package supply manifest. `requirements.txt` and `requirements-backend.txt`
+include this same release set and their respective third-party requirements.
+Both runtime profiles pin `mini-racer` for the V8 worker and resolve its
+platform-specific wheel alongside the other third-party dependencies.
 
 Build a complete local wheelhouse:
 

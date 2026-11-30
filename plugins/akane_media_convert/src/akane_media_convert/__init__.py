@@ -11,10 +11,10 @@ import shutil
 import uuid
 from pathlib import Path
 
-from companion_v01.plugin_subprocess import PluginProcessRunner, stop_process  # noqa: F401
+from akane_plugin.processes import PluginProcessRunner, stop_process  # noqa: F401
 
 from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus
-from companion_v01.plugin_api import (
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     ManagedArtifactDraft,
     ManagedArtifactPayload,

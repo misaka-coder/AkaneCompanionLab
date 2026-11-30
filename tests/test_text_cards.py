@@ -11,21 +11,24 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw, ImageFont
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.tools.exposure.initial import initial_exposure_mode
 from companion_v01.channels.qq.delivery.artifacts import _qq_file_delivery_event_identity
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.image_materials import SessionImageMaterialResolver
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.materials.references.images import SessionImageMaterialResolver
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.tools.protocol.invocation import ToolInvocation
 from companion_v01.rendering.card_artwork import _font_paths, wrap_card_text
 from companion_v01.rendering.text_cards import TextCardDocument, layout_text_card
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.generated_media import InspectGeneratedFileToolHandler
-from companion_v01.tool_handlers.text_cards import RenderCardToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.generated_media import InspectGeneratedFileToolHandler
+from companion_v01.tools.handlers.text_cards import RenderCardToolHandler
 from tests.qq_card_fixtures import install_stationery_fixture
 from tests.test_qq_voice_delivery import FakeQQGateway
 
@@ -141,7 +144,7 @@ class TextCardTests(unittest.TestCase):
         with patch("companion_v01.rendering.text_cards._font_paths", side_effect=RuntimeError("chinese_font_unavailable")):
             self.assertFalse(self.handler.capability_status()["enabled"])
             self.assertIn("chinese_font_unavailable", self.run_card().followup_context)
-        with patch("companion_v01.tool_handlers.text_cards.paint_text_card", side_effect=OSError("F:/private/secret")):
+        with patch('companion_v01.tools.handlers.text_cards.paint_text_card', side_effect=OSError("F:/private/secret")):
             result = self.run_card()
             self.assertIn("card_render_failed", result.followup_context)
             self.assertNotIn("private", result.followup_context)
@@ -163,7 +166,7 @@ class TextCardTests(unittest.TestCase):
             canvas = paint_text_card(*args, **kwargs)
             stopped = True
             return canvas
-        with patch("companion_v01.tool_handlers.text_cards.paint_text_card", side_effect=paint):
+        with patch('companion_v01.tools.handlers.text_cards.paint_text_card', side_effect=paint):
             result = self.run_card(replace(self.context, cancel_requested=lambda: stopped))
         self.assertFalse(self.artifacts(result))
         self.assertFalse(list(self.service.base_dir.rglob("*.tmp")))
@@ -184,15 +187,15 @@ class TextCardTests(unittest.TestCase):
             selection = CapabilityRegistry().select(CapabilitySnapshot(mode), allowed_tool_names=("render_card",))
             self.assertIn("render_card", selection.tool_names)
         specs = build_openai_native_tool_specs({"render_card": self.handler})
-        from companion_v01.tool_scheduling import scheduled_tool_spec
+        from companion_v01.tools.scheduling.parameters import scheduled_tool_spec
         self.assertEqual(specs[0]["function"]["parameters"], scheduled_tool_spec(self.handler.tool_spec()).input_schema)
-        self.assertIn("body", self.handler.build_prompt_instruction())
-        self.assertEqual(self.handler.default_exposure_mode, "on_demand")
+        self.assertEqual(initial_exposure_mode("render_card"), "on_demand")
 
     def test_real_chat_discovery_load_and_invoke_render_the_card(self):
-        from companion_v01.capability_exposure import directory_text, route_invocation
-        from companion_v01.engine_services.tool_rounds import resolve_capability_selection
-        from companion_v01.tool_orchestration_engine import execute_tool_invocation, normalize_tool_invocation
+        from companion_v01.tools.exposure.projection import directory_text, route_invocation
+        from companion_v01.tools.exposure.resolution import resolve_capability_selection
+        from companion_v01.tools.execution.dispatch import execute_tool_invocation
+        from companion_v01.tools.protocol.parsing import normalize_tool_invocation
 
         engine = SimpleNamespace(tool_handlers={"render_card": self.handler}, capability_config_base_dir=self.root,
                                  store=self.store)
@@ -204,14 +207,22 @@ class TextCardTests(unittest.TestCase):
         self.assertNotIn("render_card", selection.schema_tool_names)
 
         def execute(call, selected=selection):
-            invocation = normalize_tool_invocation(engine, call, profile_user_id="owner",
+            invocation = ToolInvocation(name=call["type"],
+                arguments={key: value for key, value in call.items() if key != "type"})
+            invocation = normalize_tool_invocation(engine, invocation, profile_user_id="owner",
                                                    session_id="chat", capability_selection=selected)
+            self.assertIsNotNone(invocation)
+            self.assertEqual(invocation.source, "")
             return execute_tool_invocation(engine, invocation=invocation, profile_user_id="owner", session_id="chat",
                                            character_pack_id="reimu", client_context=client, visual_payload={},
                                            now_ts=1800000000, current_user_source_id="discovery-message")[0]
 
         loaded = execute({"type": "capability_load", "capability_ids": ["render_card"]})
-        contract = json.loads(loaded.followup_context.split("\n", 1)[1])["capabilities"][0]
+        bundle = loaded.tool_instruction_documents[0]
+        self.assertEqual(bundle["kind"], "capability_bundle")
+        self.assertEqual(bundle["members"][0]["id"], "render_card")
+        self.assertIn("title: string", bundle["members"][0]["content"])
+        self.assertIn("body: string", bundle["members"][0]["content"])
         call, selected = route_invocation({"type": "capability_invoke", "capability_id": "render_card",
             "arguments": {"title": "聊天里的图卡", "body": "工具能够正常调用。"}}, selection)
         rendered = execute(call, selected)

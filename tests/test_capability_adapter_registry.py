@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.capability_adapters.registry import CapabilityAdapterRegistry
+from capcore import CapabilityAdapterRegistry
 
 
 VALID_MANIFEST = """\

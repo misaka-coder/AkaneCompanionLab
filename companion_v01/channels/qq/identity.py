@@ -225,12 +225,27 @@ class QQIdentityRuntime:
         session_id: str = "",
     ) -> str:
         active_reply_mode = _safe_reply_mode(reply_mode, default=self.gateway.default_reply_mode)
-        lines = [f"qq.reply_delivery: {active_reply_mode}"]
-        master_qq = self.gateway.master_qq
-        if master_qq:
-            lines.append(f"qq.master_qq: {master_qq}")
+        lines: list[str] = []
+        if active_reply_mode != "text":
+            lines.append(f"qq.reply_delivery: {active_reply_mode}")
         lines.extend(self.gateway.consume_delivery_notes(session_id))
         return "\n".join(lines)
+
+
+def build_qq_stable_context(
+    *,
+    master_qq: Any = "",
+    group_identity_context: str = "",
+) -> str:
+    """Stable QQ session background that stays before append-only chat history."""
+    lines: list[str] = []
+    identity_text = str(group_identity_context or "").strip()
+    if identity_text:
+        lines.append(identity_text)
+    master_text = str(master_qq or "").strip()
+    if master_text:
+        lines.append(f"qq.master_qq: {master_text}")
+    return "\n".join(lines)
 
 
 def _qq_sender_role(event: object) -> str:
@@ -239,3 +254,20 @@ def _qq_sender_role(event: object) -> str:
     sender = event.get("sender") if isinstance(event.get("sender"), dict) else {}
     role = str(sender.get("role") or "").strip().lower()
     return role if role in {"owner", "admin", "member"} else ""
+
+
+def resolve_qq_actor_relation(*, client_mode, actor_stable_id, master_qq):
+    """Derive the current QQ sender's verified relation to the assistant.
+
+    This is a request-local host fact.  It is intentionally separate from the
+    durable message record so MemCore keeps platform identity as its source of
+    truth without accumulating a relation label on every historical message.
+    """
+
+    if str(getattr(client_mode, "value", client_mode) or "").strip().lower() != "qq_text":
+        return ""
+    actor_id = str(actor_stable_id or "").strip()
+    owner_qq = str(master_qq or "").strip()
+    if owner_qq in {"", "0"} or not actor_id.startswith("qq:"):
+        return ""
+    return "owner" if actor_id == f"qq:{owner_qq}" else "participant"

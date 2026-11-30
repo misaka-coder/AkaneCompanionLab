@@ -1,107 +1,62 @@
-# 工程承重约束与子系统地图 v1
+# 工程边界与关键接线
 
-> **这份文档给谁看**：任何（人或 AI）准备改后端核心链路（对话回合、工具调用、提示词、输出归一化、能力门控、workspace）之前，先读这一篇。
->
-> 它不替代各功能的详细设计文档（见文末「详细文档索引」），而是把**散落在脑子里、违反就会出事的承重约束**集中写下来。`docs/akane_project_manifesto.md` 讲"为什么做"（哲学），这篇讲"碰哪些地方会塌"（工程不变量）。
->
-> 维护规则：发现新的承重约束或踩坑就补进来；写错比不写更糟，**只写你已在代码里验证过的事实**，拿不准的标注「待证」。
+这份文档记录当前核心链路中需要一起核对的事实，不增加另一套权限、预算或开发审批。模块入口以[后端开发地图](../companion_v01/README.md)和各模块 README 为准；历史执行单说明当时的设计与验证，旧文件名不代表当前实现位置。
 
----
+## 回复表现与工具决策
 
-## 一、最高优先级不变量（违反 = 体验或主流程崩坏）
+最终表现由 [replies](../companion_v01/replies/README.md) 规范化并投影给客户端，text/say/style、情绪、活动和实际声音等字段沿各自链路消费。改工具协议时要同时验证最终文字、表情和语音仍能交付；纯文字降级不能冒充完整表现已经成功。
 
-### INV-1 表达层不可丢（这是真不变量）
-- **约束**：桌宠/QQ 的**角色表现**——情绪 `emotion`、说话 `speech/speech_segments`、音乐控制 `activity`、人设 `persona`、好感度信号 `state_request`、场景立绘 `scene/character`——必须以结构化形式产出并进入真实渲染/播放链路（见 `companion_v01/final_output_engine.py::normalize_final_output`，字段契约见 `persona_profiles.toml`）。
-- **为什么承重**：这层是产品的灵魂。任何改动只要让"表情/音乐/人设/好感度"退化成纯文本或默认值，就是砍掉了陪伴体验。
-- **❌ 真正的禁止项**：**不准通过"关掉最终表现 JSON"来实现 native 工具调用**。曾在 `feature/monogatari-web` 上踩坑：一上 native tools 就把 json_mode 关了，导致模型只吐纯文本 speech，表情/音乐/人设/好感度全丢，已整体回退。
-- **✅ 允许且更优**：把"动作决策（工具）"与"角色表现"**解耦成两层协议**——工具走独立通道（native 或内部 ToolInvocation），表现 JSON 留在工具结果回来后的最终回复轮产出。"工具拿出去，表达留下"。**这不违反 INV-1，反而能同时提升工具稳定性和表现质量。** 设计与迁移见 `docs/tool_system_decoupling_v1.md`。
-- 注意区分两个命题：①"别弄丢表达层"=真不变量；②"工具必须永远当 JSON 里的一个字段"≠不变量（那只是当前实现，正在按解耦方案改）。
+工具决策与最终表现分别处理。提供商原生调用先在 [model_runtime](../companion_v01/model_runtime/README.md) 解码，工具解析/准备/执行归 [tools](../companion_v01/tools/README.md)，[engine_services/tool_protocol.py](../companion_v01/engine_services/tool_protocol.py) 只接入当前上下文。模型的一轮调用不要求同时生成完整的最终表现 JSON；可交付的工具前言沿原解析与渠道流事件处理。
 
-### INV-2 工具调用走"提出→校验→权限→执行→喂回"统一管线，独立项可并行，依赖项按轮推进
-- **约束**：同一决策可并行执行互不依赖的工具；有依赖的步骤等待真实结果后再进入下一轮。默认 `TOOL_ROUND_HARD_LIMIT=0`，合法工具调用持续执行，直到模型交付、用户停止或真实错误结束；只有显式配置正数才启用按实际工具批次计算的可选硬上限。带名称的工具调用即使参数错误、未知或被拒，也要成为普通结构化工具结果；只有 Provider 连续没有形成可表示决策时才使用 `CHAT_MODEL_DECISION_MAX_ATTEMPTS` 有界重试，且不消耗真实工具预算、不改变工具权限。不存在按工具家族扩容的软预算，也不存在宿主猜测的“终稿阶段”：合法工具调用就执行并继续，合法交付就返回，格式错误就带明确反馈重新决策。
-- **预算边界**：仅在显式启用有限硬上限时，到达上限的最后一批工具才先真实执行、记录并把结果喂回，随后关闭新工具并要求模型诚实交付。`TOOL_ROUND_WARNING_REMAINING` 也只对有限上限生效，在接近上限时解释一次 MemCore 结算与续作记录的原因，不改变工具权限；需要跨用户回合续做的编程任务应留下真实、可检查的项目记录，不伪造尚未产生的卡片/source ID。
-- **当前实现**：legacy provider/model 仍可用最终 JSON 的 `tool_call` 字段提出工具调用；已验证 native `web_search` 则走内部 `_native_tool_call` 载体，engine 消费后移除，公开 payload 不泄漏 `_tool_*` metadata。`tool_call` 仍是过渡兼容入口，正按 `docs/tool_system_decoupling_v1.md` 解耦为独立工具通道。
-- **不变的是管线契约**：无论工具调用来自旧 JSON 还是 native，都要归一成内部 `ToolInvocation` → schema 校验 → 能力/权限检查 → `execute` → `ToolResult` 喂回模型。**改这条管线改共享辅助，别只改一条循环。**
-- **入口**：`engine.py::process_turn`（非流式）与 `process_turn_stream`（流式）。两者的回合体已抽成共享辅助：`_prepare_tool_round_decision`（promote→normalize→分类拒绝）、`_record_tool_call_rejection`、工具执行。**改回合逻辑时改共享辅助，不要只改一条循环**（历史上这两条是复制粘贴，极易改出分歧）。
+生成失败与同轮恢复在 [agent/generation](../companion_v01/agent/README.md)；恢复反馈常量只在 [constants.py](../companion_v01/agent/generation/constants.py)。保留当前用户输入、已有结果与原请求上下文，不能因为一次格式修复重跑已完成的业务。
 
-### INV-3 工具失败必须**结构化反馈**，不准静默丢
-- **约束**：模型调了不存在/参数不合法的工具时，不能 `return None` 然后悄悄当作"没调工具"。要把"为什么没成 + 本轮可用工具是哪些"喂回模型，预算内让它重试。
-- **实现参考**：`tool_orchestration_engine.py::classify_tool_call_rejection` + `engine.py::_record_tool_call_rejection`，并 `logger.warning("tool_call_rejected ...")`。这是全库处理"失败"的范式，呼应 CLAUDE.md §4。
-- **延伸**：库里其他"出错没人知道"的地方应按同样范式改造。
+## 唯一回合、配对与真实结果
 
-### INV-4 缓存块只放**稳定内容**；易变状态进动态 user_prompt
-- **约束**：`prompt_builder.py` 里 `system_extra_blocks`（= provider 可能作为 system/cache block 处理的块）只放稳定或半稳定内容；当前最终回复链路只放视觉资源清单。
-- **易变状态**（语义记忆、阶段摘要、附件焦点、任务工作区、未总结原始消息、检索片段、当前视觉状态、当前用户消息、当前时间）一律进 **`user_prompt`（每轮重建，位于动态尾部）**。
-- **为什么承重**：把易变状态放进 system/cache 前缀，会降低 DeepSeek-like 自动前缀缓存命中；也可能出现"清理了/改了但 TTL 内还看得见"的幽灵 bug。已验证当前附件焦点走的是动态 user_prompt（`prompt_builder.py` 里以 `user.extra_context` 落在 user_prompt），清理下一轮即生效。
-- **投影不是一刀切**：动态尾部中的结果仍按场景决定展示形态。长、重复、可延后查阅的证据可以卡片化并提供稳定 ID/展开路径；短小且有即时操作价值的结果（如生成文件、播放器切换、发送状态、真实进度）应保留直接的结构化反馈。不能因为追求省 token，就把模型完成当前判断所需的信息改成无意义的占位符。
+[engine.py](../companion_v01/engine.py) 的同步/流式入口绑定同一个 [agent/runtime.py](../companion_v01/agent/runtime.py)。插件、私人作用域、Context 与记忆 guard 的进入/退出仍在公开入口；修改循环应改 Agent 的共享实现，并验证成功、异常、取消和消费者断开。
 
-### INV-5 能力门控**每轮**决定本轮可用工具
-- **约束**：本轮有哪些工具，由 `engine.py::_resolve_tool_handlers` → `CapabilityRegistry.select` 按 client 模式/profile/session 动态决定。一个"接上了"的工具，若本轮没被选进 handler 集合，**模型就调不到**。
-- **MCP 工具**：`promptExposed` 控制是否进提示词，**默认 False（opt-in）**（`local_capability_config.py`）。不要随手把默认翻成 True——会让所有 MCP 工具灌满提示词。
-- 详见 `docs/capability_registry_v1.md`、`docs/client_mode_capability_boundaries_v1.md`。
+同一模型决策可以提出多个工具调用。批次准入、并行调度和前台等待见 tools/scheduling，单次参数准备/执行见 tools/execution；后台任务与增量查询见 [jobs](../companion_v01/jobs/README.md)。工具错误、拒绝、未完成和真实终态按现有结果结构交回模型，不能静默丢弃或把 queued/running 当成功。默认无工具轮硬上限；显式配置的上限与警告由 [budget.py](../companion_v01/tools/scheduling/budget.py) 消费，本页不另外规定家族限制或强制交付阶段。
 
-### INV-6 路径/密钥/绝对路径不进 snapshot / 日志 / prompt
-- 见 CLAUDE.md §3。角色包读出的相对路径必须走 `safe_child_path`；Rust 写角色包用临时文件再 rename。
+任务登记、进程终态、模型看到结果和用户收到结果是四类事实。jobs 保存真实任务状态；Agent 在成功模型响应边界确认实际请求中的结果消费，渠道保存实际交付回执。原生工具调用/结果的身份与配对必须沿请求、trace、MemCore 和回放保留；不从一段摘要猜测任务已经执行。
 
-### INV-7 层级边界
-- UI 不直连后端/Tauri；后端不执行桌面端动作；桌面动作由前端执行（CLAUDE.md §3）。
-- 设置窗口唯一实现是 `desktop_pet_next` 的 `control-center-lab.html`；`settings.html` 只是兼容跳转页。
+## 历史、动态材料与压缩
 
----
+当前输入布局由 [prompts](../companion_v01/prompts/README.md) 的 builder/context 组织，提供商编码归 model_runtime。稳定提示、记忆 surface、当前动态材料与本轮工具追加各有原位置；不要按旧文档把所有记忆重新拼成每轮变化的 user_prompt。
 
-## 二、子系统地图（一行一个 + 关键文件 + 详细文档）
+同一任务的普通时间/播放/养成变化使用 PreparedTurn 中的原材料快照，工具集合与契约有自己的冻结绑定；身份、显式上下文或压缩代际等已有边界按原 key 刷新。[snapshot.py](../companion_v01/prompts/context/snapshot.py)说明如何读取/绑定，本页不增加新的刷新条件。
 
-| 子系统 | 职责 | 关键文件 | 详细文档 |
-|--------|------|----------|----------|
-| 对话回合编排 | 单轮对话的检索→生成→工具循环→交付 | `engine.py`（`process_turn` / `process_turn_stream` + 共享回合辅助） | `character_engine_blueprint_v1.md` |
-| LLM 运行时 | 流式/非流式 JSON 生成、缓存观测、JSON 容错 | `llm_runtime.py`；Anthropic 兼容垫片 `services/llm_client.py` | — |
-| 工具运行时 | 40 个工具 handler（`build_prompt_instruction`/`normalize_call`/`execute` 契约） | `tool_runtime.py` | — |
-| 工具编排 | 归一化、拒绝分类、轮次预算、QQ 媒体委派 | `tool_orchestration_engine.py` | — |
-| 输出归一化 | 把模型 JSON 落成 speech/emotion/activity/persona/… | `final_output_engine.py` | `akane_multimode_output_profiles_v1.md` |
-| 提示词构建 | 拼 system/user prompt、缓存分层、审计分段 | `prompt_builder.py` | — |
-| 能力系统 | 按模式/profile 选工具；MCP 适配器 | `local_capability_config.py`、`capability_*` | `capability_registry_v1.md`、`capability_adapter_v1.md` |
-| 客户端协议 | 模式（DESKTOP_PET / QQ_TEXT）与能力（AUDIO_PLAYBACK…） | `client_protocol.py` | `client-mode-architecture.md` |
-| 存储 | SQLite 落地：消息时间线、附件、任务、生成文件 | `store.py` | — |
+原始记忆、摘要、工具投影和模型请求证据由 [MemCore 接入](../companion_v01/memcore_integration/README.md) 与 MemCore 管理。普通历史维护和开放工具轮维护各按原机制执行；fork 使用实际提供商请求快照，不能另造一份看似相同的历史。修改阈值、投影或结果替换时，核对触发统计、当前开放回合、提交边界与下一次请求的前缀，避免把完整临时工具结果误计成已结算历史。
 
-### 四套"工作区/文件"概念——别搞混（这是公认的易混区）
-| 概念 | 是什么 | 模块 | 状态/要点 |
-|------|--------|------|-----------|
-| 附件收件箱 attachment_inbox | **用户发来的**材料（图片/文件），异步观察成摘要 | `attachment_inbox.py` | `ready/pending_observation/failed/cleared`；`focus_rank>0` 才进提示词；`clear` 置 `cleared` |
-| 生成文件 generated_files | 桌宠/工具**生成的产物**（compose 等，gen_001…），可交付 | `generated_files*.py` | 有交付状态 delivery |
-| 工作区文件 workspace_files | 工作目录里**真实磁盘文件**的读取/浏览层（仅 DESKTOP_PET） | `workspace_files.py` | 路径必须经安全校验 |
+工具卡片、分段读取和回读凭据服务于当前任务的继续判断。短小且需要立即消费的状态/产物保留其真实结构；同一内容不同时作为时间线事件和动态材料重复包装注入。历史渲染与实际最终输出协议分别由 prompts/history 和 replies 负责。
 
-> 这四套是"长得像、各管一摊"，不是冗余。改任意一套的清理/可见逻辑前，先确认**它注入提示词的状态过滤**（参 INV-4）和**前端展示的来源**是否一致。
+## 能力来源与调用授权
 
----
+[tools/exposure](../companion_v01/tools/README.md) 按实际客户端、身份、会话及已安装来源形成当轮能力选择。配置保存、只读目录、模型可见、服务可用和调用获准是不同阶段。客户端声明能力不等于授予权限，群存储身份也不替代真实发起人。
 
-## 三、"动这块之前先知道这件事"速查
+能力配置/审批见 [capabilities](../companion_v01/capabilities/README.md)，MCP 长连接与发现见 [mcp](../companion_v01/mcp/README.md)，插件代次与宿主接入见 [plugins](../companion_v01/plugins/README.md)。用现有已注入实例和有效配置，不另存一份工具登记表或确认请求库。
 
-- 设计或审查任何功能 → 同时检查三层结果：**模型表现优先**；用户真实表现是否到位；维护者/外部宿主是否能沿唯一权威契约继续迭代和正确接入。不要用内部代码量或抽象层数代替这三项验收。
-- 外部宿主接入先看 `docs/akane_host_integration_guide_v1.md`，再看 `docs/capability_registry_v1.md` 和 `docs/akane_multimode_output_profiles_v1.md`；先把最小契约守住，再谈新工具、新模式和更深的内部抽象。
-- 改**工具调用** → 先读 INV-1/2/3；改回合逻辑改**共享辅助**别只改一条循环。
-- 改**提示词/上下文** → 先读 INV-4；问自己"这是稳定的还是易变的"，决定进缓存块还是 user_prompt。
-- 加**新工具** → 实现 `BaseToolHandler` 三件套；确认它会被 `_resolve_tool_handlers` 在目标模式选中（INV-5）。
-- 改**输出字段** → 同时改 `persona_profiles.toml` 的字段契约 + `final_output_engine.py` 的归一化，否则字段会被丢。
-- 改**清理/可见性** → 确认后端状态过滤与前端展示来源一致；"还看得见"常是对话延续或前端没刷新，不一定是后端不同步（已验证 attachment/task 的清理在后端是一致的）。
+媒体/工作流接入分别在 capabilities/adapters/media、comfyui、workflows；时间线专用插件准备在 music/timeline/preparation。jobs 管任务/资产/恢复，adapter 管协议/绑定，实际文件交付归渠道。上游请求/结果和图像规范化直接使用依赖包契约。
 
----
+## 文件、工作台与开发项目
 
-## 四、已知的结构压力（是"已知"，不要顺手乱治）
+| 概念 | 实际负责模块 | 核对内容 |
+|---|---|---|
+| 用户输入附件 | [materials/inbox、ingest](../companion_v01/materials/README.md) | 来源/作者、登记、观察、可见性和清理 |
+| 工具/插件生成产物 | materials/generated、references | 句柄、来源/版本、实际文件、交付与回执 |
+| 材料工作台 | materials/workspace、reading | Inbox/Outputs 等材料目录、关注/分页和安全读取 |
+| 开发项目与源码 | [project_workspaces](../companion_v01/project_workspaces/README.md) | 当前项目选择、路径、搜索/补丁和执行 cwd |
 
-这些是公认的成长痛，正在分阶段处理，**别在不理解全局时擅自重构**：
+这些作用域各有用途。主人共享与群镜像由 [conversation/private](../companion_v01/conversation/private/README.md) 决定：私人对话文字进入群会话，不自动复制私人文件或授予读取权限。清理/可见性变更要一起核对后端状态过滤、模型材料和前端展示来源。
 
-1. **`engine.py` 是上帝类**（数千行，什么都管）。方向是逐步把"回合编排"等抽出去。流式/非流式两条循环的回合体已抽成共享辅助（第一步已做）。
-2. **大 JSON 把表达层全焊在一起**（INV-1）。是有代价的设计，但在找到"表情/动作能与工具调用共存"的方案前，不要拆。
-3. **静默漏斗**：工具拒绝已结构化，其他地方待逐个排查（INV-3）。
-4. **控制中心已切到真实数据 V2**。`control-center-lab.html` 直接加载 `src/control-center-v2/index.js`；断线时必须显示诚实空态/失败态，不得回退到 `mock-data.js`。`src/control-center-lab.js` 只是陈旧 import 的薄适配器，不得重新长出业务逻辑。
+## 进程、界面与数据边界
 
----
+Host/多 Bot 登记、单 Bot 装配、引擎服务接线和 HTTP 请求分别见 [host](../companion_v01/host/README.md)、[bots](../companion_v01/bots/README.md)、[engine_services](../companion_v01/engine_services/README.md)、[routes](../companion_v01/routes/README.md)。领域服务持有原状态；通用后台 worker 不替代持久任务，接口 builder 也不创建第二个业务权威。
 
-## 详细文档索引（按主题）
-- 哲学/自述：`akane_project_manifesto.md`
-- 角色引擎：`character_engine_blueprint_v1.md`
-- 能力系统：`capability_registry_v1.md`、`capability_adapter_v1.md`、`client_mode_capability_boundaries_v1.md`
-- 输出模式：`akane_multimode_output_profiles_v1.md`、`client-mode-architecture.md`
-- 附件/产物：`attachment_focus_inbox_v1.md`、`artifact_container_system_v1.md`
-- 工具系统解耦（进行中）：`tool_system_decoupling_v1.md`
-- 桌宠角色工坊：`desktop_pet_character_workshop_v1/README.md`
+界面通过既有服务/桥接访问后端，桌面动作通过现有设备/表现端口执行。设置窗口主实现为 control-center-lab.html；断线/不可用显示真实状态。图卡、资源和文件的制作，与发送/播放分别验证。
+
+改路径时保留实例所有权、角色包安全路径校验和原子写入；只暴露完成任务需要的路径/材料信息，凭据不进入公开快照或稳定提示。旧数据迁移与公开 SDK 兼容有实际消费者时保留，内部已迁移的源码路径不再增设转发门面。
+
+## 维护与验证
+
+按 [AGENTS.md](../AGENTS.md) 更新实际变动模块及交接两侧的地图，再选择必要检查。模型输入、业务实际结果、客户端表现和运行版本都需要可核对的证据；行数、目录数量或“接口返回 200”不能代替真实验收。
+
+[隔离后端 smoke](../scripts/smoke_core_backend.py)使用临时数据/配置、loopback 模型和本地命令验证真实启动、两轮聊天、记忆连续性与关闭。真实 QQ、原生桌宠、音频设备、外部模型和 ComfyUI 等服务另做对应验收。源码提交不自动切换运行进程，更新入口见[源码到运行实例](source_to_runtime_update_v1.md)。

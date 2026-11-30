@@ -11,11 +11,8 @@ from capcore_adapter_speech import (
     NormalizedASRSession,
     PCMStreamNormalizer,
 )
-from companion_v01.voice_runtime import (
-    VoiceASRBridgeResult,
-    VoiceASRRealtimeTurnCoordinator,
-    VoiceASRSessionBridge,
-)
+from companion_v01.voice.asr.bridge import VoiceASRBridgeResult, VoiceASRSessionBridge
+from companion_v01.voice.asr.realtime_turn import VoiceASRRealtimeTurnCoordinator
 from voicecore import (
     InputTurnStatus,
     TransitionResult,

@@ -4,12 +4,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.client_protocol import ClientMode
-from companion_v01.sticker_assets import StickerAssetService
-from companion_v01.tool_runtime import SendStickerToolHandler, ToolExecutionContext
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.characters.stickers import StickerAssetService
+from companion_v01.tools.handlers.generated_media import SendStickerToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = PROJECT_DIR / "web" / "assets"

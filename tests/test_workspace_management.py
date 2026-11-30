@@ -5,13 +5,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.capability_registry import MANAGE_GENERATED_FILE_TOOL_SPEC
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.tools.definitions.workspace import MANAGE_GENERATED_FILE_TOOL_SPEC
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
 from companion_v01.store import MemoryStore
-from companion_v01.tool_runtime import ManageGeneratedFileToolHandler
-from companion_v01.workspace_management import clear_workspace_files, list_workspace_files
+from companion_v01.tools.handlers.generated_media import ManageGeneratedFileToolHandler
+from companion_v01.materials.management import clear_workspace_files, list_workspace_files
 
 
 class _WorkspaceEngine:

@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01.bot_runtime_components.completion import _dispatch_host_job_completion
+from companion_v01.agent.completions.dispatch import _dispatch_host_job_completion
 from tests import test_plugin_background_followup as helpers
 
 
@@ -71,7 +71,7 @@ class QQCompletionRevocationTests(unittest.IsolatedAsyncioTestCase):
             self.release.set()
 
     async def test_revocation_in_final_delivery_hook_keeps_completed_model_but_sends_nothing(self):
-        from companion_v01.plugin_hooks import BEFORE_OUTBOUND_PLAN_HOOK
+        from companion_v01.plugins.contributions.hooks import BEFORE_OUTBOUND_PLAN_HOOK
 
         job = self.prepare_job(1, followup="required")
         def revoke(_envelope):
@@ -203,11 +203,12 @@ class DesktopCompletionRevocationTests(unittest.IsolatedAsyncioTestCase):
         await self.check_waiting_revocation(revoke_all=False, during_model=True)
 
     async def check_waiting_revocation(self, *, revoke_all, during_model=False):
-        from companion_v01.durable_session_queue import DurableSessionWorkQueue
-        from companion_v01.host_jobs import HostJobOwner, HostJobStore
+        from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+        from companion_v01.jobs.contracts import HostJobOwner
+        from companion_v01.jobs.store.service import HostJobStore
         from companion_v01.routes.think import build_think_router
-        from companion_v01.session_inbox import SessionInboxStore
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.conversation.inbox.service import SessionInboxStore
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         from tests.test_host_completion_batch import terminal_request
         from tests.test_plugin_events import _RouteEngine
 
@@ -283,8 +284,9 @@ class DesktopCompletionRevocationTests(unittest.IsolatedAsyncioTestCase):
 
 class CompletionModelScopeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from companion_v01.host_jobs import HostJobOwner, HostJobStore
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.jobs.contracts import HostJobOwner
+        from companion_v01.jobs.store.service import HostJobStore
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         from tests.test_host_completion_batch import terminal_request
 
         self.temp = tempfile.TemporaryDirectory()
@@ -297,17 +299,17 @@ class CompletionModelScopeTests(unittest.IsolatedAsyncioTestCase):
         self.coordinator = TurnCoordinator()
 
     def revoke(self):
-        from companion_v01.host_jobs import HostJobStore
+        from companion_v01.jobs.store.service import HostJobStore
         # A separately opened store proves there is no object-local grant cache.
         HostJobStore(self.root / "jobs.db").revoke_job_capability(self.job.job_id, owner=self.job.owner)
 
     def completion(self, payload):
-        from companion_v01.host_completion_batch import CompletionTurn
+        from companion_v01.agent.completions.continuation import CompletionTurn
         return CompletionTurn(payload, None, (self.job,), frozenset((self.job.job_id,)), self.jobs)
 
     async def test_real_engine_stops_between_side_effects_and_does_not_generate_again(self):
-        from companion_v01.tool_invocation import NATIVE_TOOL_CALLS_FIELD
-        from companion_v01.tool_runtime import ToolExecutionResult
+        from companion_v01.tools.protocol.invocation import NATIVE_TOOL_CALLS_FIELD
+        from companion_v01.tools.contracts import ToolExecutionResult
         from tests.test_turn_mainline_contract import _Harness, _tool_round_output
 
         output = _tool_round_output("", "write_fixture", "write-1")
@@ -331,7 +333,7 @@ class CompletionModelScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(event.get("type") == "tool_execution_cancelled" for event in frame["tool_events"]))
 
     async def test_real_engine_checks_after_before_tool_hook(self):
-        from companion_v01.plugin_hooks import BEFORE_TOOL_CALL_HOOK
+        from companion_v01.plugins.contributions.hooks import BEFORE_TOOL_CALL_HOOK
         from tests.test_turn_mainline_contract import _Harness, _tool_round_output
 
         harness = _Harness([_tool_round_output("", "write_fixture", "write-1")])
@@ -350,8 +352,8 @@ class CompletionModelScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_completion_revocation_cancels_its_admitted_child_job(self):
         from companion_v01.background_tasks import BackgroundTaskRunner
-        from companion_v01.host_tool_jobs import HostToolJobRuntime
-        from companion_v01.tool_runtime import ToolExecutionContext
+        from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+        from companion_v01.tools.contracts import ToolExecutionContext
         from tests.test_host_tool_jobs import _Engine, _Handler
 
         release = threading.Event()
@@ -418,8 +420,8 @@ class CompletionModelScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(network.call_args.kwargs["json"]["total_chunks"], 3)
 
     async def test_real_tool_orchestration_cancels_running_adapter_and_waits_for_cleanup(self):
-        from companion_v01.tool_invocation import ToolInvocation
-        from companion_v01.tool_orchestration_engine import execute_tool_invocation
+        from companion_v01.tools.protocol.invocation import ToolInvocation
+        from companion_v01.tools.execution.dispatch import execute_tool_invocation
         from tests import test_plugin_engine_bridge as bridge_helpers
 
         await bridge_helpers.PluginEngineBridgeTests.asyncSetUp(self)
@@ -456,9 +458,10 @@ class CompletionModelScopeTests(unittest.IsolatedAsyncioTestCase):
         import contextvars
         import time
 
-        from companion_v01.capability_registry import ExecutorBroker
-        from companion_v01.desktop_satellite import DesktopSatelliteService, _SatelliteConnection
-        from companion_v01.desktop_satellite_specs import SYSTEM_MEDIA_CONTROL_TOOL_SPEC as spec
+        from companion_v01.execution.broker.service import ExecutorBroker
+        from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+        from companion_v01.channels.desktop.satellite.models import _SatelliteConnection
+        from companion_v01.tools.definitions.desktop import SYSTEM_MEDIA_CONTROL_TOOL_SPEC as spec
 
         service = DesktopSatelliteService(instance_id="instance", token="test")
         connection = _SatelliteConnection("connection", "lease", "offer", asyncio.get_running_loop(),
@@ -496,7 +499,8 @@ class CompletionModelScopeTests(unittest.IsolatedAsyncioTestCase):
         import contextvars
         import time
 
-        from companion_v01.desktop_satellite import DesktopSatelliteService, _SatelliteConnection
+        from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+        from companion_v01.channels.desktop.satellite.models import _SatelliteConnection
 
         service = DesktopSatelliteService(instance_id="instance", token="test")
         connection = _SatelliteConnection("connection", "lease", "offer", asyncio.get_running_loop(),

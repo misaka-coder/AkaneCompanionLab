@@ -12,11 +12,11 @@ from unittest.mock import patch
 
 from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus, InvocationContext
 
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.channels.qq.delivery.artifacts import _hydrate_plugin_managed_artifact_events
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_api import (
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.instances.profiles import PluginSelection
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     CAPABILITY_PROMPT_INVOKE_PERMISSION,
     MANAGED_ARTIFACT_WRITE_PERMISSION,
@@ -27,23 +27,23 @@ from companion_v01.plugin_api import (
     PluginResultExperience,
     PluginResultPayload,
 )
-from companion_v01.plugin_contribution_policy import TrustedReadNetworkContributionPolicy
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_artifacts import (
+from companion_v01.plugins.contributions.policy import TrustedReadNetworkContributionPolicy
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.process.artifacts import (
     GenerationArtifactOutboxSink,
     artifact_handoff_scope,
     consume_generation_artifact,
 )
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_managed_artifacts import (
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.artifacts import (
     GeneratedFileManagedArtifactSink,
     ManagedArtifactError,
     ValidatedArtifact,
     validate_managed_artifact_draft,
 )
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 from companion_v01.store import MemoryStore
-from companion_v01.tool_runtime import ToolExecutionContext, ToolExecutionResult
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
 
 PLUGIN_ID = "akane.test.artifact"
 CAPABILITY_ID = f"{PLUGIN_ID}.chart.v1"
@@ -55,7 +55,7 @@ class DocumentMimeTests(unittest.TestCase):
             "csv": "text/csv", "txt": "text/plain", "html": "text/html", "json": "application/json",
             "lrc": "text/plain", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         }
-        with patch("companion_v01.plugin_managed_artifacts.mimetypes.guess_type", return_value=("application/x-unexpected", None)):
+        with patch("companion_v01.plugins.host_services.artifacts.mimetypes.guess_type", return_value=("application/x-unexpected", None)):
             for fmt, mime in mimes.items():
                 with self.subTest(fmt=fmt):
                     value = validate_managed_artifact_draft(ManagedArtifactDraft(data=b"test", title="document", output_format=fmt, mime_type=mime))
@@ -359,6 +359,69 @@ class PluginManagedArtifactTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await host.stop()
 
+    async def test_concurrent_same_name_artifacts_keep_bytes_and_cleanup_isolated(self) -> None:
+        for same_session in (False, True):
+            for fail_second in (False, True):
+                with self.subTest(same_session=same_session, fail_second=fail_second), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    store = MemoryStore(root / "store")
+                    services = [GeneratedFileService(
+                        base_dir=root / "outputs", store=store,
+                        attachment_service=AttachmentInboxService(store=store),
+                    ) for _ in range(2)]
+                    sessions = ["first", "first" if same_session else "second"]
+                    entered = 0
+                    barrier = asyncio.Event()
+                    destinations = []
+                    original_copy = ValidatedArtifact.copy_to_async
+
+                    async def coordinated_copy(artifact, target):
+                        nonlocal entered
+                        destinations.append(target.parent)
+                        entered += 1
+                        if entered == 2:
+                            barrier.set()
+                        await asyncio.wait_for(barrier.wait(), timeout=3)
+                        await original_copy(artifact, target)
+
+                    register_second = services[1].register_generated_artifact
+                    if fail_second:
+                        def register_second(**kwargs):
+                            raise RuntimeError("registration failed")
+
+                    with (
+                        patch.object(ValidatedArtifact, "copy_to_async", coordinated_copy),
+                        patch("companion_v01.plugins.host_services.artifacts.time.time", return_value=1800000000),
+                        patch.object(services[1], "register_generated_artifact", register_second),
+                    ):
+                        results = await asyncio.gather(*(
+                            GeneratedFileManagedArtifactSink(service).materialize(
+                                ManagedArtifactDraft(data=body, title="same report", output_format="txt", mime_type="text/plain"),
+                                context=InvocationContext("owner", session, "web"), capability_id=CAPABILITY_ID,
+                            ) for service, session, body in zip(services, sessions, (b"private first", b"second"))
+                        ), return_exceptions=True)
+                    self.assertNotEqual(destinations[0], destinations[1])
+                    self.assertIsInstance(results[0], dict)
+                    first = services[0].resolve_generated_artifact(
+                        profile_user_id="owner", session_id=sessions[0], target=results[0]["generated_handle"],
+                    )
+                    first_path = services[0].absolute_path(first)
+                    self.assertEqual(first_path.read_bytes(), b"private first")
+                    if fail_second:
+                        self.assertIsInstance(results[1], ManagedArtifactError)
+                        self.assertEqual([p for p in (root / "outputs").rglob("*") if p.is_file()], [first_path])
+                    else:
+                        self.assertIsInstance(results[1], dict)
+                        second = services[1].resolve_generated_artifact(
+                            profile_user_id="owner", session_id=sessions[1], target=results[1]["generated_handle"],
+                        )
+                        second_path = services[1].absolute_path(second)
+                        self.assertEqual(second_path.read_bytes(), b"second")
+                        self.assertTrue(services[0].manage_generated_files(
+                            profile_user_id="owner", session_id=sessions[0], targets=[first["generated_handle"]], action="delete",
+                        )["ok"])
+                        self.assertEqual(second_path.read_bytes(), b"second")
+
     async def test_cancelled_copy_is_drained_before_cleanup_and_never_registers(self) -> None:
         for outbox in (False, True):
             with self.subTest(outbox=outbox), tempfile.TemporaryDirectory() as temp_dir:
@@ -607,9 +670,9 @@ class PluginManagedArtifactTests(unittest.IsolatedAsyncioTestCase):
             await host.stop()
 
     async def test_portable_mime_is_independent_of_windows_file_associations(self):
-        from companion_v01.plugin_managed_artifacts import validate_managed_artifact_draft
+        from companion_v01.plugins.host_services.artifacts import validate_managed_artifact_draft
 
-        with patch("companion_v01.plugin_managed_artifacts.mimetypes.guess_type", return_value=("text/plain", None)):
+        with patch("companion_v01.plugins.host_services.artifacts.mimetypes.guess_type", return_value=("text/plain", None)):
             for fmt, mime in (("srt", "application/x-subrip"), ("vtt", "text/vtt"), ("zip", "application/zip")):
                 result = validate_managed_artifact_draft(
                     ManagedArtifactDraft(data=b"fixture subtitle", title="test", output_format=fmt, mime_type=mime)

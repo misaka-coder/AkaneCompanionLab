@@ -14,8 +14,9 @@
 
 > 2026-09-04 语义修订：本文早期记录中的“reasoning port 生成角色化正文后再由通知端口投递”
 > 仅代表当时的实现路径，不再是插件主动事件的目标设计。需要角色回应的事件必须进入宿主普通
-> Agent 回合；通知端口仅保留给已经确定文本的固定通知。新的权威契约见
-> `docs/plugin_first_class_host_pipeline_v1.md`。
+> Agent 回合；通知端口仅保留给已经确定文本的固定通知。当前入口见
+> [插件贡献](../companion_v01/plugins/docs/contributions.md)与[宿主回合端口](../companion_v01/plugins/docs/host_services.md#turns)，
+> 早期过程见[历史迁移](archive/plugin_system_v2_20260908/plugin_first_class_host_pipeline_v1.md)。
 
 当前涉及三个仓库：
 

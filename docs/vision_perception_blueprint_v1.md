@@ -1,5 +1,9 @@
 # Akane 视觉感知系统蓝图 V1
 
+> 后续更新：本文中的旧媒体赠礼/收藏、礼物观察与相关 store 接口已经退役，不应按此旧设计重新接线。现行边界见[退役记录](legacy_media_gifts_retirement_v1.md)。
+
+这是最初观察卡设计的历史记录。当前还支持聊天模型直接接收原图；现行职责、调用链和开发入口见 [视觉地图](../companion_v01/vision/README.md)。
+
 ## 目标
 
 视觉模型在本项目中的定位不是第二个 Akane，而是 Akane 的眼睛。
@@ -24,7 +28,7 @@ V1 只做两件事：
 
 ### 1. `VisionObservationService`
 
-位置：[companion_v01/vision_service.py](../companion_v01/vision_service.py:1)
+现行组合入口：[companion_v01/vision/service.py](../companion_v01/vision/service.py)
 
 职责：
 
@@ -36,7 +40,7 @@ V1 只做两件事：
 
 ### 2. `vision_observations` 缓存表
 
-位置：[companion_v01/store.py](../companion_v01/store.py:170)
+现行存储实现：[companion_v01/store/vision.py](../companion_v01/store/vision.py)
 
 核心字段：
 

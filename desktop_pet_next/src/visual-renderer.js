@@ -1,5 +1,7 @@
 import { createPortraitIdleAnimation } from './portrait-idle-animation.js';
 import { createPortraitTransition } from './portrait-transition.js';
+import { normalizeBubbleStyle } from './bubble-themes.js';
+import { classifyEmotionReaction, REACTION_DURATION_MS } from './pet-expression.js';
 
 const STATIC_RENDERER_MODE = "static_portrait";
 const LIVE2D_PENDING_MODE = "live2d_pending";
@@ -9,6 +11,7 @@ const VALID_MOTIONS = new Set([
   "thinking",
   "speaking",
   "click",
+  "headpat",
   "dragging",
   "drag-release",
   "thrown",
@@ -16,8 +19,7 @@ const VALID_MOTIONS = new Set([
   "hit-wall",
   "jump"
 ]);
-const DEFAULT_BUBBLE_STYLE = "soft";
-const VALID_BUBBLE_STYLES = new Set([DEFAULT_BUBBLE_STYLE, "paper", "clear", "dark"]);
+const REACTION_BLOCKED_MOTIONS = new Set(["dragging", "thrown", "click", "headpat", "jump"]);
 
 export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, onMotionUpdate, onIdleAnimationError } = {}) {
   let mode = STATIC_RENDERER_MODE;
@@ -26,6 +28,7 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
   let pendingExpression = null;
   let expressionLoadToken = 0;
   let currentMotion = DEFAULT_MOTION;
+  let reactionTimer = 0;
   const idleAnimation = createPortraitIdleAnimation({ stage, image, canIdle, onMotionUpdate, onError: onIdleAnimationError });
   const portraitTransition = createPortraitTransition({ image });
 
@@ -52,9 +55,10 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
     }
   }
 
-  function setExpression(entry, { force = false } = {}) {
+  function setExpression(entry, { force = false, react = true } = {}) {
     const next = normalizeExpressionEntry(entry);
     if (!next.url) return currentExpression;
+    const previousId = currentExpression?.id || "";
     const sameEntry = (entry) => entry?.id === next.id && entry?.url === next.url;
     if (!force && sameEntry(pendingExpression)) return next;
 
@@ -97,6 +101,10 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
         }
         setImageState("ready");
         idleAnimation.setExpression(next.idleBlink, {width:probe.naturalWidth,height:probe.naturalHeight});
+        if (react && previousId && previousId !== next.id) {
+          const reaction = classifyEmotionReaction(next.id);
+          if (reaction) triggerReaction(reaction);
+        }
       })
       .catch((error) => {
         if (token !== expressionLoadToken) return;
@@ -114,7 +122,10 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
 
   function setMotion(motion, { restart = false } = {}) {
     const next = normalizeMotion(motion);
-    if (restart && next === "click" && stage?.dataset.motion === "click") {
+    if (REACTION_BLOCKED_MOTIONS.has(next)) {
+      clearReaction();
+    }
+    if (restart && (next === "click" || next === "headpat") && stage?.dataset.motion === next) {
       stage.dataset.motion = DEFAULT_MOTION;
       void stage.offsetWidth;
     }
@@ -124,6 +135,43 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
     }
     idleAnimation.sync();
     return currentMotion;
+  }
+
+  function clearReaction() {
+    if (reactionTimer) {
+      clearTimeout(reactionTimer);
+      reactionTimer = 0;
+    }
+    if (stage) {
+      delete stage.dataset.reaction;
+    }
+  }
+
+  function triggerReaction(reaction) {
+    const next = String(reaction || "").trim();
+    const duration = REACTION_DURATION_MS[next];
+    if (!stage || !duration) return false;
+    if (REACTION_BLOCKED_MOTIONS.has(currentMotion) || stage.classList.contains("is-reaching")) {
+      return false;
+    }
+    const reduced = stage.ownerDocument?.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (reduced) return false;
+    if (reactionTimer) {
+      clearTimeout(reactionTimer);
+      reactionTimer = 0;
+    }
+    if (stage.dataset.reaction === next) {
+      delete stage.dataset.reaction;
+      void stage.offsetWidth;
+    }
+    stage.dataset.reaction = next;
+    reactionTimer = setTimeout(() => {
+      reactionTimer = 0;
+      if (stage?.dataset.reaction === next) {
+        delete stage.dataset.reaction;
+      }
+    }, duration);
+    return true;
   }
 
   function bindImageState() {
@@ -138,6 +186,7 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
 
   function clearExpression() {
     ++expressionLoadToken;
+    clearReaction();
     portraitTransition.finish();
     idleAnimation.setExpression(null);
     currentExpression = null;
@@ -152,6 +201,7 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
 
   function dispose() {
     ++expressionLoadToken;
+    clearReaction();
     portraitTransition.dispose();
     idleAnimation.dispose();
     image?.removeEventListener("load", handleImageLoad);
@@ -229,6 +279,8 @@ export function createVisualRenderer({ stage, image, onImageLoadError, canIdle, 
     setCharacterLabel,
     setExpression,
     setMotion,
+    triggerReaction,
+    clearReaction,
     setMusicMotion: idleAnimation.setMusic,
     syncIdleAnimation: idleAnimation.sync,
     setRendererMode,
@@ -331,9 +383,4 @@ function normalizePx(value, fallback, min, max) {
   const next = Number(value);
   if (!Number.isFinite(next)) return fallback;
   return Math.min(max, Math.max(min, next));
-}
-
-function normalizeBubbleStyle(value) {
-  const style = String(value || "").trim().toLowerCase();
-  return VALID_BUBBLE_STYLES.has(style) ? style : DEFAULT_BUBBLE_STYLE;
 }

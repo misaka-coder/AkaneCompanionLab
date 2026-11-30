@@ -10,5 +10,6 @@ pub(crate) async fn open_panel_window(app: AppHandle) -> Result<(), String> {
         (400.0, 580.0),
         (360.0, 420.0),
         false,
+        true,
     )
 }

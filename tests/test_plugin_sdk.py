@@ -13,16 +13,16 @@ from unittest.mock import AsyncMock, Mock
 from capcore import CapabilityResult, InvocationContext, SchemaDefinitionError
 
 from akane_plugin import Plugin, PluginManifest, ServiceDependency, ToolCallError, ToolContext, Tools
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider, ScopedPluginCapabilityPort
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_resources import ResourceInvocation, current_resource_invocation
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_runtime import ToolExecutionContext
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_host import FakeEntryPoint
-from tests.test_plugin_resources import services
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider, ScopedPluginCapabilityPort
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.resources import ResourceInvocation, current_resource_invocation
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.contracts import ToolExecutionContext
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_host import FakeEntryPoint
+from tests.support.plugin_resources import services
 
 
 class PublicSdkTests(unittest.IsolatedAsyncioTestCase):
@@ -309,8 +309,8 @@ class PublicSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ticks[-1], "stopped")
 
     def test_public_import_identity_and_author_errors(self):
-        from companion_v01.plugin_api import PluginManifest as LegacyManifest
-        from companion_v01.plugin_subprocess import PluginProcessRunner as LegacyRunner
+        from akane_plugin import PluginManifest as LegacyManifest
+        from akane_plugin.processes import PluginProcessRunner as LegacyRunner
         from akane_plugin import PluginProcessRunner
         self.assertIs(PluginManifest, LegacyManifest)
         self.assertIs(PluginProcessRunner, LegacyRunner)

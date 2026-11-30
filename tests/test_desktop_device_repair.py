@@ -10,12 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from PIL import Image
 
-from companion_v01.desktop_satellite_specs import DESKTOP_SCREENSHOT_TOOL_SPEC
-from companion_v01.executor_broker import BrokerExecutionResult
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_orchestration_engine import execute_tool_invocation
-from companion_v01.tool_runtime import DesktopSatelliteToolHandler
-from tests.test_plugin_resources import services
+from companion_v01.tools.definitions.desktop import DESKTOP_SCREENSHOT_TOOL_SPEC
+from companion_v01.execution.broker.contracts import BrokerExecutionResult
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.handlers.adapters import DesktopSatelliteToolHandler
+from tests.support.plugin_resources import services
 from tests.tauri_source import production_sources
 
 
@@ -81,7 +81,7 @@ class DesktopDeviceRepairTests(unittest.TestCase):
 
     def test_all_satellite_contracts_match_rust_wire_constants(self):
         import re
-        from companion_v01.desktop_satellite_specs import DESKTOP_SATELLITE_TOOL_SPECS
+        from companion_v01.tools.definitions.desktop import DESKTOP_SATELLITE_TOOL_SPECS
         sources = production_sources()
         for spec in DESKTOP_SATELLITE_TOOL_SPECS:
             prefix = spec.capability_id.upper()

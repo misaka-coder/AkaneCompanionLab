@@ -5,9 +5,9 @@ import unittest
 from unittest.mock import patch
 
 import config
-from companion_v01.managed_browser.sessions import ManagedBrowserSessionManager
-from companion_v01.engine_services import response_budget
-from tests.test_memcore_integration import _PromptContextEngine
+from companion_v01.browser.managed.sessions import ManagedBrowserSessionManager
+from companion_v01.prompts.context import budget as response_budget
+from tests.support.memcore import _PromptContextEngine
 from tests import test_response_context
 
 
@@ -63,8 +63,8 @@ class BrowserReadinessAdmissionTests(unittest.TestCase):
 class PromptBudgetAdmissionTests(unittest.TestCase):
     def test_unchanged_context_is_estimated_once_with_budget_enabled_or_disabled(self):
         for limit in (0, 1_000_000):
-            with self.subTest(limit=limit), patch.object(config, "MEMORY_BACKEND", "legacy"), \
-                    patch.object(config, "LLM_AUTO_COMPACT_TOKEN_LIMIT", limit), \
+            with self.subTest(limit=limit), patch.object(config, "MEMORY_BACKEND", "legacy"),\
+                    patch.object(config, "LLM_AUTO_COMPACT_TOKEN_LIMIT", limit),\
                     patch.object(response_budget, "_estimate_generation_context_tokens",
                         wraps=response_budget._estimate_generation_context_tokens) as estimate:
                 context = test_response_context.ResponseContextTests().prepare(_PromptContextEngine(memcore_manager=None))

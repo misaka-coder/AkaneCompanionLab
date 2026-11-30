@@ -5,9 +5,9 @@ import unittest
 from types import SimpleNamespace
 
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.client_protocol import ClientMode
-from companion_v01.llm_runtime import ChatJSONResult
-from companion_v01.plugin_event_delivery import apply_plugin_notification_output_policy
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.model_runtime.contracts import ChatJSONResult
+from companion_v01.channels.qq.delivery.plugin_notifications import apply_plugin_notification_output_policy
 from tests import test_final_json_repair as final_repair
 
 

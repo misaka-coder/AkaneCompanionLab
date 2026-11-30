@@ -4,16 +4,23 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
 from companion_v01.channels.qq import assembly as qq_assembly
 from companion_v01.channels.qq.context import QQMessageContext
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.plugin_agent_events import HostAgentEventRouter
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.plugin_turn_intents import HostJobTurnIntent, HostTurnIntent, HostTurnResult
+from companion_v01.channels.qq.preferences import QQSessionPreferences
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.queues.contracts import SessionWorkError
+from companion_v01.conversation.requests import HostTurnRequests
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.conversation.agent_messages import AgentMessageService
+from companion_v01.conversation.intents import HostJobTurnIntent, HostTurnIntent, HostTurnResult
 from companion_v01.routes import qq as qq_routes
 from companion_v01.routes import think as think_routes
-from companion_v01.session_inbox import SessionInboxStore
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.execution import ExecRunToolHandler
 
 
 def turn_intent(
@@ -50,7 +57,7 @@ class HostTurnRouterTests(unittest.IsolatedAsyncioTestCase):
             seen.append((request, dict(resolved)))
             return HostTurnResult(True, "completed", delivery_status="queued")
 
-        router = HostAgentEventRouter(lambda reference: {
+        router = HostTurnRequests(lambda reference: {
             "channel": "desktop_pet",
             "kind": "direct",
             "recipient": "desktop:session-1",
@@ -71,18 +78,22 @@ class HostTurnRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0][1]["session"], "session-1")
 
     async def test_unknown_channel_fails_without_fallback(self):
-        router = HostAgentEventRouter(lambda _reference: {"channel": "future_channel"})
+        router = HostTurnRequests(lambda _reference: {"channel": "future_channel"})
         result = await router.submit(turn_intent(reference="signed-ref"))
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "agent_event_channel_unavailable")
 
 
 class QQTurnRouterTests(unittest.IsolatedAsyncioTestCase):
-    def _build(self, *, session_work_queue=None, prefetch_calls=None):
+    def _build(self, *, session_work_queue=None, prefetch_calls=None, self_check=None):
         references = {
             "ref-master": {
                 "channel": "qq", "kind": "direct", "recipient": "user:987654321",
                 "session": "master", "profile": "master", "character": "reimu",
+            },
+            "ref-stranger": {
+                "channel": "qq", "kind": "direct", "recipient": "user:123",
+                "session": "qq_pri_123", "profile": "qq_123", "character": "reimu",
             },
             "ref-group": {
                 "channel": "qq", "kind": "group", "recipient": "group:87",
@@ -90,10 +101,17 @@ class QQTurnRouterTests(unittest.IsolatedAsyncioTestCase):
                 "character": "reimu", "actor": "qq:123", "actor_profile": "qq_user_123",
             },
         }
-        host_router = HostAgentEventRouter(references.get)
+        host_router = HostTurnRequests(references.get)
 
         class Gateway:
             master_qq = "987654321"
+
+            def self_check(self):
+                return self_check() if self_check is not None else {"ok": True, "status": "connected"}
+
+            def __init__(self):
+                self._preferences = QQSessionPreferences(state_path=None,
+                    default_character_pack_id=lambda: "reimu", default_reply_mode=lambda: "text")
 
             def context_from_delivery_context(self, payload):
                 return QQMessageContext(
@@ -172,7 +190,7 @@ class QQTurnRouterTests(unittest.IsolatedAsyncioTestCase):
                 "frame": {"speech": "事件分析"},
             }
 
-        with unittest.mock.patch.object(qq_assembly, "_process_qq_turn_streaming", side_effect=complete_turn):
+        with patch.object(qq_assembly, "_process_qq_turn_streaming", side_effect=complete_turn):
             result = await router.submit(
                 turn_intent(
                     reference="ref-group",
@@ -193,6 +211,56 @@ class QQTurnRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【插件事件来源链接】", payload["extra_context"])
         self.assertIn("不是用户提交的媒体下载请求", payload["extra_context"])
         self.assertNotIn("【链接素材预处理结果】", payload["extra_context"])
+
+    async def test_offline_finance_news_is_not_enqueued_or_processed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SessionInboxStore(Path(temp_dir) / "inbox.db")
+
+            def defer(coroutine):
+                coroutine.close()
+                return types.SimpleNamespace(done=lambda: False)
+
+            queue = DurableSessionWorkQueue(store, schedule_task=defer)
+            router = self._build(
+                session_work_queue=queue,
+                self_check=lambda: {"ok": False, "status": "account_offline"},
+            )
+            with patch.object(qq_assembly, "_process_qq_turn_streaming") as process:
+                result = await router.submit(turn_intent(
+                    reference="ref-group", source="akane.finance", event_type="finance.news",
+                ))
+            self.assertFalse(result.ok)
+            self.assertEqual(result.reason, "qq_delivery_account_offline")
+            self.assertEqual(result.delivery_status, "not_sent")
+            self.assertFalse(store.claim_next("qq_group_shared_87\0qq_group_shared_87", worker_id="test")["ok"])
+            process.assert_not_called()
+
+    async def test_queued_finance_news_rechecks_online_before_model_execution(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SessionInboxStore(Path(temp_dir) / "inbox.db")
+
+            def defer(coroutine):
+                coroutine.close()
+                return types.SimpleNamespace(done=lambda: False)
+
+            queue = DurableSessionWorkQueue(store, schedule_task=defer)
+            online = True
+            router = self._build(
+                session_work_queue=queue,
+                self_check=lambda: {"ok": online, "status": "connected" if online else "account_offline"},
+            )
+            result = await router.submit(turn_intent(
+                reference="ref-group", source="akane.finance", event_type="finance.news",
+            ))
+            self.assertTrue(result.ok)
+            self.assertEqual(result.delivery_status, "queued")
+            online = False
+            claimed = store.claim_next("qq_group_shared_87\0qq_group_shared_87", worker_id="test")
+            self.assertTrue(claimed["ok"])
+            with patch.object(qq_assembly, "_process_qq_turn_streaming") as process:
+                with self.assertRaisesRegex(SessionWorkError, "qq_delivery_account_offline"):
+                    await queue._source_handlers["qq"]("qq_group_shared_87\0qq_group_shared_87", claimed["items"])
+            process.assert_not_called()
 
     async def test_job_completion_is_frozen_in_the_session_inbox(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -286,8 +354,74 @@ class DesktopTurnRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.ok)
         self.assertEqual(turn_payloads[0]["turn_kind"], "plugin_event")
         self.assertEqual(turn_payloads[0]["plugin_external_event"]["data"], {"label": "喝水"})
+        self.assertEqual(turn_payloads[0]["actor_stable_id"], "host:plugin_event")
+        self.assertEqual(turn_payloads[0]["actor_profile_user_id"], "master")
+        self.assertEqual(turn_payloads[0]["authorization_profile_user_id"], "master")
         self.assertEqual(delivered_frames[0]["speech"], "该喝水啦")
         self.assertNotIn("_debug", delivered_frames[0])
+
+    async def test_signed_desktop_event_preserves_policy_owner_through_agent_scope(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            refs = ConversationReferenceAuthority(root / "refs.key", instance_id="test")
+            router = HostTurnRequests(refs.resolve)
+            store = SessionInboxStore(root / "inbox.db")
+
+            def defer(coroutine):
+                coroutine.close()
+                return types.SimpleNamespace(done=lambda: False)
+
+            queue = DurableSessionWorkQueue(store, schedule_task=defer)
+            think_routes.build_think_router(
+                engine=types.SimpleNamespace(), public_guard=types.SimpleNamespace(),
+                runtime_metrics=types.SimpleNamespace(), log_event=lambda *a, **k: None,
+                session_work_queue=queue,
+                plugin_agent_event_handler_registrar=router.register_channel,
+            )
+            # A non-master profile proves this uses the signed conversation,
+            # rather than hard-coding an owner or trusting event body fields.
+            reference = refs.issue_desktop(
+                profile_user_id="desktop-owner", session_id="desk-1", character_pack_id="reimu")
+            result = await router.submit(turn_intent(
+                reference=reference, source="host.agent_messages", event_type="agent.message",
+                idempotency_key="agent-message:authority", requires_queue=True,
+                data={"actor_profile_user_id": "forged-owner"},
+            ))
+            self.assertTrue(result.ok, result)
+            item = store.claim_next("desktop-owner\0desk-1", worker_id="test")["item"]
+            payload = item.payload["turn_payload"]
+            self.assertEqual(payload["actor_stable_id"], "host:plugin_event")
+            self.assertEqual(payload["actor_profile_user_id"], "desktop-owner")
+            self.assertEqual(payload["authorization_profile_user_id"], "desktop-owner")
+            context = ToolExecutionContext(
+                "desktop-owner", "desk-1", 0, {}, character_pack_id="reimu",
+                client_mode="desktop_pet", request_context=payload,
+            )
+            service = AgentMessageService(engine=None, subagent_jobs=None)
+            scope = service.context_scope(context)
+            self.assertEqual(scope.actor_profile_user_id, "desktop-owner")
+            self.assertEqual(scope.authorization_profile_user_id, "desktop-owner")
+            # Child storage is not the permission owner. Check the real Shell
+            # approval resolver without executing any host command.
+            child_context = ToolExecutionContext(
+                "child-namespace", "child-namespace", 0, {}, client_mode="desktop_pet",
+                request_context={"actor_stable_id": scope.actor_stable_id,
+                    "actor_profile_user_id": scope.actor_profile_user_id,
+                    "authorization_profile_user_id": scope.authorization_profile_user_id},
+            )
+            handler = ExecRunToolHandler(execution_provider=None, config_base_dir=root)
+            for mode, allowed, asks in (
+                ("trusted_auto_allow", True, False),
+                ("ask_each_time", False, True),
+                ("disabled", False, False),
+            ):
+                with self.subTest(mode=mode):
+                    saved = save_capability_approval_modes(
+                        base_dir=root, profile_user_id="desktop-owner", modes={"ops": mode})
+                    self.assertTrue(saved["ok"], saved)
+                    decision = handler._permission_decision(child_context, {"command": "echo test"})
+                    self.assertEqual(decision.allowed, allowed)
+                    self.assertEqual(decision.requires_user_decision, asks)
 
 
 class ConversationReferenceAuthorityTests(unittest.TestCase):
@@ -309,15 +443,15 @@ class ConversationReferenceAuthorityTests(unittest.TestCase):
                     character_pack_id="reimu",
                 ).to_turn_payload(),
             )
-            first = PluginConversationReferenceAuthority(key_path, instance_id="personal")
+            first = ConversationReferenceAuthority(key_path, instance_id="personal")
             reference = first.issue(context)
-            resolved = PluginConversationReferenceAuthority(key_path, instance_id="personal").resolve(reference)
+            resolved = ConversationReferenceAuthority(key_path, instance_id="personal").resolve(reference)
             self.assertEqual(resolved["session"], "master")
             self.assertIsNone(first.resolve(reference[:-1] + ("A" if reference[-1] != "A" else "B")))
 
     def test_group_reference_preserves_host_verified_causal_actor(self):
         with tempfile.TemporaryDirectory() as temp:
-            authority = PluginConversationReferenceAuthority(Path(temp) / "key", instance_id="personal")
+            authority = ConversationReferenceAuthority(Path(temp) / "key", instance_id="personal")
             reference = authority.issue_qq(
                 profile_user_id="qq_group_shared_87",
                 session_id="qq_group_shared_87",

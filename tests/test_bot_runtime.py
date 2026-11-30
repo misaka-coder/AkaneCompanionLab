@@ -9,25 +9,27 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import config
-from companion_v01.bot_registry import BotRegistry, BotRegistryError
-from companion_v01.bot_profile import BotConfig, BotQQChannelConfig
-from companion_v01.bot_runtime import BotRuntime, BotRuntimeFactory
-from companion_v01.bot_runtime_components.completion import _host_job_completion_request
+from companion_v01.host.registry import BotRegistry, BotRegistryError
+from companion_v01.bots.profiles import BotConfig, BotQQChannelConfig
+from companion_v01.bots.runtime import BotRuntime
+from companion_v01.bots.assembly import BotRuntimeFactory
+from companion_v01.conversation.job_completions import host_job_completion_request as _host_job_completion_request
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.host_bot_bootstrap import build_host_bot_registry
-from companion_v01.instance_profile import instance_context_from_bot_config
-from companion_v01.instance_runtime import bind_instance_runtime
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_agent_events import HostAgentEventRouter
-from companion_v01.plugin_turn_intents import HostTurnResult
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.settings_overrides import RuntimeConfigView, SettingsOverrideStore
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.host.bootstrap import build_host_bot_registry
+from companion_v01.instances.profiles import instance_context_from_bot_config
+from companion_v01.instances.binding import bind_instance_runtime
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.conversation.requests import HostTurnRequests
+from companion_v01.conversation.intents import HostTurnResult
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.configuration.overrides import RuntimeConfigView, SettingsOverrideStore
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 
 
 class _FakePluginHost:
@@ -104,7 +106,7 @@ def _runtime(bot_id: str = "bot-a") -> tuple[BotRuntime, _FakePluginHost, _FakeE
         settings_override_store=SimpleNamespace(),
         desktop_satellite_service=SimpleNamespace(),
         plugin_runtime=plugin_host,
-        plugin_agent_event_router=HostAgentEventRouter(lambda _reference: None),
+        turn_requests=HostTurnRequests(lambda _reference: None),
         extension_management_service=SimpleNamespace(),
         plugin_capability_source=SimpleNamespace(),
         engine=engine,
@@ -151,7 +153,7 @@ def _leased_runtime(root: Path, bot_id: str) -> tuple[BotRuntime, _FakePluginHos
         settings_override_store=SimpleNamespace(),
         desktop_satellite_service=SimpleNamespace(),
         plugin_runtime=plugin_host,
-        plugin_agent_event_router=HostAgentEventRouter(lambda _reference: None),
+        turn_requests=HostTurnRequests(lambda _reference: None),
         extension_management_service=SimpleNamespace(),
         plugin_capability_source=SimpleNamespace(),
         engine=engine,
@@ -393,11 +395,13 @@ class BotRuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             recover=lambda: order.append("settle-execution") or 1,
         )
         runtime.host_subagent_jobs = SimpleNamespace(
+            bind_loop=Mock(),
             recover=lambda: order.append("resume-subagents") or 1,
         )
 
         await runtime.start()
 
+        runtime.host_subagent_jobs.bind_loop.assert_called_once_with(asyncio.get_running_loop())
         self.assertEqual(order, ["bind-delivery", "settle-execution", "resume-subagents", "deliver"])
 
     async def test_terminal_host_job_becomes_contextual_agent_event(self) -> None:
@@ -464,7 +468,7 @@ class BotRuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 artifacts=[{"handle": "generated-file:image-1"}],
             )
             observed: list[tuple] = []
-            agent_router = HostAgentEventRouter(
+            agent_router = HostTurnRequests(
                 lambda reference: {
                     "channel": "qq",
                     "kind": "direct",
@@ -485,7 +489,7 @@ class BotRuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             background = BackgroundTaskRunner({"host-jobs": 1})
             self.addCleanup(background.close)
             runtime.job_store = store
-            runtime.plugin_agent_event_router = agent_router
+            runtime.turn_requests = agent_router
             runtime.host_tool_jobs = HostToolJobRuntime(
                 engine=engine,
                 store=store,
@@ -630,13 +634,13 @@ class BotRuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         runtime, _plugins, engine, _followups = _runtime()
         order = []
         original_close = engine.close
-        original_signal = runtime.plugin_agent_event_router.request_shutdown
-        original_drain = runtime.plugin_agent_event_router.aclose
+        original_signal = runtime.turn_requests.request_shutdown
+        original_drain = runtime.turn_requests.aclose
         def signal():
             order.append("turn-signal")
             original_signal()
         async def queue_close(**kwargs):
-            self.assertTrue(runtime.plugin_agent_event_router._closing)
+            self.assertTrue(runtime.turn_requests._closing)
             order.append("queue-close")
             return {"status": "stopped"}
         async def drain():
@@ -646,8 +650,8 @@ class BotRuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("turn-drained", order)
             order.append("engine-close")
             return original_close()
-        runtime.plugin_agent_event_router.request_shutdown = signal
-        runtime.plugin_agent_event_router.aclose = drain
+        runtime.turn_requests.request_shutdown = signal
+        runtime.turn_requests.aclose = drain
         runtime.session_work_queue = SimpleNamespace(close=queue_close)
         engine.close = close
         result = await runtime.stop()
@@ -778,7 +782,8 @@ class BotRuntimeFactoryMultiBotTests(unittest.TestCase):
             assets_dir=Path(__file__).resolve().parents[1] / "web" / "assets",
         )
         runtimes: list[BotRuntime] = []
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # Execution is a host-config setting, not a per-Bot runtime override.
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(config, "EXECUTION_ENABLED", True):
             root = Path(temp_dir)
             try:
                 root.joinpath("bots.toml").write_text(
@@ -896,6 +901,52 @@ care_enabled = true
                 self.assertTrue(
                     all(runtime.job_store.database_path == runtime.engine.store.db_path for runtime in runtimes)
                 )
+                # Factory completion must finish all late bindings before start_all.
+                for runtime in runtimes:
+                    with self.subTest(bot_id=runtime.bot_id):
+                        engine = runtime.engine
+                        self.assertIs(engine.job_store, runtime.job_store)
+                        self.assertIs(engine.memcore_manager.reference_store, runtime.job_store)
+                        self.assertIs(engine.turn_coordinator, runtime.turn_coordinator)
+                        self.assertIs(engine.session_inbox_store, runtime.session_inbox_store)
+                        for name in (
+                            "host_tool_jobs", "host_subagent_jobs",
+                            "host_execution_jobs", "host_workflow_jobs",
+                        ):
+                            with self.subTest(service=name):
+                                jobs = getattr(runtime, name)
+                                self.assertIsNotNone(jobs)
+                                self.assertIs(getattr(engine, name), jobs)
+                                self.assertIs(jobs.store, runtime.job_store)
+                        self.assertIs(runtime.host_tool_jobs.engine, engine)
+                        continuation = engine.goal_continuation
+                        self.assertIsNotNone(continuation)
+                        self.assertIs(continuation.engine, engine)
+                        self.assertIs(continuation.goal_service, engine.goal_service)
+                        self.assertIs(continuation.coordinator, runtime.turn_coordinator)
+                        self.assertIs(continuation.queue, runtime.session_work_queue)
+                        self.assertIs(continuation.turn_requests, runtime.turn_requests)
+                        self.assertIs(engine.tool_handlers["manage_goal"].continuation, continuation)
+                        self.assertIs(runtime.host_subagent_jobs.goal_continuation, continuation)
+                        for name in (
+                            "open_memory", "browse_memory", "read_memory_timeline",
+                            "list_memory_conversations", "project_inspect", "write_file",
+                            "apply_patch", "manage_goal", "manage_question", "initiative_rule",
+                        ):
+                            with self.subTest(handler=name):
+                                self.assertIs(engine.tool_handlers[name].reference_store, runtime.job_store)
+                        execution_jobs = runtime.host_execution_jobs
+                        self.assertIs(execution_jobs.turn_coordinator, runtime.turn_coordinator)
+                        self.assertIs(execution_jobs.goal_service, engine.goal_service)
+                        provider = engine.tool_handlers["run_command"].execution_provider
+                        self.assertIsNotNone(provider)
+                        for name in ("run_command", "read_task_output", "cancel_task", "write_command_input"):
+                            with self.subTest(handler=name):
+                                handler = engine.tool_handlers[name]
+                                self.assertIs(handler.execution_job_runtime, execution_jobs)
+                                self.assertIs(handler.reference_store, runtime.job_store)
+                                self.assertIs(handler.execution_provider, provider)
+                        self.assertEqual(provider.store._terminal_observer, execution_jobs.observe_terminal)
                 self.assertTrue(all(runtime.engine.stable_system_blocks_provider() == () for runtime in runtimes))
                 self.assertEqual(
                     [runtime.desktop_pet_character_resources.public_prefix for runtime in runtimes],
@@ -905,14 +956,10 @@ care_enabled = true
                         "/api/bots/bot-c/desktop-pet-character-packs",
                     ],
                 )
-                self.assertEqual(
-                    [runtime.engine.gift_service.public_prefix for runtime in runtimes],
-                    [
-                        "/api/bots/bot-a/user-assets",
-                        "/api/bots/bot-b/user-assets",
-                        "/api/bots/bot-c/user-assets",
-                    ],
-                )
+                for runtime in runtimes:
+                    self.assertFalse(hasattr(runtime.engine, "gift_service"))
+                    self.assertFalse(hasattr(runtime.engine, "artifact_service"))
+                    self.assertFalse((runtime.engine.base_dir / "user_assets").exists())
 
                 async def run_lifecycle() -> tuple[dict[str, Any], dict[str, Any]]:
                     started = await registry.start_all(timeout_seconds=5.0)
@@ -937,7 +984,7 @@ care_enabled = true
 class AppBootstrapContractTests(unittest.TestCase):
     def test_app_has_one_runtime_factory_and_no_direct_bot_constructors(self) -> None:
         source = (  # noqa: PTH123 - repository source under test
-            __import__("pathlib").Path(__file__).resolve().parents[1] / "companion_v01" / "app.py"
+            __import__("pathlib").Path(__file__).resolve().parents[1] / "companion_v01" / "host" / "application.py"
         ).read_text(encoding="utf-8")
 
         self.assertIn("BotRuntimeFactory(", source)
@@ -960,7 +1007,7 @@ class AppBootstrapContractTests(unittest.TestCase):
             self.assertNotIn(constructor, source)
 
     def test_bot_factory_captures_saved_model_settings_without_mutating_global_config(self) -> None:
-        source = (Path(__file__).resolve().parents[1] / "companion_v01" / "bot_runtime_components" / "factory.py").read_text(encoding="utf-8")
+        source = (Path(__file__).resolve().parents[1] / "companion_v01" / "bots" / "assembly.py").read_text(encoding="utf-8")
 
         self.assertIn("saved_model_settings = model_store.load()", source)
         self.assertIn("settings.with_model_service(saved_model_settings)", source)

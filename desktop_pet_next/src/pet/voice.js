@@ -79,7 +79,6 @@ export function createVoiceController({
   function setVoiceVolume(value) {
     state.voiceVolume = clamp(Number(value), 0, 1);
     if (els.voicePlayer) els.voicePlayer.volume = state.voiceVolume;
-    if (els.musicPlayer) els.musicPlayer.volume = state.voiceVolume;
     statePort.scheduleSave(0);
     settingsPort.scheduleSettingsSnapshot();
   }

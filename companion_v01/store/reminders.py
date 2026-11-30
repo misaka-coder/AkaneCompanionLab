@@ -1,22 +1,11 @@
+"""Reminder persistence, claiming and row conversion."""
 from __future__ import annotations
 
-import json
-import logging
-import re
-import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from ..text_utils import infer_time_of_day, timestamp_to_date_label
 
 
 class ReminderStoreMixin:
@@ -66,8 +55,6 @@ class ReminderStoreMixin:
             )
         return dict(reminder)
 
-
-
     def claim_due_reminders(
         self,
         *,
@@ -105,8 +92,6 @@ class ReminderStoreMixin:
                 )
         return [self._row_to_reminder(dict(row), status="fired", fired_at=effective_now_ts) for row in rows]
 
-
-
     def list_reminders(
         self,
         *,
@@ -131,8 +116,6 @@ class ReminderStoreMixin:
         with self._connect() as conn:
             rows = conn.execute("\n".join(query), tuple(params)).fetchall()
         return [self._row_to_reminder(dict(row)) for row in rows]
-
-
 
     def cancel_reminder(
         self,
@@ -170,3 +153,24 @@ class ReminderStoreMixin:
                 ),
             )
         return self._row_to_reminder(dict(row), status="cancelled", fired_at=effective_cancelled_at)
+
+    def _row_to_reminder(
+        self,
+        row: dict[str, Any],
+        *,
+        status: str | None = None,
+        fired_at: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "reminder_id": row["reminder_id"],
+            "profile_user_id": row["profile_user_id"],
+            "session_id": row["session_id"],
+            "content": row["content"],
+            "due_ts": int(row["due_ts"]),
+            "date_label": row["date_label"],
+            "time_of_day": row["time_of_day"],
+            "raw_time_text": row.get("raw_time_text", "") or "",
+            "status": status or row.get("status", "pending") or "pending",
+            "created_at": int(row["created_at"]),
+            "fired_at": int(fired_at if fired_at is not None else row.get("fired_at", 0) or 0),
+        }

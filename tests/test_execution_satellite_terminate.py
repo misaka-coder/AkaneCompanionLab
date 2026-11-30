@@ -9,19 +9,23 @@ from unittest.mock import patch
 
 from capcore import PermissionDecision
 
-from companion_v01.capability_approval import CapabilityApprovalStore, build_approval_request_fingerprint
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.desktop_satellite import DesktopSatelliteService
-from companion_v01.desktop_satellite_specs import (
+from companion_v01.capabilities.authorization.requests import (
+    CapabilityApprovalStore,
+    build_approval_request_fingerprint,
+)
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.tools.definitions.desktop import (
     DESKTOP_SATELLITE_TOOL_SPECS,
     SYSTEM_PROCESS_TERMINATE_TOOL_SPEC,
     desktop_satellite_spec,
 )
-from companion_v01.local_capability_config import save_capability_approval_modes
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_orchestration_engine import _satellite_permission_gate, execute_tool_invocation
-from companion_v01.tool_runtime import DesktopSatelliteToolHandler
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.execution.permissions import _satellite_permission_gate
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.handlers.adapters import DesktopSatelliteToolHandler
 
 SPEC = SYSTEM_PROCESS_TERMINATE_TOOL_SPEC
 
@@ -199,6 +203,7 @@ class SatelliteApprovalGateTests(unittest.TestCase):
                     character_pack_id="", visual_payload={}, now_ts=0,
                     request_context={
                         "actor_profile_user_id": "master",
+                        "client_mode": "qq_text", "actor_stable_id": "qq:10001",
                         "qq_delivery_context": {"is_group": True, "group_id": 123, "user_id": 10001},
                     },
                 )
@@ -225,7 +230,7 @@ class SatelliteApprovalGateTests(unittest.TestCase):
         )
         engine = _engine(self.base_dir)
         with patch(
-            "companion_v01.capcore_runtime.resolve_permission_for_profile",
+            'companion_v01.capabilities.authorization.permissions.resolve_permission_for_profile',
             return_value=denied,
         ):
             gated = self._gate(engine, 1234)
@@ -290,7 +295,7 @@ class SatelliteApprovalGateTests(unittest.TestCase):
 class SatelliteTerminateDispatchTests(unittest.TestCase):
     def test_owner_group_uses_actor_policy_and_reaches_terminate_broker(self) -> None:
         import config
-        from companion_v01.capability_registry import BrokerExecutionResult
+        from companion_v01.execution.broker.contracts import BrokerExecutionResult
 
         with tempfile.TemporaryDirectory() as tmp:
             engine = _engine(Path(tmp))
@@ -308,6 +313,7 @@ class SatelliteTerminateDispatchTests(unittest.TestCase):
                     character_pack_id="", visual_payload={}, now_ts=0,
                     request_context={
                         "actor_profile_user_id": "master",
+                        "client_mode": "qq_text", "actor_stable_id": "qq:10001",
                         "qq_delivery_context": {"is_group": True, "group_id": 1, "user_id": 10001},
                     },
                 )

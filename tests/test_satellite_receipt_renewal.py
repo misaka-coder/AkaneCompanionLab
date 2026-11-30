@@ -3,9 +3,10 @@ import asyncio
 from dataclasses import replace
 import unittest
 
-from companion_v01.desktop_satellite import DesktopSatelliteService, _SatelliteConnection
-from companion_v01.desktop_satellite_specs import SYSTEM_MEDIA_CONTROL_TOOL_SPEC as SPEC
-from companion_v01.capability_registry import ExecutorBroker
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.channels.desktop.satellite.models import _SatelliteConnection
+from companion_v01.tools.definitions.desktop import SYSTEM_MEDIA_CONTROL_TOOL_SPEC as SPEC
+from companion_v01.execution.broker.service import ExecutorBroker
 
 
 class SatelliteReceiptRenewalTests(unittest.IsolatedAsyncioTestCase):

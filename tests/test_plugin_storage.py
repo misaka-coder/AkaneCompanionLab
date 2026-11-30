@@ -10,8 +10,8 @@ from typing import Any, Callable
 
 from capcore import CapabilityDescriptor, CapabilityResult, HealthStatus, InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_api import (
+from companion_v01.instances.profiles import PluginSelection
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     CAPABILITY_PROMPT_INVOKE_PERMISSION,
     NETWORK_READ_PERMISSION,
@@ -19,12 +19,12 @@ from companion_v01.plugin_api import (
     PLUGIN_STORAGE_WRITE_PERMISSION,
     PluginManifest,
 )
-from companion_v01.plugin_contribution_policy import (
+from companion_v01.plugins.contributions.policy import (
     TrustedReadNetworkContributionPolicy,
     TrustedStatefulPluginContributionPolicy,
 )
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_storage import InstancePluginStorageService
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.storage import InstancePluginStorageService
 
 
 PLUGIN_ID = "akane.test.storage"
@@ -436,7 +436,7 @@ class TrustedStatefulStoragePolicyTests(unittest.TestCase):
         self.assertFalse(policy.validate_manifest(manifest).accepted)
 
     def test_accepts_network_storage_and_artifact_permissions(self) -> None:
-        from companion_v01.plugin_api import MANAGED_ARTIFACT_WRITE_PERMISSION
+        from akane_plugin import MANAGED_ARTIFACT_WRITE_PERMISSION
         policy = self._policy()
         manifest = PluginManifest(
             plugin_id=PLUGIN_ID,

@@ -1,5 +1,7 @@
 # Petdesk Release Start Entry M53
 
+历史阶段记录（2026-07-08，M53）；2026-11-08第107组全文核验，因真实测试读文原位保留。Release wrapper与BuildFirst是显式兼容入口，不把Dev或Next正式入口改为Release；旧12项/CheckOnly/DryRun只是当时检查，不是本轮真窗/模型验收。build helper的DryRun不构建，但wrapper随后进入starter，其DryRun前仍可能启动后端/请求health，不能泛称整条命令无副作用。Sources Checked旧M51路径保历史定位，现[归档验收](archive/petdesk_startup_release_20260708/petdesk_release_runtime_acceptance_m51.md)及[同组历史](archive/README.md#petdesk-启动门禁与release-阶段记录)补导航；当前见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

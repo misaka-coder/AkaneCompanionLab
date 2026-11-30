@@ -1,0 +1,96 @@
+/* Shared frosted-glass card & control surface tokens for all Settings pages.
+ * .settings-main and .settings-body deliberately remain transparent so the
+ * continuous desk illustration breathes through the margins and gaps, while
+ * every card sits on a crisp translucent surface for high text legibility.
+ */
+.settings-body :is(.summary, .block, .state-block) {
+  border-color: var(--desk-card-border, var(--line));
+  border-radius: 16px;
+  backdrop-filter: blur(var(--desk-card-blur, 16px));
+  -webkit-backdrop-filter: blur(var(--desk-card-blur, 16px));
+  box-shadow: var(--desk-panel-shadow), var(--desk-card-highlight, none);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.settings-body :is(.summary, .block):hover {
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--desk-card-border, var(--line)));
+}
+
+.settings-body :is(.summary, .block) h2 {
+  font-family: var(--desk-serif, Georgia, serif);
+  letter-spacing: 0.02em;
+}
+
+.settings-body .settings-card-subtle {
+  background: var(--desk-card-bg-subtle, rgba(var(--panel-rgb), 0.74));
+  border-radius: 12px;
+}
+
+.settings-scope {
+  background: var(--desk-pill-bg, rgba(var(--panel-rgb), 0.78));
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.settings-body :is(.mode-button, .primary-button, .secondary-button, .chip-button, .segment-btn, .choice-button) {
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+}
+
+.settings-body :is(.mode-button, .primary-button, .secondary-button, .chip-button, .segment-btn, .choice-button):active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.settings-body :is(.mode-button.primary, .primary-button) {
+  box-shadow: 0 2px 10px rgba(var(--accent-rgb, 168, 132, 79), 0.16);
+}
+
+.settings-body :is(.mode-button.primary, .primary-button):hover:not(:disabled) {
+  box-shadow: 0 4px 14px rgba(var(--accent-rgb, 168, 132, 79), 0.24);
+}
+
+.settings-body .list-tag {
+  background: var(--desk-pill-bg, rgba(var(--panel-rgb), 0.6));
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.settings-body .list-tag[data-tone="ok"] {
+  background: color-mix(in srgb, var(--ok, var(--success, #4f8a63)) 12%, transparent);
+}
+
+.settings-body .list-tag[data-tone="warn"] {
+  background: color-mix(in srgb, var(--warn, var(--warning, #b38429)) 13%, transparent);
+}
+
+.settings-body .list-tag[data-tone="err"] {
+  background: color-mix(in srgb, var(--err, var(--danger, #b1504a)) 12%, transparent);
+}
+
+.settings-body .rows .list-row {
+  transition: background 0.14s ease;
+}
+
+.settings-body .rows .list-row:hover {
+  background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+}
+
+.settings-body :is(input[type="text"], input[type="number"], input[type="url"], input[type="password"], select, textarea) {
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.settings-body :is(input[type="text"], input[type="number"], input[type="url"], input[type="password"], select, textarea):focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb, 168, 132, 79), 0.16);
+}
+
+.settings-body :is(input[type="checkbox"], input[type="radio"], input[type="range"]) {
+  accent-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-body :is(.summary, .block, .state-block, .mode-button, .primary-button, .secondary-button, .chip-button, .segment-btn, .choice-button, .rows .list-row, input, select, textarea) {
+    transition: none;
+  }
+}
+

@@ -10,17 +10,17 @@ from array import array
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.generated_files import GeneratedFileService
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.generated.service import GeneratedFileService
 from companion_v01.store import MemoryStore
 from tests.generated_artifact_fixtures import register_text_artifact
-from companion_v01.tool_runtime import (
+from companion_v01.tools.handlers.generated_media import (
     InspectGeneratedFileToolHandler,
     InspectMediaInfoToolHandler,
     ManageGeneratedFileToolHandler,
     SendFileToolHandler,
-    ToolExecutionContext,
 )
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 def _write_test_wav(path: Path, *, sample_rate: int = 1000) -> None:
@@ -444,9 +444,9 @@ class GeneratedFileTests(unittest.TestCase):
                 return Result()
 
             with (
-                patch("companion_v01.generated_files.shutil.which", return_value="ffprobe"),
+                patch("companion_v01.materials.media_inspection.shutil.which", return_value="ffprobe"),
                 patch(
-                    "companion_v01.generated_files_media.subprocess.run",
+                    "companion_v01.materials.media_inspection.subprocess.run",
                     side_effect=fake_run,
                 ),
             ):
@@ -789,14 +789,6 @@ class GeneratedFileTests(unittest.TestCase):
         self.assertEqual(result.stream_events[0]["file"]["handle"], "file_001")
         self.assertEqual(result.stream_events[1]["file"]["generated_id"], "generated::1")
         self.assertIn("send_file ok", result.followup_context)
-
-    def test_send_file_tool_instruction_explains_material_and_result_selection(self) -> None:
-        instruction = SendFileToolHandler(generated_file_service=object()).build_prompt_instruction()
-
-        self.assertIn("原始材料", instruction)
-        self.assertIn("gen_ 是工具生成的结果", instruction)
-        self.assertIn("用户只要结果时不要顺带发送原始材料", instruction)
-        self.assertIn("一次选择多个", instruction)
 
     def test_send_file_tool_handler_carries_desktop_delivery_action(self) -> None:
         class FakeGeneratedService:

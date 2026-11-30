@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.deployment_security import AdminWriteAuth
+from companion_v01.host.security.deployment import AdminWriteAuth
 from companion_v01.routes.scene import build_scene_router
 from companion_v01.scene.contracts import Snapshot, StoryCatalogResponse
 

@@ -145,7 +145,7 @@ pub(crate) fn sanitize_voice_notes(value: Option<&str>) -> String {
     let text = value.unwrap_or("").replace(['\r', '\n'], " ");
     let text = text.trim();
     if text.is_empty() {
-        return "由控制中心设置。".to_string();
+        return "由桌面设置。".to_string();
     }
     let lowered = text.to_ascii_lowercase();
     if lowered.contains("api_key")
@@ -154,7 +154,7 @@ pub(crate) fn sanitize_voice_notes(value: Option<&str>) -> String {
         || lowered.contains("token")
         || text.contains("://")
     {
-        return "由控制中心设置。".to_string();
+        return "由桌面设置。".to_string();
     }
     text.chars().take(160).collect()
 }

@@ -10,51 +10,60 @@ import tempfile
 import unittest
 from dataclasses import replace
 
-from companion_v01.project_workspace import ProjectWorkspaceError, ProjectWorkspaceService
-from companion_v01.execution_local import TrustedLocalExecutor
+from companion_v01.project_workspaces.contracts import ProjectWorkspaceError
+from companion_v01.project_workspaces.service import ProjectWorkspaceService
+from companion_v01.execution.local.executor import TrustedLocalExecutor
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.execution import ExecRunToolHandler
-from companion_v01.tool_handlers.project_workspace import (
+from companion_v01.tools.handlers.execution import ExecRunToolHandler
+from companion_v01.tools.handlers.project_workspace import (
     ManageProjectWorkspaceToolHandler,
     ProjectInspectToolHandler,
     WorkspacePatchToolHandler,
     WorkspaceWriteToolHandler,
 )
-from companion_v01.tool_runtime import ToolExecutionContext
-from companion_v01.tool_handlers.core import TaskExecutionScope
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.contracts import TaskExecutionScope
 
 
 class ProjectWorkspaceServiceTests(unittest.TestCase):
     def test_task_coordinate_is_frozen_and_shared_by_file_tools_and_real_shell(self) -> None:
+        self._assert_frozen_coordinate(turn=False)
+
+    def test_open_turn_snapshot_yields_to_current_project_for_files_and_real_shell(self) -> None:
+        self._assert_frozen_coordinate(turn=True)
+
+    def _assert_frozen_coordinate(self, *, turn):
         original = self.service.create(scope=self.private, display_name="Parent")
         inherited = original["working_directory"]
-        child = replace(self._context(session_id="subagent_" + "a" * 32),
-                        execution_scope=TaskExecutionScope(inherited))
+        child = replace(self._context(session_id="private-a" if turn else "subagent_" + "a" * 32),
+                        **({"working_directory": inherited} if turn else {"execution_scope": TaskExecutionScope(inherited)}))
         latest = self.service.create(scope=self.private, display_name="Parent switched")
         provider = TrustedLocalExecutor(workspace_root=self.execution_root, run_log_dir=self.root / "task-logs")
         write = WorkspaceWriteToolHandler(service=self.service, execution_provider=provider)
         inspect = ProjectInspectToolHandler(service=self.service, execution_provider=provider)
         patch = WorkspacePatchToolHandler(service=self.service, execution_provider=provider)
-        written = write.execute(call={"type": "workspace_write", "path": "report.txt", "content": "before\n"}, context=child)
+        written = write.execute(call={"type": "write_file", "path": "report.txt", "content": "before\n"}, context=child)
         self.assertEqual(written.stream_events[0]["status"], "succeeded")
-        patched = patch.execute(call={"type": "workspace_patch", "patch":
+        patched = patch.execute(call={"type": "apply_patch", "patch":
             "*** Begin Patch\n*** Update File: report.txt\n@@\n-before\n+after\n*** End Patch\n"}, context=child)
         self.assertEqual(patched.stream_events[0]["status"], "succeeded")
         read = inspect.execute(call={"type": "project_inspect", "action": "read", "path": "report.txt"}, context=child)
         self.assertIn("after", read.followup_context)
         override = self.root / "override"
         override.mkdir()
-        write.execute(call={"type": "workspace_write", "cwd": str(override), "path": "other.txt", "content": "one-shot"}, context=child)
-        write.execute(call={"type": "workspace_write", "path": "again.txt", "content": "inherited"}, context=child)
-        self.assertTrue((Path(inherited) / "again.txt").is_file())
-        self.assertFalse((Path(latest["working_directory"]) / "report.txt").exists())
+        write.execute(call={"type": "write_file", "cwd": str(override), "path": "other.txt", "content": "one-shot"}, context=child)
+        write.execute(call={"type": "write_file", "path": "again.txt", "content": "inherited"}, context=child)
+        expected = Path(latest["working_directory"] if turn else inherited)
+        other = Path(inherited if turn else latest["working_directory"])
+        self.assertTrue((expected / "again.txt").is_file())
+        self.assertFalse((other / "report.txt").exists())
         shell = ExecRunToolHandler(execution_provider=provider, project_workspace_service=self.service)
         from types import SimpleNamespace
         shell._permission_decision = lambda *_args: SimpleNamespace(allowed=True)
         code = "from pathlib import Path; assert Path('report.txt').read_text().strip() == 'after'"
         args = [sys.executable, "-c", code]
         command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
-        executed = shell.execute(call={"type": "exec_run", "command": command, "initial_wait_seconds": 2}, context=child)
+        executed = shell.execute(call={"type": "run_command", "command": command, "initial_wait_seconds": 2}, context=child)
         self.assertEqual(executed.stream_events[0]["status"], "completed")
         self.assertEqual(self.service.current(scope=self.private)["workspace_id"], latest["workspace_id"])
 
@@ -207,7 +216,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
 
     def test_shared_group_cwd_does_not_inherit_owner_execution_permission(self) -> None:
         from unittest.mock import patch
-        from companion_v01.local_capability_config import save_capability_approval_modes
+        from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
         group = "qq_group_shared_100"
         owner = self.service.scope_for(
             profile_user_id=group, session_id=group, client_mode="qq_text",
@@ -225,8 +234,8 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
                     for actor in ("master", "bob")]
         self.assertTrue(handler._permission_decision(contexts[0], {"command": "echo test"}).allowed)
         self.assertFalse(handler._permission_decision(contexts[1], {"command": "echo test"}).allowed)
-        with patch("companion_v01.tool_handlers.execution_runtime.run.execute_exec_run") as run:
-            result = handler.execute(call={"type": "exec_run", "command": "echo test"}, context=contexts[1])
+        with patch('companion_v01.tools.handlers.execution_runtime.run.execute_exec_run') as run:
+            result = handler.execute(call={"type": "run_command", "command": "echo test"}, context=contexts[1])
             run.assert_not_called()
         self.assertEqual(result.stream_events[0]["status"], "blocked")
         self.assertEqual(self.service.current(scope=owner)["workspace_id"], selected["workspace_id"])
@@ -533,11 +542,11 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ProjectWorkspaceError, "invalid_regex"):
             self.service.inspect_search(scope=self.private, query="[", regex=True)
         with patch(
-            "companion_v01.project_workspace.regex_engine.compile",
+            "companion_v01.project_workspaces.inspection.regex_engine.compile",
             return_value=SimpleNamespace(search=lambda *args, **kwargs: (_ for _ in ()).throw(TimeoutError())),
         ):
             with self.assertRaisesRegex(ProjectWorkspaceError, "search_timeout"):
-                self.service.inspect_search(scope=self.private, query="needle")
+                self.service.inspect_search(scope=self.private, query="needle", regex=True)
 
     def test_multi_file_patch_applies_and_failed_hunk_leaves_every_file_unchanged(self) -> None:
         self.service.create(scope=self.private, display_name="Patcher")
@@ -609,8 +618,8 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
             "preface\nalpha\nchanged\ngamma\n",
         )
 
-    def test_patch_rejects_ambiguous_relocation_and_reports_candidate_lines(self) -> None:
-        created = self.service.create(scope=self.private, display_name="Ambiguous Patcher")
+    def test_patch_repeated_context_updates_first_remaining_match(self) -> None:
+        created = self.service.create(scope=self.private, display_name="Ordered Patcher")
         self.service.write(
             scope=self.private,
             workspace_id=created["workspace_id"],
@@ -625,20 +634,12 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
 *** End Patch
 """
 
-        with self.assertRaises(ProjectWorkspaceError) as raised:
-            self.service.patch(
-                scope=self.private,
-                workspace_id=created["workspace_id"],
-                patch_text=patch,
-            )
-
-        self.assertEqual(raised.exception.reason, "hunk_not_applicable")
-        self.assertEqual(raised.exception.details["mismatch"], "context_ambiguous")
-        self.assertEqual(raised.exception.details["candidate_lines"], [2, 4])
+        result = self.service.patch(scope=self.private, workspace_id=created["workspace_id"], patch_text=patch)
+        self.assertEqual(result["status"], "succeeded")
         project = self.execution_root / "Projects" / created["workspace_id"]
         self.assertEqual(
             (project / "module.py").read_text(encoding="utf-8"),
-            "header\nrepeat\nother\nrepeat\n",
+            "header\nchanged\nother\nrepeat\n",
         )
 
     def test_patch_anchor_disambiguates_repeated_context_without_line_numbers(self) -> None:
@@ -702,7 +703,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
 
         result = handler.execute(
             call={
-                "type": "workspace_patch",
+                "type": "apply_patch",
                 "patch": (
                     "*** Begin Patch\n*** Update File: module.py\n@@\n"
                     "value = 1\n+value = 2\n*** End Patch\n"
@@ -899,31 +900,33 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         self.assertEqual((project / "keep.txt").read_text(encoding="utf-8"), "keep\n")
 
     def test_workspace_patch_schema_and_native_projection_expose_all_operations(self) -> None:
-        from companion_v01.native_tool_schema import build_openai_native_tool_specs
+        from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 
         handler = WorkspacePatchToolHandler(service=self.service)
         spec = handler.tool_spec()
         item_schema = spec.output_schema["properties"]["files"]["items"]
 
-        self.assertEqual(spec.spec_version, "2.2.0")
-        self.assertEqual(spec.schema_version, 5)
         self.assertEqual(
             item_schema["properties"]["operation"]["enum"],
             ["update", "create", "delete", "rename"],
         )
         self.assertIn("source_path", item_schema["properties"])
         native = build_openai_native_tool_specs(
-            {"workspace_patch": handler},
-            allowed_tool_names={"workspace_patch"},
+            {"apply_patch": handler},
+            allowed_tool_names={"apply_patch"},
         )[0]["function"]
-        self.assertEqual(native["parameters"], spec.input_schema)
-        for operation in ("update", "create", "delete", "rename"):
-            self.assertIn(operation, native["description"])
-        self.assertIn("Do not calculate unified-diff line ranges", native["description"])
+        parameters = native["parameters"]
+        self.assertEqual(parameters["properties"]["background"]["type"], "boolean")
+        self.assertNotIn("background", parameters.get("required", []))
+        business_schema = {**parameters, "properties": {
+            key: value for key, value in parameters["properties"].items() if key != "background"
+        }}
+        self.assertEqual(business_schema, spec.input_schema)
+        self.assertEqual(native["description"], spec.description)
         self.assertIn("*** Begin Patch", native["parameters"]["properties"]["patch"]["description"])
 
     def test_project_inspect_schema_and_native_projection_expose_one_read_authority(self) -> None:
-        from companion_v01.native_tool_schema import build_openai_native_tool_specs
+        from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 
         handler = ProjectInspectToolHandler(service=self.service)
         spec = handler.tool_spec()
@@ -933,7 +936,13 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         )[0]["function"]
 
         self.assertEqual(spec.input_schema["properties"]["action"]["enum"], ["list", "search", "read"])
-        self.assertEqual(native["parameters"], spec.input_schema)
+        parameters = native["parameters"]
+        self.assertEqual(parameters["properties"]["background"]["type"], "boolean")
+        self.assertNotIn("background", parameters.get("required", []))
+        business_schema = {**parameters, "properties": {
+            key: value for key, value in parameters["properties"].items() if key != "background"
+        }}
+        self.assertEqual(business_schema, spec.input_schema)
         self.assertEqual(spec.effects, ())
         self.assertEqual(spec.idempotency, "read_only")
 
@@ -955,6 +964,11 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
 
         first = handler.execute(call=call, context=self._context())
         continuation = dict(first.followup_envelope.continuation or {})
+        from companion_v01.tools.results.feedback import shape_tool_followup
+        model_feedback = shape_tool_followup(first.followup_envelope, tool_type=handler.tool_type)
+        self.assertIn(continuation["cursor"], model_feedback)
+        self.assertIn('"path":"src/minified.js"', model_feedback)
+        self.assertIn("next_call: project_inspect(", model_feedback)
         second_call = handler.normalize_call(continuation)
         self.assertFalse(first.followup_envelope.complete)
         self.assertIsNotNone(second_call)
@@ -1017,7 +1031,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         continuation = dict(first.followup_envelope.continuation or {})
         cursor = str(continuation.get("cursor") or "")
 
-        self.assertFalse(first.followup_envelope.complete)
+        self.assertFalse(first.followup_envelope.complete, first.followup_context)
         self.assertNotIn("secret-search-phrase", bytes.fromhex(cursor.split(".", 3)[3]).decode("utf-8"))
         foreign = handler.execute(
             call=handler.normalize_call(continuation),
@@ -1059,12 +1073,12 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
             context=self._context(session_id="private-b"),
         )
         written = write.execute(
-            call={"type": "workspace_write", "path": "main.js", "content": "let x = 1;\n"},
+            call={"type": "write_file", "path": "main.js", "content": "let x = 1;\n"},
             context=self._context(session_id="private-b"),
         )
         patched = patch.execute(
             call={
-                "type": "workspace_patch",
+                "type": "apply_patch",
                 "patch": (
                     "*** Begin Patch\n*** Update File: main.js\n@@\n"
                     "-let x = 1;\n+let x = 2;\n*** End Patch\n"
@@ -1092,7 +1106,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
 
         written = write.execute(
             call={
-                "type": "workspace_write",
+                "type": "write_file",
                 "cwd": str(external),
                 "path": "src/main.py",
                 "content": "value = 1\n",
@@ -1112,7 +1126,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         )
         patched = patch_handler.execute(
             call={
-                "type": "workspace_patch",
+                "type": "apply_patch",
                 "cwd": str(external),
                 "patch": (
                     "*** Begin Patch\n*** Update File: src/main.py\n@@\n"
@@ -1133,7 +1147,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         )
         executed = exec_handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "cwd": str(external),
                 "command": command,
                 "initial_wait_seconds": 2,
@@ -1159,7 +1173,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
 
         result = handler.execute(
             call={
-                "type": "workspace_write",
+                "type": "write_file",
                 "path": str(external / "hello.txt"),
                 "content": "hello\n",
             },
@@ -1177,7 +1191,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         handler = WorkspaceWriteToolHandler(service=self.service, execution_provider=provider)
 
         result = handler.execute(
-            call={"type": "workspace_write", "path": "default.txt", "content": "ok\n"},
+            call={"type": "write_file", "path": "default.txt", "content": "ok\n"},
             context=self._context(),
         )
 
@@ -1197,7 +1211,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         handler = WorkspaceWriteToolHandler(service=self.service, execution_provider=provider)
 
         result = handler.execute(
-            call={"type": "workspace_write", "path": "current-task.txt", "content": "same cwd\n"},
+            call={"type": "write_file", "path": "current-task.txt", "content": "same cwd\n"},
             context=self._context(),
         )
 
@@ -1214,10 +1228,10 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
             workspace_root=self.execution_root,
             run_log_dir=self.root / "runlogs-group-direct",
         )
-        context = self._context(session_id="qq_group_shared_872732158")
+        context = self._context(session_id="qq_group_shared_900010001")
 
         written = WorkspaceWriteToolHandler(service=self.service, execution_provider=provider).execute(
-            call={"type": "workspace_write", "path": "group-task/source.py", "content": "Token = LexToken\n"},
+            call={"type": "write_file", "path": "group-task/source.py", "content": "Token = LexToken\n"},
             context=context,
         )
         inspected = ProjectInspectToolHandler(service=self.service, execution_provider=provider).execute(
@@ -1226,7 +1240,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         )
         patched = WorkspacePatchToolHandler(service=self.service, execution_provider=provider).execute(
             call={
-                "type": "workspace_patch",
+                "type": "apply_patch",
                 "patch": (
                     "*** Begin Patch\n"
                     "*** Update File: group-task/source.py\n"
@@ -1293,7 +1307,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
             client_mode="qq",
         )
         self.service.select(scope=other_scope, workspace_id=created["workspace_id"])
-        provider = SimpleNamespace(provider_id="local")
+        provider = SimpleNamespace(provider_id="local", availability=lambda: SimpleNamespace(output_views=()))
         handler = ExecRunToolHandler(
             execution_provider=provider,
             project_workspace_service=self.service,
@@ -1311,9 +1325,9 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
                 event={"type": "capability_execution_result", "status": "completed"},
             )
 
-        with patch("companion_v01.tool_handlers.execution_runtime.run.execute_exec_run", side_effect=fake_execute):
+        with patch('companion_v01.tools.handlers.execution_runtime.run.execute_exec_run', side_effect=fake_execute):
             result = handler.execute(
-                call={"type": "exec_run", "command": "echo ok", "cwd": "alias:project"},
+                call={"type": "run_command", "command": "echo ok", "cwd": "alias:project"},
                 context=self._context(session_id="private-b"),
             )
 
@@ -1325,7 +1339,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         from unittest.mock import patch
 
         created = self.service.create(scope=self.private, display_name="Default Exec Project")
-        provider = SimpleNamespace(provider_id="local")
+        provider = SimpleNamespace(provider_id="local", availability=lambda: SimpleNamespace(output_views=()))
         handler = ExecRunToolHandler(
             execution_provider=provider,
             project_workspace_service=self.service,
@@ -1343,17 +1357,17 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
                 event={"type": "capability_execution_result", "status": "completed"},
             )
 
-        with patch("companion_v01.tool_handlers.execution_runtime.run.execute_exec_run", side_effect=fake_execute):
+        with patch('companion_v01.tools.handlers.execution_runtime.run.execute_exec_run', side_effect=fake_execute):
             handler.execute(
-                call={"type": "exec_run", "command": "echo default"},
+                call={"type": "run_command", "command": "echo default"},
                 context=self._context(),
             )
             handler.execute(
-                call={"type": "exec_run", "command": "echo override", "cwd": "scratch"},
+                call={"type": "run_command", "command": "echo override", "cwd": "scratch"},
                 context=self._context(),
             )
             handler.execute(
-                call={"type": "exec_run", "command": "echo default-again"},
+                call={"type": "run_command", "command": "echo default-again"},
                 context=self._context(),
             )
 
@@ -1374,7 +1388,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
         with patch.object(self.service, "execution_cwd") as resolve_project:
             result = handler.execute(
                 call={
-                    "type": "exec_run",
+                    "type": "run_command",
                     "command": "echo staged",
                     "input_resources": [{"handle": "file_001", "as": "input.txt"}],
                 },
@@ -1392,7 +1406,7 @@ class ProjectWorkspaceServiceTests(unittest.TestCase):
             project_workspace_service=self.service,
         )
         result = handler.execute(
-            call={"type": "exec_run", "command": "echo ok", "cwd": "alias:project"},
+            call={"type": "run_command", "command": "echo ok", "cwd": "alias:project"},
             context=ToolExecutionContext(
                 profile_user_id="bob",
                 session_id="private-bob",

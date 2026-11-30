@@ -1,179 +1,169 @@
 # AkaneCompanionLab
 
-> **v0.1.0-alpha.1 / Learning and research preview**
+[中文](README.md) | English
+
+> **Windows Alpha / Learning and research preview**
 >
-> This project is currently an Alpha preview with known limitations and is not recommended for production environments. Windows provides a repeatable first-run bootstrap and a single unified launcher. Desktop installer packages and native Linux/macOS desktop clients are not yet provided as official release artifacts.
+> Windows users: see [Quick Start](#windows-quick-start) and follow the steps for a release archive or a source checkout. This is an active alpha, not a production recommendation. There is no native desktop release for Linux or macOS.
 
-AkaneCompanionLab is a desktop companion-character system featuring a FastAPI backend, QQ integration, a Windows-first Tauri desktop pet, and an interactive Character Workshop for crafting custom characters.
+**AkaneCompanionLab** is a local-first **AI desktop companion and long-horizon working agent system**: a Python / FastAPI backend powering a decoupled memory kernel and unified capability fabric, paired with a Windows-first Tauri 2 / Rust / Vue 3 / PixiJS desktop client featuring a transparent floating pet, **"Her Desk" (她的书桌)** workbench, the **"Moment Cottage" (片刻小屋)** immersive room, a Character Workshop, and optional QQ integration.
 
-It is designed not merely as another "clever Q&A chatbot", but as a companion who shares your daily life. Below are the key characteristics that set it apart from ordinary chatbot wrappers—every single one is backed by working code, leaving out unfinished promises.
+Rather than being another Q&A chatbot wrapper, it brings **warm everyday companionship** and **capable long-horizon agents** into the same local desktop space. Every feature described below is backed by working code in this repository.
+
+<!-- Insert demo video or real screenshots here once ready -->
 
 ## What Makes It Different
 
-**Unified Timeline memory that truly remembers "what happened."** Ordinary conversations, group chat dialogues, structured environment events, tool invocations/observations, and final responses all flow into a single unified MemCore Unified Timeline V2. Turns share a stable `turn_id`, while parallel tools pair with dedicated `correlation_id`s. Dialogue naturally settles into episodic summaries and long-term semantic memories without severing full tool branches. Both synchronous and streaming LLM calls preserve authentic provider-native responses and reconstruct subsequent turns via provider-native projection, never faking history with re-serialized JSON. See design highlights and integration contracts in [`docs/memcore_unified_timeline_v2_integration.md`](docs/memcore_unified_timeline_v2_integration.md).
+**Unified Desktop Pet & "Her Desk" Workbench — every reply is a live performance.**
+The transparent desktop pet and the role conversation in "Her Desk" share the exact same turn protocol and event stream. Whether you send a message from the floating pet input or the workbench, expressions, segmented speech bubbles, dual-text speech output (e.g. Chinese display text + Japanese TTS audio), and reasoning/execution traces stay synchronized in real time. "Her Desk" supports custom wallpapers (day/night dual slots persisted locally) and four frosted light/dark color themes.
 
-**What the character can express is bounded by runtime resources.** Expressions, outfits, scenes, and BGM all come from an authoritative runtime resource manifest. Each turn, the model selects only from currently available assets, and outputs are strictly normalized against real files—the model cannot hallucinate a non-existent expression. Delete an expression, and she genuinely cannot show that emotion; add a song, and you have one more melody to enjoy together.
+**"Her Corner" Music Canvas & "Her Memory" Time Journal.**
+- **Her Corner**: Reads live Windows SMTC media playback state (track metadata, cover art, timeline) natively in Rust, paired with synced lyrics plugins, a collapsible co-listening whisper capsule, and desktop pet docking.
+- **Her Memory**: Fast read-only browsing of MemCore episodic journals and long-term semantic memories, with real mood-tag filtering, keyword search, and one-click memory bookmarking back into chat.
 
-**A reply is a multi-modal "performance," not just plain text.** A single structured output carries it all at once: dialogue text, segmented speech bubbles, facial expressions, voice clip/BGM playback triggers, and evolving relationship states—harmoniously driving the pet's portrait, floating bubble, TTS voice, and background music.
+**Unified Timeline Memory that genuinely remembers "what happened."**
+Conversations, group chats, structured events, tool calls/results, and final replies all flow into MemCore Unified Timeline V2 with stable `turn_id` and per-call `correlation_id` pairing. Recent transcripts settle into episodic summaries and long-term semantic memories without breaking tool branches, while provider-native projection restores authentic turn history. See the [memory integration map](companion_v01/memcore_integration/README.md).
 
-**The character is genuinely yours.** The Character Workshop lets you create or import custom characters: configure persona prompts, upload and calibrate portraits, and switch seamlessly at runtime. Switching a character swaps their identity prompts, expression resources, and character-isolated memory—changing the character changes the entire world she perceives, not just an avatar. Akane is the bundled default demo character.
+**Long-Horizon Multi-Agent Collaboration & Prefix-Cache-Friendly UX.**
+Alongside the main character, "Her Desk" supports persistent per-project working assistants and delegated subagents, cross-compaction `Goals`, task-level wall-clock timing, and end-of-run modified file summaries with inline diffs. In the composer, **`/` skill preloading** and **`@` memory bookmarks** inject selected context after the current user turn without invalidating static system prompts or history KV-cache prefixes.
 
-**Tool calls are validated, executed, and fed back in closed loop.** When the model invokes a tool, arguments are strictly validated; invalid parameters or missing tools feed back human-readable diagnostics so the model can correct itself; successful executions feed real observations into subsequent turns. One tool per round, complex tasks across multi-turn chains, and high-risk operations demand explicit user confirmation—no "pretending to have done it."
+**Three-Layer Extensibility (Plugin / Skill / MCP) & Script Orchestration.**
+- **Tiered Tool Exposure & V8 Orchestration**: Tools are exposed in `resident`, `on_demand`, and `catalog_only` tiers to keep context lean; calls run with strict schema validation, parallel execution, background jobs, explicit approvals where configured, and an embedded V8 worker (`capability_exec`) for in-script chaining and filtering.
+- **Out-of-Process Plugins (`akane_plugin` SDK)**: Isolated plugin runtimes with distribution artifact source auditing (synced lyrics, document writer, image generation, gomoku, etc.).
+- **Skills On-Demand & Hot Reload**: Ambient prompts list only concise skill metadata; full `SKILL.md` guides and scripts load on demand, and the owner can have the assistant draft, validate, and atomically hot-publish new skills without restarting. See [`docs/akane_skills_hot_reload_v1.md`](docs/akane_skills_hot_reload_v1.md).
+- **MCP Support**: Connect, discover, and manage standard Model Context Protocol servers.
 
-**Skills on-demand loading & model self-authoring hot reload.** The ambient prompt context only holds stable Skill names and activation scenarios. When a task matches, the full `SKILL.md`, references, or executable scripts are loaded dynamically via tools. Scripts reuse the existing Shell runtime, and execution traces seamlessly enter MemCore's tool timeline. Furthermore, the master can instruct the companion to draft, validate, and atomically publish new Skills right inside the execution workspace—taking effect on the very next model turn without restarting the backend. Contract and permission boundaries are documented in [`docs/akane_skills_hot_reload_v1.md`](docs/akane_skills_hot_reload_v1.md).
+**Your Character, Grounded in Real Assets.**
+Expressions, outfits, scenes, and BGM are driven by an authoritative runtime manifest—outputs are normalized to real files so the model never hallucinates missing expressions. Use the Character Workshop to create, calibrate, import, and switch characters, each with isolated memory. Akane (`akane_v1`) ships as the default demo character.
 
-**One unified backend, multiple front-ends.** The desktop pet and QQ share the same underlying turn engine, but each client adapts presentation and tool capabilities to its native environment (for example, QQ only transmits text, voice messages, and sticker images, omitting full-body portrait rendering, scenes, and BGM).
-
-**Immersive Scene & Stories ("片刻小屋").** Beyond floating on the desktop corner, the companion can expand into a full immersive room window. Experience dynamic day/night background shifts, interactive dialogues, and multi-act visual stories. Creators can write interactive stories in intuitive Markdown syntax without writing code (see [`docs/story_markdown_guide.md`](docs/story_markdown_guide.md)).
-
-**Safe, controllable Computer Use & browser synergy.** Leveraging native Tauri device control on Windows, the companion can observe, locate, and interact with desktop windows under safe control leases, foreground handoff, and explicit user preference switches. It also integrates an optional personal Chrome adapter for web browsing and retrieval.
+**Immersive Room ("片刻小屋"), Controlled Computer Use, and Multi-Channel Core.**
+- **Immersive Room & Stories**: Expand into a full scene window with day/night lighting and multi-act Markdown stories (see [`docs/story_markdown_guide.md`](docs/story_markdown_guide.md)).
+- **Computer Use & Browser Synergy**: Native Windows device observation and control under explicit switches, control leases, and foreground handoff, plus managed Playwright and controlled personal Chrome adapters.
+- **One Backend, Multiple Front-Ends**: Desktop pet, "Her Desk", and optional QQ (OneBot / NapCat) share the same turn engine and memory core while adapting presentation per channel.
 
 ## Current Status
 
-| Component | Status | Description |
+| Component | Status | Notes |
 | --- | --- | --- |
-| FastAPI Backend | Usable | For local learning, research, and experimentation |
-| Tauri Desktop Pet | Alpha | Primarily tested and verified on Windows / WebView2 |
-| Immersive Scene & Stories ("片刻小屋") | Alpha | Interactive room, day/night lighting, and multi-act Markdown story player |
-| Computer Use | Alpha | Windows native device control and Chrome bridge under safe leases |
-| Character Workshop | Alpha | Create, calibrate, and import custom characters |
-| QQ / NapCat | Optional | Disabled by default; requires external NapCat/OneBot deployment |
-| TTS / ASR / Vision / Local Tools | Optional | Integrates external providers or local command utilities |
-| Windows Bootstrap / Single Launcher | Ready | Auto-prepares `.venv`, dependencies, and first-run LLM config |
-| Packaged Installer | Pending | Shared per-user data root complete; backend runtime packaging in progress |
+| FastAPI Backend & MemCore | Usable for local learning / research | Local SQLite storage, unified timeline, auto-compaction, retrieval |
+| Tauri Desktop Pet & "Her Desk" | Alpha (Windows / WebView2) | Synced pet/workbench role chat, multi-agent, themes, `/` skills, `@` memories |
+| Her Corner (Music) & Her Memory | Alpha (Windows / WebView2) | Windows SMTC + synced lyrics, fast memory journal & mood filters |
+| Immersive Scene & Stories ("片刻小屋") | Alpha | PixiJS room, day/night transitions, Markdown story player |
+| Computer Use & Browser Synergy | Alpha | Windows native controlled device, managed browser & personal Chrome bridge |
+| Character Workshop | Alpha | Create, calibrate, import, and switch custom character packs |
+| Plugins (SDK) / Skills / MCP | Alpha | Isolated plugin runtime with artifact auditing, hot-reload skills, MCP |
+| QQ / NapCat Channel | Optional (off by default) | Shares backend & memory; toggle in "Her Desk" Settings |
+| TTS / ASR / Vision / Image Gen | Optional | Supports Edge-TTS, GPT-SoVITS, Irodori, ComfyUI, and compatible endpoints |
+| Windows One-Click Bootstrap | Ready | Auto-creates `.venv`, installs dependencies, opens first-run model setup |
+| Windows x64 distribution | See the Assets on [GitHub Releases](https://github.com/misaka-coder/AkaneCompanionLab/releases) | The desktop archive and the source archive are separate downloads; no native Linux/macOS desktop installer |
 
-Unimplemented features return clear error statuses rather than faking success for demos. Detailed desktop pet status is tracked in `desktop_pet_next/README.md`.
+Unimplemented or unavailable capabilities return explicit error statuses rather than faking success. Detailed desktop status is tracked in [`desktop_pet_next/README.md`](desktop_pet_next/README.md).
 
 ## Architecture Overview
 
 ```mermaid
 flowchart LR
-    Pet[Tauri desktop pet] --> API[FastAPI companion backend]
-    QQ[Optional QQ / NapCat] --> API
-    API --> Memory[MemCore SQLite + optional vector index]
-    API --> LLM[Configurable LLM APIs]
-    API --> Optional[Optional TTS / ASR / vision / local tools]
-    Creator[Character workshop] --> Packs[Local character packs]
-    Packs --> Pet
+    subgraph Desktop["Tauri 2 Desktop Client (desktop_pet_next)"]
+        Pet["Transparent Pet & Moment Cottage (PixiJS)"]
+        Desk["Her Desk Workbench (Vue 3: Chat / Agents / Music / Memory / Settings)"]
+        Device["Headless Device Executor (SMTC / Desktop Control)"]
+    end
+
+    QQ["Optional QQ / NapCat (OneBot)"] --> API["FastAPI Local Backend (companion_v01)"]
+    Pet <--> API
+    Desk <--> API
+    Device <--> API
+
+    API --> Memory["MemCore / SQLite Unified Timeline"]
+    API --> LLM["Configurable LLM APIs (OpenAI / Gemini / DeepSeek / Anthropic / Ollama)"]
+    API --> Caps["Capability Fabric (CapCore / V8 Orchestration / Plugins / Skills / MCP / Browser)"]
+    API --> Media["Optional Services (TTS / ASR / Vision / ComfyUI)"]
+    Creator["Character Workshop"] --> Packs["Local Character Packs (CharPack)"]
+    Packs --> Desktop
     Packs --> API
 ```
 
-The repository separates source, tools, documentation, and local private data:
+Repository layout:
 
-- `companion_v01/`: FastAPI backend and core Akane runtime modules
-- `services/`: Shared service clients
-- `web/assets/`: Shared artwork for manifests, shop and scenes; no Web client
-- `desktop_pet_next/`: Mainline Tauri / WebView2 desktop pet
-- `desktop_pet_creator_kit/`: Character pack creation and calibration tools
-- `tests/`: Comprehensive test suite
-- `docs/` / `documents/`: Engineering docs, design specifications, and guides
-- `scripts/` / `maintenance/`: Shared developer tooling and maintenance scripts
-- `local_research/`: Local private corpus, scratchpads, and temporary research materials (Git-ignored)
+- `companion_v01/`: FastAPI backend and core runtime modules (see [backend map](companion_v01/README.md))
+- `akane_plugin/`: Public plugin SDK and subprocess contract (see [`akane_plugin/README.md`](akane_plugin/README.md))
+- `services/`: Shared LLM / TTS service clients
+- `web/assets/`: Shared artwork for manifests, shop, and scenes (not a Web chat client)
+- `desktop_pet_next/`: Mainline Tauri 2 / WebView2 desktop pet and "Her Desk" workbench (see [`desktop_pet_next/README.md`](desktop_pet_next/README.md))
+- `desktop_pet_creator_kit/`: Default character pack and creation tools
+- `skills/`, `plugins/`: Built-in skills and bundled plugin sources
+- `tests/`: Python regression and contract test suite
+- `docs/` / `documents/`: Architecture maps, design specs, and guides
+- `scripts/` / `maintenance/`: Launchers, dependency installers, hot-replace, build, and verification scripts
+- `local_research/`: Local private research materials (Git-ignored)
 
-Detailed repository layout is described in `docs/repository_layout.md`.
+See [`docs/repository_layout.md`](docs/repository_layout.md), [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md), and [`docs/PROJECT_MAP.md`](docs/PROJECT_MAP.md) for contributor navigation.
 
 ## Windows Quick Start
 
-For standard users on Windows:
+**Just want to run the app?** Open [GitHub Releases](https://github.com/misaka-coder/AkaneCompanionLab/releases) and expand **Assets**. If the chosen release includes `AkaneCompanionLab-…-windows-x64.zip`, download that file, not GitHub's automatic **Source code (zip)**. Extract the entire archive to a writable folder and double-click `启动_Akane.bat`. The Windows archive uses its own Python runtime and prebuilt desktop app; no Python, Node.js or Rust installation is required. The desktop window still needs Microsoft Edge WebView2 Runtime, and a cloud model needs your own provider credentials. For older releases without a Windows asset, follow the source instructions below.
 
-1. Install Python 3.11 or newer (ensure `Add Python to PATH` is checked in the installer).
+**From a source checkout:**
+
+1. Install Python 3.11 or newer (check `Add Python to PATH` during installation).
 2. Double-click `启动_Akane.bat`.
-3. The first launch automatically sets up `.venv`, installs Python dependencies, and generates `.env` for advanced options.
-4. If no LLM is configured yet, the desktop app automatically opens the Control Center "Model" page. Select your provider, detect models, test the API connection, and save.
+3. First launch creates `.venv`, installs Python dependencies, and generates `.env` for advanced options.
+4. If no LLM is configured yet, the app opens **"Her Desk" Settings → Model** automatically. Pick a provider, detect models, test the API, and save.
 
-After initial setup, simply double-click the same file for daily use.
+After initial setup, double-click `启动_Akane.bat` for daily use. To open the immersive room and story theater, double-click `启动_片刻小屋.bat`.
 
-To experience the full immersive scene window and story theater, double-click:
+Visual configuration supports OpenAI, DeepSeek, Google Gemini, Anthropic, Ollama, and other OpenAI-compatible endpoints. API keys are saved only to `%LOCALAPPDATA%\Akane\users_data\_local\model_service.json` (Git-ignored); read endpoints return `hasApiKey` only. All user data, character packs, memories, and logs live under `%LOCALAPPDATA%\Akane\` (override via `AKANE_DATA_ROOT`).
 
-```text
-启动_片刻小屋.bat
-```
-
-Legacy launch scripts (`start_akane_next.bat`, `start_akane_local_test.bat`, etc.) forward automatically to this single public entry.
-
-Visual configuration supports OpenAI, DeepSeek, Google Gemini, Anthropic, Ollama, and other OpenAI-compatible endpoints. Saved API keys are stored in `%LOCALAPPDATA%\Akane\users_data\_local\model_service.json` (Git-ignored); API read endpoints only return `hasApiKey` and never expose plain secrets to the frontend.
-
-Character packs, memories, desktop pet states, and runtime logs all reside in `%LOCALAPPDATA%\Akane\`. Advanced deployments can override this via the `AKANE_DATA_ROOT` environment variable.
-
-The launcher defaults to `Auto` mode, targeting the desktop pet:
-- When local build artifacts exist, it launches the desktop pet and backend immediately.
-- On first run without build artifacts, if Node.js and Rust are detected, it builds and launches the Tauri pet automatically.
-- If desktop prerequisites are missing, it reports the missing tools with clear instructions rather than silently falling back to Web.
-
-You can explicitly choose desktop or backend-only mode:
+Explicit launcher modes and lifecycle controls:
 
 ```powershell
-.\start_akane.bat -Mode Backend
-.\start_akane.bat -Mode Desktop
+.\start_akane.bat -Mode Backend   # Backend only, no desktop window
+.\start_akane.bat -Mode Desktop   # Desktop pet + workbench
+.\start_akane.bat -Action Status  # Read-only status of backend, device, and UI
+.\start_akane.bat -Action Doctor  # Read-only instance and marker check
+.\start_akane.bat -Action Stop    # Stop processes owned by this instance only
+.\start_akane.bat -Action Restart # Gracefully drain writers and restart
 ```
 
-Lifecycle and diagnostics are managed via the same entry:
-
-```powershell
-.\start_akane.bat -Action Status   # Read-only check of backend, devices, and UI
-.\start_akane.bat -Action Doctor   # Read-only diagnosis of instance flags
-.\start_akane.bat -Action Stop     # Stop processes owned by this instance
-.\start_akane.bat -Action Restart  # Explicit maintenance restart
-```
+Before restarting a running backend, the launcher waits for active queues and memory writers to drain instead of force-killing them. To force restart after closing Akane windows (unflushed writes may be lost), pass `.\start_akane.bat -ForceRestart`.
 
 ### What Happens on First Launch
 
-The first double-click of `启动_Akane.bat` proceeds through the following stages:
-
 | Stage | What you see | Rough duration |
 | --- | --- | --- |
-| Python Environment | `Creating .venv with Python …` then `Installing Python dependencies…` | 3–8 min (network dependent) |
-| Desktop Pet Dependencies | `desktop_pet_next/node_modules not found. Running npm install...` | 1–3 min |
-| Tauri Desktop Build | `[首次构建提示]` block, then cargo compilation entries | 5–15 min (first build only) |
+| Python Environment | `Creating .venv with Python …` / `Installing Python dependencies…` | 3–8 min (network dependent) |
+| Desktop Dependencies | `desktop_pet_next/node_modules not found. Running npm install...` | 1–3 min |
+| Tauri Desktop Build | `[首次构建提示]`, then cargo compilation entries | 5–15 min (first build only) |
 | Backend Readiness | `Starting backend with: …` / `Backend log: …` | seconds |
-| Device Executor | `Desktop device executor PID: …` / `Desktop device executor is online …` | local tools connect or report status |
-| Desktop Pet Readiness | `Starting Akane Next for instance …` / `Desktop UI is ready …` | state and input finish initializing |
-| Model Configuration | Control Center "Model" page opens automatically | configure your LLM; active on save |
+| Device Executor | `Desktop device executor PID: …` / `is online …` | seconds |
+| Desktop UI Readiness | `Starting Akane Next for instance …` / `Desktop UI is ready …` | seconds |
+| Model Configuration | "Her Desk" Settings model page opens automatically | active immediately on save |
 
 ## Platform and Client Boundaries
 
 | Surface | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | FastAPI Backend | Primary validation | Source-runnable (manual setup) | Source-runnable (manual setup) |
-| Tauri Desktop Pet / Workshop | Alpha, Windows-first | Not guaranteed | Not guaranteed |
+| Tauri Desktop Pet / Her Desk / Workshop | Alpha, Windows-first | Not guaranteed | Not guaranteed |
 | QQ / NapCat | Optional | Depends on external NapCat | Depends on external NapCat |
-| Windows System Music / Window Sensing | Supported / structured degradation | Unsupported | Unsupported |
+| Windows SMTC / Window Control | Supported / structured degradation | Unsupported | Unsupported |
 
-"Multi-front-end" signifies that the Windows desktop pet and QQ share the same backend protocol; it does not promise equal native client maturity across all desktop operating systems. The Electron client and backend-served Web chat/preview pages have been retired. Browser automation tools and Vite/Playwright development checks remain available. See [frontend cleanup preparation](docs/frontend_cleanup_preparation_v1.md).
+"Multi-front-end" means the Windows desktop client and QQ share the same backend protocol; it does not promise equal native desktop maturity on Linux/macOS. The legacy Electron client and backend-served Web chat/preview pages have been retired (see [desktop map](desktop_pet_next/README.md)).
 
-The project does not bundle local LLMs. Cloud APIs offer the lowest hardware barrier; local inference via Ollama depends on user-selected models, VRAM, and quantization settings.
-
-See `docs/open_source_readiness_v1.md` for installer release blockers and `docs/productization_release_gate_v1.md` for capability release gates.
+The project does not bundle local LLMs; cloud APIs have the lowest hardware requirement, while local models work through Ollama or compatible endpoints. See [`docs/open_source_readiness_v1.md`](docs/open_source_readiness_v1.md) and [`docs/productization_release_gate_v1.md`](docs/productization_release_gate_v1.md) (the gate's status table is a 2026-06-16 snapshot; use current owner maps for live status).
 
 ## Minimal Backend Setup & Independent Packages
 
 Python 3.11 is recommended. The minimal backend does not require Rust, Node.js, QQ, CUDA, or local embedding models.
 
-### Independent Package Dependencies
-
-Akane depends strictly on versioned release artifacts of its decoupled core packages (`requirements-packages.txt`), without relying on local source tree paths. Supported installation channels include:
-
-- Bundled complete dependency closure in `package_wheels/`;
-- Custom wheelhouse configured via `AKANE_PACKAGE_WHEELHOUSE` or `-PackageWheelhouse`;
-- Standard package index configured via `AKANE_PACKAGE_INDEX_URL` or `-PackageIndexUrl`.
-
-`memcore` serves as the primary conversation memory engine. Run the cross-package ecosystem smoke test to verify promptpack / charpack / memcore / capcore:
-
-```powershell
-.\.venv\Scripts\python.exe .\scripts\smoke_extracted_package_ecosystem.py
-```
+Core Akane libraries (`memcore-kernel`, `capcore` packages, `charpack-core`, `promptpack-core`, `voicecore`, `channelcore-onebot`) are installed as versioned wheels pinned in `requirements-packages.txt`, independent of local maintainer source trees. By default, the installer downloads and SHA-256-verifies [official package artifacts and matching sources](deploy/public-package-supply.json), while also supporting local `package_wheels/`, `-PackageWheelhouse`, or a custom package index. See [backend installation](docs/backend_installation_v1.md) and the [Linux capability matrix](docs/linux_backend_capabilities_v1.md).
 
 ### Windows Manual PowerShell Setup
 
 ```powershell
 python -m venv .venv
-.\scripts\bootstrap_akane_windows.ps1 -PrepareOnly -PackageWheelhouse .\package_wheels
+.\scripts\bootstrap_akane_windows.ps1 -PrepareOnly -Mode Backend
 Copy-Item .env.example .env
-```
-
-Start the default backend:
-
-```powershell
 .\.venv\Scripts\python.exe launch_akane_memory_v01.py
 ```
 
@@ -185,57 +175,32 @@ Default backend URL: `http://127.0.0.1:9999`.
 python3.11 -m venv .venv
 ./.venv/bin/python scripts/install_dependencies.py --profile backend
 cp .env.backend.example .env
-# Configure the model API in .env before starting:
+# Configure your model API in .env before starting:
 ./.venv/bin/python launch_akane_memory_v01.py
 ```
 
-Source clones do not contain the maintainer's ignored `package_wheels/`.
-The installer downloads [official package artifacts and matching sources](https://github.com/misaka-coder/AkaneCompanionLab/releases/tag/deps-2026.10.13),
-verifies the repository-pinned SHA-256, and installs ordinary wheels.
-Third-party dependencies use your configured public pip index. The `backend`
-profile excludes Chroma, browser, document/media and local ML packages;
-`--profile full` installs optional host dependencies. Existing offline wheelhouse
-and explicit package-index settings remain supported.
-
-See [backend installation](docs/backend_installation_v1.md) and the
-[Linux capability matrix](docs/linux_backend_capabilities_v1.md).
+The `backend` profile skips document/media utilities, Playwright, and local ML packages; use `--profile full` for optional host capabilities.
 
 ## Testing & Verification
 
-Repository validation centers on `scripts/verify_akane.ps1` as the single authoritative entry point. Daily modifications should run Quick tier in an isolated temporary environment:
+Install maintainer test dependencies into `.venv` first (`python -m pip install -r requirements-dev.txt`), then use `scripts/verify_akane.ps1`:
 
 ```powershell
-.\scripts\verify_akane.ps1 -Tier Quick
-```
-
-Before committing, run Full tier (aligned with Windows CI, covering Python, desktop pet build/smoke, Tauri test/fmt, export audit, and diff hygiene):
-
-```powershell
-.\scripts\verify_akane.ps1 -Tier Full
-```
-
-For real instance, port, or launcher lifecycle validation, execute Acceptance tier:
-
-```powershell
-.\scripts\verify_akane.ps1 -Tier Acceptance
+.\scripts\verify_akane.ps1 -Tier Quick       # Fast isolated regression (offline)
+.\scripts\verify_akane.ps1 -Tier Full        # Full Windows CI tier (Python, desktop build/smoke, Tauri, export audit)
+.\scripts\verify_akane.ps1 -Tier Acceptance  # Full + live dual-instance lifecycle checks
 ```
 
 ## Public Release & Asset Sanitization
 
-The private development repository must **never** be published directly, as past Git history may retain removed media or local-only assets. Generate a sanitized, history-free public snapshot via:
+Never publish a private development repository directly with its raw Git history. Generate a sanitized, history-free public snapshot via:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass `
   -File .\scripts\export_public_alpha.ps1
 ```
 
-The exporter strips private data, Git history, unlicensed audio, and Live2D test models. The default `akane_v1` character art ships as documented, redistributable demo assets; other asset slots generate neutral placeholder PNGs to preserve compilation paths.
-
-See detailed legal and asset boundaries in:
-- `ASSETS_LICENSE.md`
-- `THIRD_PARTY_NOTICES.md`
-- `PUBLIC_RELEASE.md`
-- `docs/productization_release_gate_v1.md`
+The default `akane_v1` character art ships as redistributable demo assets; other media slots use neutral placeholder PNGs. See `ASSETS_LICENSE.md`, `THIRD_PARTY_NOTICES.md`, `PUBLIC_RELEASE.md`, and `docs/productization_release_gate_v1.md`.
 
 ## 🌟 Making It More Fun Together (A Note from the Author)
 
@@ -243,17 +208,17 @@ To be completely honest, I’m not a senior tech lead or a veteran engineer—ju
 
 Under the hood, I've done my best to engineer it with absolute care—ensuring memories don't get mixed up, tool calls execute reliably, and conversations preserve causal continuity. The underlying foundation is now running steadily.
 
-However, **modern frontend design, complex visual animations, and UI art are genuinely not my strong suit.** Looking at the desktop pet in the corner of my screen, I always find myself dreaming up playful ideas:
+However, **modern frontend design, complex visual animations, and UI art are genuinely not my strong suit.** Looking at the desktop pet in the corner of my screen and the desk we've been building, I still find myself dreaming up playful ideas:
 - More expressive interactions and fluid movement feedback;
-- Turning the "Immersive Room" into a richer scene with mini-games we can play together;
+- Turning the "Moment Cottage" and desktop corners into richer spaces with mini-games we can play together;
 - Aesthetic lighting shifts, desktop widgets, and heartwarming interactive story scripts...
 
 Bringing all these creative ideas to life with my own limited bandwidth is a daunting task. That’s why I’m opening this project to the world—**I believe there are many creators in the open-source community who share the same love for virtual companions.**
 
 **Whether you are:**
 - 🎨 **A Frontend / Motion Enthusiast**: Familiar with Vue, Tauri, PixiJS, or CSS animations, eager to elevate the visual experience and interactions;
-- ⚙️ **A Python / Backend & Plugin Developer**: Akane features a native plugin system and open capability protocols—you can effortlessly write custom tools, integrate external APIs, connect smart home devices, gaming ecosystems, or bridge new models and hardware;
-- 🎮 **A Storyteller**: Who loves crafting branching dialogue and interactive companion narratives using our simple Markdown format;
+- ⚙️ **A Python / Backend & Plugin Developer**: Akane features a native plugin SDK, Skill hot-reload, and MCP protocols—you can write custom tools, integrate external APIs, or bridge new models and devices;
+- 🎮 **A Storyteller**: Who loves crafting branching dialogue and interactive companion narratives using our Markdown format;
 - 🖼️ **An Artist / Creator**: Interested in designing original character packs, expressive emotes, or cozy backgrounds;
 - 💡 **An Idea Generator or Player**: Anyone who thinks, *"Wouldn't it be awesome if she could do this?"*
 
@@ -261,7 +226,7 @@ If you share the dream of having a living, soulful desktop companion, **you are 
 
 ## Optional: Audio Separation Environment
 
-`separate_audio_stems` (voice/accompaniment separation) and `clean_voice_track` (AI voice purification) are optional tools requiring `ffmpeg` + `torch` + `demucs` + `deepfilternet`. For NVIDIA GPU acceleration, install CUDA-enabled PyTorch:
+`separate_audio_stems` (voice/accompaniment separation) and `clean_voice_track` (AI voice purification) are optional tools requiring `ffmpeg` + `torch` + `demucs` + `deepfilternet`. For NVIDIA GPU acceleration, install CUDA-enabled PyTorch (<https://pytorch.org/get-started/locally/>):
 
 ```powershell
 python -m pip uninstall -y torch torchvision torchaudio

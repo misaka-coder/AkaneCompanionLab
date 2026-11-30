@@ -12,8 +12,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from companion_v01.local_capability_config import save_capability_approval_modes
-from companion_v01.tool_runtime import BrowserPageToolHandler, ToolExecutionContext
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
+from companion_v01.tools.handlers.web_browser import BrowserPageToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

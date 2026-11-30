@@ -7,13 +7,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from companion_v01.resource_manifest import ResourceManifest
-from companion_v01.runtime_settings import BotSettingsView
+from charpack_core.resource_manifest import ResourceManifest
+from companion_v01.configuration.runtime import BotSettingsView
 from companion_v01.store import MemoryStore
-from companion_v01.vision_service import (
-    VISION_ERROR_RETRY_COOLDOWN_SECONDS,
-    VisionObservationService,
-)
+from companion_v01.vision.scheduling import VISION_ERROR_RETRY_COOLDOWN_SECONDS
+from companion_v01.vision.service import VisionObservationService
 
 
 def write_bytes(path: Path, content: bytes = b"stub") -> None:
@@ -152,81 +150,6 @@ class VisionObservationServiceTests(unittest.TestCase):
         self.assertIn("summary: 默认 看起来偏轻松柔和。", prompt_context)
         self.assertIn("appearance_traits: 橙金长发, 红色眼睛, 白上衣, 黑色蝴蝶结", prompt_context)
         self.assertIn("mood_tags: 居家, 温柔, 放松", prompt_context)
-
-    def test_gift_prompt_context_reads_from_user_asset_directory(self) -> None:
-        temp_dir, root = self._build_assets_root()
-        self.addCleanup(temp_dir.cleanup)
-
-        user_assets = root / "user_assets"
-        write_bytes(user_assets / "user_a" / "images" / "gift_1.png")
-        store = MemoryStore(root / "db")
-        service = VisionObservationService(
-            root / "vision_cache",
-            store=store,
-            gift_assets_dir=user_assets,
-            analyze_image_fn=lambda target: {
-                "summary": "一张偏安静的夜空照片。",
-                "entities": ["夜空", "星点"],
-                "mood_tags": ["夜晚", "安静"],
-                "uncertainty": [],
-            },
-        )
-        asset = {
-            "asset_id": "gift_1",
-            "asset_type": "image",
-            "storage_relpath": "user_a/images/gift_1.png",
-            "asset_url": "/user-assets/user_a/images/gift_1.png",
-            "display_name": "星空照片",
-            "payload": {"user_caption": "那天晚上拍给她看的"},
-        }
-
-        service.ensure_gift_observation(asset=asset)
-        prompt_context = service.build_gift_prompt_context(asset=asset)
-
-        self.assertIn("当前礼物视觉观察：", prompt_context)
-        self.assertIn("summary: 一张偏安静的夜空照片。", prompt_context)
-
-    def test_gift_observation_ready_hook_receives_target_owner(self) -> None:
-        temp_dir, root = self._build_assets_root()
-        self.addCleanup(temp_dir.cleanup)
-
-        user_assets = root / "user_assets"
-        write_bytes(user_assets / "user_a" / "images" / "gift_2.png")
-        store = MemoryStore(root / "db")
-        captured: dict[str, str] = {}
-        service = VisionObservationService(
-            root / "vision_cache",
-            store=store,
-            gift_assets_dir=user_assets,
-            analyze_image_fn=lambda target: {
-                "summary": "窗边的晚霞照片。",
-                "entities": ["窗边", "晚霞"],
-                "mood_tags": ["黄昏", "安静"],
-                "uncertainty": [],
-            },
-            on_observation_ready=lambda target, observation: captured.update(
-                {
-                    "asset_id": str(target.target_id),
-                    "profile_user_id": str(target.owner_profile_user_id),
-                    "summary": str((observation.get("observation") or {}).get("summary") or ""),
-                }
-            ),
-        )
-        asset = {
-            "asset_id": "gift_2",
-            "profile_user_id": "user_a",
-            "asset_type": "image",
-            "storage_relpath": "user_a/images/gift_2.png",
-            "asset_url": "/user-assets/user_a/images/gift_2.png",
-            "display_name": "晚霞",
-            "payload": {},
-        }
-
-        service.ensure_gift_observation(asset=asset)
-
-        self.assertEqual(captured["asset_id"], "gift_2")
-        self.assertEqual(captured["profile_user_id"], "user_a")
-        self.assertEqual(captured["summary"], "窗边的晚霞照片。")
 
     def test_attachment_image_card_preserves_visible_text_and_details(self) -> None:
         temp_dir, root = self._build_assets_root()

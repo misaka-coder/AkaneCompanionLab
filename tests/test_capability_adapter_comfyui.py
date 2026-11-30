@@ -4,16 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.capability_adapters import (
-    CapabilityProtocolError,
+from capcore import CapabilityProtocolError, InvocationContext, load_manifest
+from capcore_adapter_comfyui import (
     ComfyUiCapabilityAdapter,
     ComfyUiWorkflowCapability,
-    InvocationContext,
     build_comfyui_adapter_from_manifest,
-    load_manifest,
 )
-from companion_v01.capability_adapters.types import CapabilityManifest
-from companion_v01.local_workflow_runners.comfyui import ComfyUiClient
+from capcore import CapabilityManifest
+from capcore_adapter_comfyui import ComfyUiClient
 
 
 class FakeResponse:

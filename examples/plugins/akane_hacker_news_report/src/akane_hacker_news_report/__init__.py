@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 from capcore import CapabilityIOSlot, CapabilityResult
 from capcore_adapter_python import PythonCapabilityAdapter, PythonCapabilitySpec
 
-from companion_v01.plugin_api import (
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     CAPABILITY_PROMPT_INVOKE_PERMISSION,
     MANAGED_ARTIFACT_WRITE_PERMISSION,

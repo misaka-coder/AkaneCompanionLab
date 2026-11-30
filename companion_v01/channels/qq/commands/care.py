@@ -8,12 +8,12 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any
 
-from companion_v01.care_runtime import (
+from companion_v01.care.catalog import (
     DEFAULT_CARE_SHOP_ITEMS,
     DEFAULT_CHECKIN_COINS,
-    CareModulePort,
     get_seasonal_shop_items,
 )
+from companion_v01.care.runtime import CareModulePort
 from companion_v01.channels.qq.commands.care_results import (
     QQCareCommandRequest,
     _build_poke_outcome,

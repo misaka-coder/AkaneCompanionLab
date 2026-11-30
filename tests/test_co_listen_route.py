@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from companion_v01 import co_listen_store
+from companion_v01.music.listening import repository as co_listen_store
 from companion_v01.routes.capabilities import build_capabilities_router
 
 

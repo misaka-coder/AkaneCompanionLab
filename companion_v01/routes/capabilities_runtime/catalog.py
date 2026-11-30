@@ -5,12 +5,11 @@ import time
 from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from ...local_capability_config import (
-    get_approval_policy_config,
-    get_effective_mcp_server_configs,
-    load_capability_config,
-)
-from ...local_capability_catalog import build_local_capability_catalog, probe_known_local_services
+from companion_v01.capabilities.configuration.approval import get_approval_policy_config
+from companion_v01.capabilities.configuration.mcp import get_effective_mcp_server_configs
+from companion_v01.capabilities.configuration.storage import load_capability_config
+from companion_v01.capabilities.catalog.service import build_local_capability_catalog
+from companion_v01.capabilities.catalog.probes import probe_known_local_services
 from .context import CapabilityRouteContext
 from .workflow_support import project_workflow_readiness
 from .common import (
@@ -97,20 +96,35 @@ def register_catalog_routes(router: APIRouter, *, context: CapabilityRouteContex
         session_id, profile_user_id = _resolve_identity(request, resolve_identity_from_query)
         return dict(base_dir=provider_config_base_dir, profile_user_id=profile_user_id,
                     session_id=session_id, character_pack_id=str(request.query_params.get("character_pack_id") or ""),
+                    client_mode=str(request.query_params.get("client_mode", "desktop_pet")),
                     config_module=config_module)
 
     @router.get("/capabilities/tool-exposure")
     async def read_tool_exposure(request: Request) -> JSONResponse:
-        from ...capability_exposure_service import read_exposure_state
+        from ...tools.exposure.service import read_exposure_state
         result = await asyncio.to_thread(read_exposure_state, engine, **exposure_scope(request))
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @router.post("/capabilities/tool-exposure")
     async def write_tool_exposure(request: Request) -> JSONResponse:
-        from ...capability_exposure_service import save_exposure_state
+        from ...tools.exposure.service import save_exposure_state
         payload = await _read_json_object(request)
         result = await asyncio.to_thread(save_exposure_state, engine, payload=payload, **exposure_scope(request))
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/capabilities/skills")
+    async def read_capability_skills() -> JSONResponse:
+        started_at = time.perf_counter()
+        payload = _build_skill_catalog_payload(engine)
+        payload["ok"] = True
+        _observe_request(runtime_metrics, "capabilities.skills", started_at, True)
+        _log_best_effort(
+            log_event,
+            "capabilities_skills",
+            status=payload.get("status"),
+            total=payload.get("summary", {}).get("total"),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.get("/capabilities")
     async def read_capabilities(request: Request) -> JSONResponse:

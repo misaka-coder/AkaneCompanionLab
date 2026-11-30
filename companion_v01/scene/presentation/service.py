@@ -5,7 +5,7 @@ import hashlib
 import json
 import uuid
 
-from ...care_runtime import format_care_feed_prompt
+from companion_v01.care.presentation import format_care_feed_prompt
 from ..contracts import Beat, Identity, ModelPresentation, Presentation, Receipt, TurnRequest
 
 

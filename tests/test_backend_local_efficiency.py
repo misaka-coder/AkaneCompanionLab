@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 from capcore import CapabilityToolSpec
 
-from companion_v01.capability_contracts import contract_snapshot
+from companion_v01.tools.exposure.contracts import contract_snapshot
 from companion_v01.memcore_integration.adapters import build_akane_token_counter
-from companion_v01.model_runtime.prompt_audit import PromptAuditMixin
+from companion_v01.model_runtime.diagnostics.audit import PromptAuditMixin
 from companion_v01.store import MemoryStore
 from companion_v01.text_utils import estimate_prompt_tokens
 
@@ -78,11 +78,8 @@ class SessionTouchCompatibilityTests(unittest.TestCase):
         self.assertNotIn("UPDATE", verbs)
         self.assertNotIn("INSERT", verbs)
 
-    def test_real_changes_keep_titles_timestamps_focus_and_later_reload(self):
-        focused = self.store.set_session_gift_focus(profile_user_id="owner", session_id="session",
-            asset_id="gift", timestamp=100)
+    def test_real_changes_keep_titles_timestamps_and_later_reload(self):
         renamed = self.store.ensure_session(**self.scope, display_title="新会话", timestamp=100)
-        self.assertEqual(renamed["current_gift_focus_asset_id"], focused["current_gift_focus_asset_id"])
         self.assertEqual(renamed["display_title"], "新会话")
         later = self.store.ensure_session(**self.scope, timestamp=101)
         self.assertEqual(later["updated_at"], 101)

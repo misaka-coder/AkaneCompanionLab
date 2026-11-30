@@ -24,30 +24,24 @@ def imported_modules(path: Path) -> set[str]:
 
 
 class ToolOrchestrationBoundaryTests(unittest.TestCase):
-    def test_compatibility_entry_point_contains_no_implementation(self):
-        path = ROOT / "companion_v01/tool_orchestration_engine.py"
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        implementations = [
-            node.name
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        ]
-        self.assertEqual(implementations, [])
+    def test_internal_compatibility_entry_points_are_retired(self):
+        for name in ("tool_runtime.py", "tool_orchestration_engine.py", "capability_registry.py"):
+            self.assertFalse((ROOT / "companion_v01" / name).exists(), name)
 
     def test_implementations_do_not_import_compatibility_facades(self):
         blocked = {
-            "companion_v01.tool_orchestration_engine",
+            'companion_v01.tool_orchestration_engine',
             "companion_v01.tool_runtime",
         }
-        for path in (ROOT / "companion_v01/tool_orchestration").glob("*.py"):
+        for path in (ROOT / 'companion_v01/tools/execution').glob("*.py"):
             with self.subTest(module=path.name):
                 self.assertFalse(imported_modules(path).intersection(blocked))
 
     def test_device_layers_do_not_import_the_orchestration_entry_point(self):
-        for name in ("computer_use/dispatch.py", "personal_browser.py"):
+        for name in ("execution/desktop/dispatch.py", "browser/personal/backend.py"):
             with self.subTest(module=name):
                 self.assertNotIn(
-                    "companion_v01.tool_orchestration_engine",
+                    'companion_v01.tool_orchestration_engine',
                     imported_modules(ROOT / "companion_v01" / name),
                 )
 

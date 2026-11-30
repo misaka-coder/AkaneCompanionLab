@@ -172,7 +172,7 @@ def _audit_package(spec: PackageSpec, *, allow_dirty: bool) -> list[str]:
         if any(part in ignored_parts for part in relative.parts):
             continue
         text = _read_text(path).lower().replace("\\\\", "\\")
-        if any(root in text for root in ("f:/akane", "f:\\akane", "f:/cache", "f:\\cache")):
+        if re.search(r"(?i)\b[a-z]:[/\\]+(?:akane|cache)(?:[/\\]|\b)", text):
             errors.append(f"{spec.name}:source_contains_machine_path:{relative}")
         if "examples" in relative.parts and "sys.path.insert" in text:
             errors.append(f"{spec.name}:example_injects_source_path:{relative}")
@@ -287,7 +287,7 @@ def _audit_petdesk_packages() -> list[str]:
             if any(part in ignored_parts for part in relative.parts):
                 continue
             text = _read_text(path).lower().replace("\\\\", "\\")
-            if any(root in text for root in ("f:/akane", "f:\\akane", "f:/cache", "f:\\cache")):
+            if re.search(r"(?i)\b[a-z]:[/\\]+(?:akane|cache)(?:[/\\]|\b)", text):
                 errors.append(f"{package_name}:source_contains_machine_path:{relative}")
 
         cargo_config = package_root / ".cargo" / "config.toml"

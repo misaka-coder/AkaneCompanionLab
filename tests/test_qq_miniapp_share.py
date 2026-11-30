@@ -12,21 +12,22 @@ from unittest.mock import patch
 
 import requests
 
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
-from companion_v01.client_protocol import ClientMode
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 from companion_v01.channels.qq.onebot.transport import OneBotActionTransport
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.onebot.miniapp import MiniappCardStore
 from companion_v01.channels.qq.onebot.miniapp import project_miniapp_result
 from companion_v01.channels.qq.onebot.miniapp import validate_miniapp_params
 from companion_v01.channels.qq.delivery.tool_port import QQToolDeliveryPort
-from companion_v01.skill_runtime import SkillRegistry
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_continuation import can_finish_tool_batch
-from companion_v01.tool_handlers.qq_onebot import OneBotActionToolHandler
-from companion_v01.tool_handlers.skills import LoadSkillToolHandler
+from companion_v01.skills.registry import SkillRegistry
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.results.continuation import can_finish_tool_batch
+from companion_v01.tools.handlers.qq_onebot import OneBotActionToolHandler
+from companion_v01.tools.handlers.skills import LoadSkillToolHandler
 
 
 ROOT = Path(__file__).resolve().parents[1]

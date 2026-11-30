@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from companion_v01.channels.qq.constants import QQ_CHARACTER_PACK_ID_RE, QQ_FILE_NAME_MAX_UTF8_BYTES, QQ_REPLY_MODES
-from companion_v01.model_service_config import normalize_provider_model_id
+from companion_v01.configuration.models.providers import normalize_provider_model_id
 
 
 def _safe_qq_file_name(value: str, *, fallback: str) -> str:
@@ -101,7 +101,15 @@ def _safe_reply_mode(value: Any, *, default: str = "text") -> str:
         "automatic": "text",
         "自动": "text",
     }
-    fallback = "text" if default == "auto" else default if default in QQ_REPLY_MODES or default == "" else "text"
+    # The caller's own default wins when it is usable: the alias "auto" means
+    # plain text, an explicit empty default stays empty (callers use it to keep
+    # "not configured" distinguishable), and anything unknown falls back to text.
+    if default == "auto":
+        fallback = "text"
+    elif default in QQ_REPLY_MODES or default == "":
+        fallback = default
+    else:
+        fallback = "text"
     if not text:
         return fallback
     mode = aliases.get(text, "")

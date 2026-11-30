@@ -74,7 +74,8 @@ export function createBubbleController({
       persistEmotion = true,
       force = false,
       suppressSpeech = false,
-      turnToken = 0
+      turnToken = 0,
+      browserRequestId = turnToken ? `turn:${turnToken}` : ""
     } = {}
   ) {
     if (!payload || typeof payload !== "object") return false;
@@ -91,7 +92,7 @@ export function createBubbleController({
     // the live execution path and must never be re-issued by history rendering.
     if (source === "live") {
       attachmentsPort.applyPayloadFileDeliveries(payload);
-      attachmentsPort.applyPayloadBrowserEvents(payload);
+      attachmentsPort.applyPayloadBrowserEvents(payload, browserRequestId);
     }
     if (suppressSpeech) return false;
 
@@ -167,7 +168,9 @@ export function createBubbleController({
     characterPort.setPetEmotion("thinking");
     setPetMotion("thinking");
     statusPort.setRuntimeStatus("思考中", { mode: "thinking" });
-    showBubbleText("……", { transient: false, kind: "thinking" });
+    if (bubbleKind === "thinking" && els.bubble.dataset.waiting === "true"
+      && els.bubble.classList.contains("visible")) return;
+    showBubbleText("思考中", { kind: "thinking", waiting: true });
   }
 
   function showToolWorking(event, { hasShownReply = false } = {}) {
@@ -357,7 +360,7 @@ export function createBubbleController({
 
   function showBubbleText(
     text,
-    { transient = false, dismiss = false, durationMs = 1800, speaking = false, local = false, kind = "" } = {}
+    { transient = false, dismiss = false, durationMs = 1800, speaking = false, local = false, kind = "", waiting = false } = {}
   ) {
     const nextKind = kind || (local ? "local" : "status");
     if (!local) interactionPort.clearLocalInteraction();
@@ -366,7 +369,7 @@ export function createBubbleController({
     const token = ++bubbleToken;
     bubbleKind = text ? nextKind : "none";
     replyDisplayActive = text ? nextKind === "reply" : false;
-    setBubbleContent(text || "");
+    setBubbleContent(text || "", { waiting });
     if (text) {
       els.bubble.classList.add("visible");
       if (speaking) setPetMotion("speaking");
@@ -403,6 +406,7 @@ export function createBubbleController({
     bubbleKind = "none";
     replyDisplayActive = false;
     els.bubble.classList.remove("visible");
+    setAudioSpeaking(false);
     setBubbleContent("");
     windowPort.scheduleNativeHitTestSync({ force: true });
     restoreMotionAfterBubble();
@@ -410,11 +414,40 @@ export function createBubbleController({
     statusPort.updateActivityControls();
   }
 
-  function setBubbleContent(text) {
+  let bubbleSwapTimer = 0;
+
+  function setAudioSpeaking(active) {
+    if (!els.bubble) return;
+    const next = Boolean(active);
+    if (next) els.bubble.dataset.audioSpeaking = "true";
+    else delete els.bubble.dataset.audioSpeaking;
+  }
+
+  function setBubbleContent(text, { waiting = false } = {}) {
     const value = String(text || "").trim();
+    const previous = String(els.bubbleText?.textContent || "").trim();
+    const shouldSoftSwap = Boolean(
+      value && !waiting && previous && previous !== value && els.bubble.classList.contains("visible")
+    );
+    els.bubble.dataset.waiting = String(waiting && Boolean(value));
     setReplyText(els.bubbleText, value, { highlight: bubbleKind === "reply" || bubbleKind === "local" });
     els.bubbleText.scrollTop = 0;
     els.bubble.dataset.size = getBubbleSizeForText(value);
+    if (els.bubbleText?.classList) {
+      lifecycle.clearTimeout(bubbleSwapTimer);
+      bubbleSwapTimer = 0;
+      if (shouldSoftSwap) {
+        els.bubbleText.classList.remove("is-updating");
+        void els.bubbleText.offsetWidth;
+        els.bubbleText.classList.add("is-updating");
+        bubbleSwapTimer = lifecycle.setTimeout(() => {
+          bubbleSwapTimer = 0;
+          els.bubbleText?.classList?.remove("is-updating");
+        }, 210);
+      } else {
+        els.bubbleText.classList.remove("is-updating");
+      }
+    }
   }
 
   function getBubbleSizeForText(text) {
@@ -429,7 +462,7 @@ export function createBubbleController({
   function setPetMotion(motion, { durationMs = 0 } = {}) {
     lifecycle.clearTimeout(motionTimer);
     const next = motion && motion !== "idle" ? motion : "idle";
-    visualRenderer.setMotion(next, { restart: next === "click" });
+    visualRenderer.setMotion(next, { restart: next === "click" || next === "headpat" });
     if (durationMs > 0) {
       motionTimer = lifecycle.setTimeout(() => {
         if (chatPort.sending) return;
@@ -520,6 +553,7 @@ export function createBubbleController({
     showBubbleText,
     scheduleBubbleReset,
     hideBubble,
+    setAudioSpeaking,
     setPetMotion,
     showFileDropHint
   };

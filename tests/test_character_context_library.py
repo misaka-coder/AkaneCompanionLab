@@ -5,16 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.capability_registry import CapabilityRegistry
-from companion_v01.character_context_library import CharacterContextLibraryService
-from companion_v01.client_protocol import ClientMode
-from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from charpack_core.context_library import CharacterContextLibraryService
+from companion_v01.channels.protocol import ClientMode
+from charpack_core.character_resources import DesktopPetCharacterResourceService
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.tool_runtime import (
-    LoadCharacterContextToolHandler,
-    ToolExecutionContext,
-    ToolExecutionResult,
-)
+from companion_v01.tools.handlers.character_world import LoadCharacterContextToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
 
 
 def write_json(path: Path, payload: dict) -> None:
@@ -286,7 +283,6 @@ class LoadCharacterContextToolHandlerTests(unittest.TestCase):
                     "failed": [],
                 },
             )
-            self.assertEqual(handler.build_prompt_instruction(), "")
 
     def test_capability_registry_exposes_internal_loader(self) -> None:
         registry = CapabilityRegistry()

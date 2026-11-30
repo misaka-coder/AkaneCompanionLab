@@ -8,20 +8,18 @@ from unittest.mock import Mock, patch
 
 from capcore import CapabilityDescriptor, CapabilityIOSlot
 
-from companion_v01.desktop_music_timeline import DesktopMusicTimelineService
-from companion_v01.optional_media_binding import (
-    prepare_timeline_vocals,
-    prepare_timeline_transcript,
-)
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
+from companion_v01.music.timeline.service import DesktopMusicTimelineService
+from tests.fixtures.program_capabilities import program_caller
+from companion_v01.music.timeline.preparation import prepare_timeline_vocals, prepare_timeline_transcript
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
 
 
 class TimelinePluginBindingTests(unittest.TestCase):
     def test_document_business_has_one_plugin_authority(self):
-        from companion_v01.generated_files import GeneratedFileService
-        from companion_v01.attachment_inbox import AttachmentInboxService
-        from companion_v01.capability_registry import CapabilityRegistry
-        from companion_v01.client_protocol import ClientMode
+        from companion_v01.materials.generated.service import GeneratedFileService
+        from companion_v01.materials.inbox.service import AttachmentInboxService
+        from companion_v01.tools.exposure.registry import CapabilityRegistry
+        from companion_v01.channels.protocol import ClientMode
 
         retired = ("compose_file", "revise_generated_file", "apply_style_to_existing_file")
         for name in retired:
@@ -46,9 +44,9 @@ class TimelinePluginBindingTests(unittest.TestCase):
                 self.assertNotIn(symbol, source, str(path))
 
     def test_cover_song_has_one_plugin_authority(self):
-        from companion_v01.local_media_executor import LocalMediaExecutorClient
-        from companion_v01.capability_registry import CapabilityRegistry
-        from companion_v01.client_protocol import ClientMode
+        from companion_v01.capabilities.adapters.media import LocalMediaExecutorClient
+        from companion_v01.tools.exposure.registry import CapabilityRegistry
+        from companion_v01.channels.protocol import ClientMode
 
         root = Path(__file__).resolve().parents[1]
         self.assertFalse((root / "companion_v01/cover_song.py").exists())
@@ -83,8 +81,9 @@ class TimelinePluginBindingTests(unittest.TestCase):
                 self.assertNotIn(symbol, source, str(path))
 
     def test_dataset_business_has_one_plugin_authority(self):
-        from companion_v01.generated_files import GeneratedFileService
-        from companion_v01 import generated_files_media, generated_files_cards
+        from companion_v01.materials.generated.service import GeneratedFileService
+        from companion_v01.materials import media_inspection as generated_files_media
+        from companion_v01.materials.context import generated as generated_files_cards
 
         self.assertFalse(hasattr(GeneratedFileService, "prepare_voice_dataset"))
         self.assertFalse(hasattr(generated_files_media, "slice_voice_samples"))
@@ -104,8 +103,8 @@ class TimelinePluginBindingTests(unittest.TestCase):
                     self.assertNotIn(symbol, source, str(path))
 
     def test_old_business_and_prompt_authority_are_deleted(self):
-        from companion_v01.generated_files import GeneratedFileService
-        from companion_v01 import generated_files_media
+        from companion_v01.materials.generated.service import GeneratedFileService
+        from companion_v01.materials import media_inspection as generated_files_media
 
         self.assertFalse(hasattr(GeneratedFileService, "separate_audio_stems"))
         self.assertFalse(hasattr(GeneratedFileService, "audio_separation_status"))
@@ -121,7 +120,7 @@ class TimelinePluginBindingTests(unittest.TestCase):
                 self.assertNotIn("separate_audio_with_demucs", source, str(path))
                 self.assertNotIn("clean_voice_track", source, str(path))
                 self.assertNotIn("_build_basic_voice_clean_filter_chain", source, str(path))
-                if path.name != "optional_media_binding.py":
+                if path != root / "companion_v01/music/timeline/preparation.py":
                     self.assertNotIn("akane.audio-separation", source, str(path))
                     self.assertNotIn("akane.voice-clean", source, str(path))
 
@@ -154,20 +153,22 @@ class TimelinePluginBindingTests(unittest.TestCase):
             )
             engine = SimpleNamespace(_resolve_tool_handlers=lambda **_: {capability: handler})
             result = prepare_timeline_transcript(
-                engine, profile_user_id="owner", session_id="session", source_id="audio_1", options={}
+                program_caller(engine), None, profile_user_id="owner", session_id="session", source_id="audio_1", options={}
             )
         self.assertEqual(result["error"], "transcription_not_admitted_or_failed")
         adapter.invoke.assert_not_called()
 
     def test_old_file_transcription_business_is_deleted_but_voice_shape_remains(self):
-        from companion_v01.generated_files import GeneratedFileService
-        from companion_v01 import generated_files_media
+        from companion_v01.materials.generated.service import GeneratedFileService
+        from companion_v01.materials import media_inspection as generated_files_media
+        from companion_v01.voice.asr.local import LocalTranscriptionService
 
         self.assertFalse(hasattr(GeneratedFileService, "transcribe_media"))
         self.assertFalse(hasattr(GeneratedFileService, "asr_status"))
         self.assertFalse(hasattr(generated_files_media, "load_faster_whisper_model"))
         self.assertFalse(hasattr(generated_files_media, "transcribe_media"))
-        self.assertTrue(hasattr(GeneratedFileService, "_prepare_transcription_input"))
+        self.assertFalse(hasattr(GeneratedFileService, "_prepare_transcription_input"))
+        self.assertTrue(hasattr(LocalTranscriptionService, "_prepare_transcription_input"))
         root = Path(__file__).resolve().parents[1]
         for folder in ("companion_v01", "scripts"):
             for path in (root / folder).rglob("*.py"):
@@ -179,9 +180,9 @@ class TimelinePluginBindingTests(unittest.TestCase):
 
     def test_missing_plugin_and_missing_scope_never_call_business(self):
         engine = SimpleNamespace(_resolve_tool_handlers=Mock(return_value={}))
-        result = prepare_timeline_vocals(engine, profile_user_id="owner", session_id="session", source_id="audio_1")
+        result = prepare_timeline_vocals(program_caller(engine), None, profile_user_id="owner", session_id="session", source_id="audio_1")
         self.assertEqual(result["reason"], "separation_plugin_unavailable")
-        result = prepare_timeline_vocals(engine, profile_user_id="", session_id="session", source_id="audio_1")
+        result = prepare_timeline_vocals(program_caller(engine), None, profile_user_id="", session_id="session", source_id="audio_1")
         self.assertEqual(result["reason"], "separation_source_scope_missing")
         engine._resolve_tool_handlers.assert_called_once()
 
@@ -214,7 +215,7 @@ class TimelinePluginBindingTests(unittest.TestCase):
                 config_base_dir=tmp,
             )
             engine = SimpleNamespace(_resolve_tool_handlers=lambda **_: {capability: handler})
-            result = prepare_timeline_vocals(engine, profile_user_id="owner", session_id="session", source_id="audio_1")
+            result = prepare_timeline_vocals(program_caller(engine), None, profile_user_id="owner", session_id="session", source_id="audio_1")
         self.assertEqual(result["reason"], "separation_not_admitted_or_failed")
         adapter.invoke.assert_not_called()
 

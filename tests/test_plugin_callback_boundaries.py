@@ -11,12 +11,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from capcore import CapabilityResult, InvocationContext
 
-from companion_v01 import plugin_generation_callbacks as callbacks
-from companion_v01.plugin_api import NotificationIntent, PluginResourceResult
-from companion_v01.plugin_generation_codec import capability_result_to_wire, notification_intent_to_wire
-from companion_v01.plugin_generation_protocol import PLUGIN_GENERATION_PROTOCOL
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_resources import ResourceInvocation, generation_request_id
+from companion_v01.plugins.callbacks import worker_ports as callbacks
+from companion_v01.plugins.callbacks.router import GenerationHostCallbackRouter
+from akane_plugin import NotificationIntent, NotificationResult, PluginResourceResult
+from companion_v01.plugins.process.codec import capability_result_to_wire, notification_intent_to_wire
+from companion_v01.plugins.process.protocol import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.resources import ResourceInvocation, generation_request_id
 
 
 PLUGIN_ID = "test.callback.boundaries"
@@ -50,7 +51,7 @@ def _worker_call(kind, emit, pending, invocation):
 
 class CallbackBoundaryTests(unittest.IsolatedAsyncioTestCase):
     def router(self, output=None):
-        router = callbacks.GenerationHostCallbackRouter(
+        router = GenerationHostCallbackRouter(
             generation_id="generation", start_timeout_seconds=0.1,
             write_response=(output if output is not None else []).append,
         )
@@ -105,7 +106,7 @@ class CallbackBoundaryTests(unittest.IsolatedAsyncioTestCase):
         router.begin_invocation("request", plugin_id=PLUGIN_ID, context=CONTEXT,
                                 permissions=("capability.invoke",))
         try:
-            with patch.object(callbacks.asyncio, "run_coroutine_threadsafe", side_effect=RuntimeError("loop_closed")):
+            with patch.object(asyncio, "run_coroutine_threadsafe", side_effect=RuntimeError("loop_closed")):
                 router.dispatch(_request())
             self.assertEqual(output[-1]["reason"], "capability_host_unavailable")
             self.assertEqual(router._capability_callbacks, {})
@@ -202,7 +203,7 @@ class CallbackBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         first = threading.Thread(target=schedule)
         second = threading.Thread(target=schedule, args=(True,))
-        with patch.object(callbacks.asyncio, "run_coroutine_threadsafe", side_effect=submit):
+        with patch.object(asyncio, "run_coroutine_threadsafe", side_effect=submit):
             first.start()
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 2))
@@ -239,7 +240,7 @@ class CallbackBoundaryTests(unittest.IsolatedAsyncioTestCase):
         thread = Mock()
         thread.is_alive.return_value = True
         thread.join.side_effect = lambda **kwargs: setattr(thread.is_alive, "return_value", False)
-        with patch.object(callbacks.threading, "Thread", return_value=thread) as constructor, \
+        with patch.object(threading, "Thread", return_value=thread) as constructor, \
                 patch.object(router._fallback_loop_ready, "wait", return_value=False):
             self.assertIsNone(router._ensure_fallback_loop())
             self.assertIsNone(router._ensure_fallback_loop())
@@ -254,7 +255,7 @@ class CallbackBoundaryTests(unittest.IsolatedAsyncioTestCase):
         thread = Mock()
         thread.start.side_effect = RuntimeError("thread_start_failed")
         thread.is_alive.return_value = False
-        with patch.object(callbacks.threading, "Thread", return_value=thread):
+        with patch.object(threading, "Thread", return_value=thread):
             router.dispatch(_request("notification.send", intent=notification_intent_to_wire(INTENT)))
         self.assertEqual(output[-1]["reason"], "notification_host_unavailable")
         self.assertIsNone(router._fallback_thread)
@@ -369,7 +370,7 @@ class CallbackBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.01)
                 except asyncio.CancelledError:
                     continue
-            return callbacks.NotificationResult(True, "delivered")
+            return NotificationResult(True, "delivered")
 
         router.bind_notification_port(SimpleNamespace(send=send))
         router._notification_loop = None

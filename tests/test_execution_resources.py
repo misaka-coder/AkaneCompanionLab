@@ -13,14 +13,15 @@ from types import SimpleNamespace
 from capcore import PermissionDecision
 from unittest.mock import patch
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.execution_resources import ExecutionResourceBridge, ExecutionResourceScope
-from companion_v01.execution_run import ExecRunStatus, ExecutionRunOwner
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.local_capability_config import save_capability_approval_modes
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.execution.resources.bridge import ExecutionResourceBridge
+from companion_v01.execution.resources.contracts import ExecutionResourceScope
+from companion_v01.execution.runs.models import ExecRunStatus, ExecutionRunOwner
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.execution import ExecRunToolHandler
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.handlers.execution import ExecRunToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 OWNER = ExecutionRunOwner(profile_user_id="alice", session_id="s1", provider_id="local")
@@ -387,7 +388,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
             profile_user_id="alice",
             modes={"ops": "trusted_auto_allow", "extensions": "trusted_auto_allow"},
         )
-        from companion_v01.execution_local import TrustedLocalExecutor
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
 
         self.provider = TrustedLocalExecutor(
             workspace_root=self.harness.workspace,
@@ -403,7 +404,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
 
     def test_exec_run_with_output_globs_registers_gen(self) -> None:
         call = {
-            "type": "exec_run",
+            "type": "run_command",
             "command": _python_command("open('result.txt','w').write('done')"),
             "initial_wait_seconds": 2,
             "output_globs": ["result.txt"],
@@ -421,7 +422,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         (self.harness.workspace / "subdir").mkdir()
         normalized = self.handler.normalize_call(
             {
-                "type": "exec_run",
+                "type": "run_command",
                 "command": "echo hi",
                 "cwd": "subdir",
                 "output_globs": ["out.txt"],
@@ -434,7 +435,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         absolute = str(self.harness.root.resolve())
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": "echo hi",
                 "cwd": absolute,
                 "output_globs": ["out.txt"],
@@ -452,7 +453,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
     def test_input_resources_still_reject_cwd(self) -> None:
         normalized = self.handler.normalize_call(
             {
-                "type": "exec_run",
+                "type": "run_command",
                 "command": "echo hi",
                 "cwd": "subdir",
                 "input_resources": [{"handle": "file_001", "as": "in.txt"}],
@@ -466,7 +467,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         (project / "source.txt").write_text("keep", encoding="utf-8")
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": _python_command("open('artifact.txt','w').write('done')"),
                 "cwd": "project",
                 "initial_wait_seconds": 2,
@@ -487,7 +488,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         (project / "artifact.txt").write_text("old", encoding="utf-8")
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": _python_command("print('no output change')"),
                 "cwd": "project",
                 "initial_wait_seconds": 2,
@@ -507,7 +508,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         (project / "source.txt").write_text("keep", encoding="utf-8")
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": "exit 2",
                 "cwd": "project",
                 "initial_wait_seconds": 2,
@@ -521,7 +522,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
     def test_failed_command_finalizes_resource_workspace(self) -> None:
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": "exit 2",
                 "initial_wait_seconds": 2,
                 "output_globs": ["out.txt"],
@@ -538,7 +539,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
     def test_exec_run_stages_input_and_command_reads_it(self) -> None:
         item = self.harness.register_input(content="PING")
         call = {
-            "type": "exec_run",
+            "type": "run_command",
             "command": _python_command("import pathlib;print(pathlib.Path('inputs/source.txt').read_text())"),
             "initial_wait_seconds": 2,
             "input_resources": [{"handle": item["attachment_handle"], "as": "inputs/source.txt"}],
@@ -548,7 +549,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         self.assertIn("PING", result.followup_context)
 
     def test_group_run_keeps_member_control_but_uses_shared_resource_scope(self) -> None:
-        group_session = "qq_group_shared_872732158"
+        group_session = "qq_group_shared_900010001"
         save_capability_approval_modes(
             base_dir=self.harness.root,
             profile_user_id=group_session,
@@ -561,7 +562,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         )
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": _python_command(
                     "import pathlib;"
                     "pathlib.Path('result.txt').write_text("
@@ -603,7 +604,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
 
     def test_exec_run_staging_rejection_never_runs_command(self) -> None:
         call = {
-            "type": "exec_run",
+            "type": "run_command",
             "command": "echo should-not-run",
             "input_resources": [{"handle": "file_404", "as": "x.txt"}],
         }
@@ -620,7 +621,7 @@ class ExecRunResourceWiringTests(unittest.TestCase):
         )
         item = self.harness.register_input()
         call = {
-            "type": "exec_run",
+            "type": "run_command",
             "command": "echo hi",
             "input_resources": [{"handle": item["attachment_handle"], "as": "x.txt"}],
         }
@@ -634,8 +635,8 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.harness = _Harness(Path(self._tmp.name))
-        from companion_v01.execution_local import TrustedLocalExecutor
-        from companion_v01.tool_handlers.execution import ExecStatusToolHandler
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
+        from companion_v01.tools.handlers.execution import ExecStatusToolHandler
 
         self.provider = TrustedLocalExecutor(
             workspace_root=self.harness.workspace,
@@ -661,7 +662,7 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
         self.assertTrue(staged["ok"])
         run_dir = self.harness.workspace / staged["cwd_relpath"]
         (run_dir / "out.txt").write_text("slow-done", encoding="utf-8")
-        from companion_v01.execution_run import execute_exec_run
+        from companion_v01.execution.runs.commands import execute_exec_run
 
         command = _python_command(
             "import pathlib,time;time.sleep(0.3);"
@@ -677,13 +678,13 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
         )
         self.assertIn(mapped.event_status, {"completed", "running"})
 
-        from companion_v01.execution_specs import EXEC_STATUS_COMPLETED
+        from companion_v01.execution.contracts import EXEC_STATUS_COMPLETED
 
         if mapped.event_status != EXEC_STATUS_COMPLETED:
             cursor = mapped.data.get("next_cursor")
             for _ in range(20):
                 status = self.status_handler.execute(
-                    call={"type": "exec_status", "run_id": run_id, "cursor": cursor},
+                    call={"type": "read_task_output", "run_id": run_id, "cursor": cursor},
                     context=_context(),
                 )
                 event_status = status.stream_events[0]["status"]
@@ -695,7 +696,7 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
                 _time.sleep(0.1)
 
         first = self.status_handler.execute(
-            call={"type": "exec_status", "run_id": run_id},
+            call={"type": "read_task_output", "run_id": run_id},
             context=_context(),
         )
         self.assertEqual(first.stream_events[0]["status"], EXEC_STATUS_COMPLETED)
@@ -705,7 +706,7 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
             for item in first.state_updates["capability_execution"].get("generated_resources", [])
         ]
         second = self.status_handler.execute(
-            call={"type": "exec_status", "run_id": run_id},
+            call={"type": "read_task_output", "run_id": run_id},
             context=_context(),
         )
         second_handles = [
@@ -729,7 +730,7 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
             output_globs=["bundle.txt"],
         )
         self.assertTrue(bound["ok"], bound)
-        from companion_v01.execution_run import execute_exec_run
+        from companion_v01.execution.runs.commands import execute_exec_run
 
         command = _python_command(
             "import pathlib,time;time.sleep(1.2);"
@@ -749,7 +750,7 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
         for _ in range(20):
             status = self.status_handler.execute(
                 call={
-                    "type": "exec_status",
+                    "type": "read_task_output",
                     "run_id": run_id,
                     "cursor": cursor,
                     "wait_seconds": 1,
@@ -769,7 +770,7 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
         self.assertTrue(project.is_dir())
 
         first = self.status_handler.execute(
-            call={"type": "exec_status", "run_id": run_id},
+            call={"type": "read_task_output", "run_id": run_id},
             context=_context(),
         )
         self.assertEqual(first.stream_events[0]["status"], "completed")
@@ -779,7 +780,7 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
             for item in first.state_updates["capability_execution"].get("generated_resources", [])
         ]
         second = self.status_handler.execute(
-            call={"type": "exec_status", "run_id": run_id},
+            call={"type": "read_task_output", "run_id": run_id},
             context=_context(),
         )
         second_handles = [
@@ -793,17 +794,21 @@ class ExecStatusResourceRegistrationTests(unittest.TestCase):
         class _CompletedProvider:
             provider_id = "local"
 
+            def availability(self):
+                from companion_v01.execution.runs.models import ExecutionAvailability
+                return ExecutionAvailability(True, "ready")
+
             def status(self, *, owner, run_id, cursor=None):
                 return ExecRunStatus(status="completed", run_id=run_id, exit_code=0)
 
-        from companion_v01.tool_handlers.execution import ExecStatusToolHandler
+        from companion_v01.tools.handlers.execution import ExecStatusToolHandler
 
         handler = ExecStatusToolHandler(
             execution_provider=_CompletedProvider(),
             resource_bridge=self.harness.bridge,
         )
         result = handler.execute(
-            call={"type": "exec_status", "run_id": "execrun_" + "6" * 32},
+            call={"type": "read_task_output", "run_id": "execrun_" + "6" * 32},
             context=_context(),
         )
         state = result.state_updates["capability_execution"]

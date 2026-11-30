@@ -3,8 +3,9 @@
 Updated 2026-09-06: the former built-in `generate_image` provider/service/handler
 and fixed schema/prompt have been removed. The optional market plugin exposes
 `akane.image-generation.run.v1`; install/enable it explicitly. `load_material`
-and common session material registration/delivery remain host-owned. Current
-acceptance and limitations: [plugin migration V2](optional_business_plugins_v2.md).
+and common session material registration/delivery remain host-owned.
+Historical acceptance and limitations: [plugin migration V2](archive/optional_media_plugins_20260906/optional_business_plugins_v2.md).
+For current behavior use the [image plugin README](../plugins/akane_image_generation/README.md) and [host resources](../companion_v01/plugins/docs/host_services.md#resources).
 The Phase 1 shapes below document the original workflow; the installed plugin's
 descriptor is the current schema authority and defaults `send_to_user` to false.
 

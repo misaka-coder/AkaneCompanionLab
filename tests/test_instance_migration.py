@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.instance_profile import resolve_instance_context
-from companion_v01.instance_runtime import InstanceRuntimeError, bind_instance_runtime
+from companion_v01.instances.profiles import resolve_instance_context
+from companion_v01.instances.binding import InstanceRuntimeError, bind_instance_runtime
 from scripts.migrate_akane_instance import MigrationError, migrate_instance
 
 

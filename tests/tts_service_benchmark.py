@@ -36,9 +36,9 @@ def wav_bytes() -> bytes:
 
 async def sample(endpoint: str, reference: str, count: int) -> dict:
     from services.tts_client import GptSovitsTTSClient
-    from companion_v01.tts_provider_runtime import synthesize_tts_resolution
-    from companion_v01.tts_provider_selection import GPT_SOVITS_PROVIDER_ID
-    from companion_v01.voice_runtime.durable_ports import FileVoiceAudioArtifactPort
+    from companion_v01.voice.tts.providers import synthesize_tts_resolution
+    from companion_v01.voice.tts.selection import GPT_SOVITS_PROVIDER_ID
+    from companion_v01.voice.storage.artifacts import FileVoiceAudioArtifactPort
 
     started = time.perf_counter()
     client = GptSovitsTTSClient(endpoint)
@@ -135,8 +135,8 @@ def main() -> None:
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-    source_files = ["companion_v01/tts_provider_runtime.py", "services/tts_client.py",
-        "companion_v01/voice_runtime/durable_ports.py", "tests/tts_service_benchmark.py"]
+    source_files = ['companion_v01/voice/tts/providers.py', "services/tts_client.py",
+        'companion_v01/voice/storage/artifacts.py', "tests/tts_service_benchmark.py"]
     result = {"schema_version": 1, "variant": "legacy", "dataset": "controlled-loopback-20ms",
         "python": platform.python_version(), "platform": platform.platform(),
         "processor": platform.processor(), "concurrency": 1, "http_requests": len(requests_seen),

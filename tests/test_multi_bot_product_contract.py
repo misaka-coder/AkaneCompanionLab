@@ -13,29 +13,30 @@ from capcore import CapabilityDescriptor, CapabilityResult, HealthStatus, Invoca
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.capability_registry import CapabilityRegistry
-from companion_v01.domain_profiles import (
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.prompts.domains import (
     DomainProfileRegistry,
     build_domain_profile_prompt,
     filter_tool_names,
 )
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services.tool_rounds import max_tool_rounds, resolve_tool_handlers
-from companion_v01.instance_profile import (
+from companion_v01.tools.scheduling.budget import max_tool_rounds
+from companion_v01.tools.exposure.resolution import resolve_tool_handlers
+from companion_v01.instances.profiles import (
     InstanceContext,
     InstanceProfileError,
     PluginSelection,
     parse_instance_manifest,
 )
-from companion_v01.plugin_api import (
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     CAPABILITY_PROMPT_INVOKE_PERMISSION,
     NETWORK_READ_PERMISSION,
     PluginManifest,
 )
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.routes.desktop_pet import build_desktop_pet_router
 
@@ -192,7 +193,7 @@ def _manifest_payload(
 
 
 def _load_app_function(function_name: str) -> Any:
-    source_path = ROOT / "companion_v01" / "app.py"
+    source_path = ROOT / "companion_v01" / "host" / "application.py"
     source = source_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(source_path))
     function = next(

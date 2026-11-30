@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 
-from companion_v01.plugin_subprocess import PluginProcessRunner
+from akane_plugin.processes import PluginProcessRunner
 
 
 MODELS = ("auto", "tiny", "base", "small", "medium", "large-v2", "large-v3")

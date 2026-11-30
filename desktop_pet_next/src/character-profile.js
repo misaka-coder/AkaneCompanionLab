@@ -396,7 +396,6 @@ function normalizeCharacterProfile(value) {
     },
     dialogue: {
       inputPlaceholder: cleanText(dialogue.input_placeholder, `和 ${identityName} 说点什么……`),
-      sessionDisplayTitle: cleanText(dialogue.session_display_title, `${identityName} 桌宠对话`),
       ttsTestText: cleanText(dialogue.tts_test_text, `${appName}：语音播放测试。`),
       proactiveWakePrompt: cleanText(
         dialogue.proactive_wake_prompt,

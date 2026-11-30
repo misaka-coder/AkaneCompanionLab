@@ -5,7 +5,7 @@ import asyncio
 import unittest
 
 from capcore_adapter_mcp import McpClientError, McpToolRecord
-from companion_v01.mcp_host_manager import McpHostManager
+from companion_v01.mcp.runtime import McpHostManager
 
 
 def record(description):

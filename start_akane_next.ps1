@@ -10,12 +10,14 @@ param(
     [switch]$SkipBackend,
     [switch]$ReuseBackend,
     [switch]$RestartBackend,
+    [switch]$ForceRestart,
     [switch]$SkipDesktop,
     [switch]$DeviceOnly,
     [switch]$NoBuild,
     [switch]$Dev,
     [switch]$ControlCenterLab,
     [switch]$OpenSettings,
+    [switch]$OpenWorkbench,
     [switch]$Rebuild
 )
 
@@ -314,11 +316,11 @@ function Stop-AkaneDesktopProcesses {
         }
 
         Write-Host "[INFO] Stopping existing Akane Next desktop PID: $($process.Id)"
-        try {
-            Stop-Process -Id $process.Id -Force -ErrorAction Stop
-            Wait-Process -Id $process.Id -Timeout 5 -ErrorAction SilentlyContinue
-        } catch {
-            Write-Host "[WARN] Failed to stop existing Akane Next desktop PID $($process.Id): $($_.Exception.Message)"
+        Stop-Process -Id $process.Id -Force -ErrorAction Stop
+        # Windows may still enumerate a terminated PID while handles remain open.
+        # Wait on this process handle instead of treating enumeration as liveness.
+        if (-not $process.WaitForExit(5000)) {
+            throw "Desktop process $($process.Id) did not exit."
         }
     }
 }
@@ -347,23 +349,55 @@ function Get-AkaneDesktopProcess {
     return $null
 }
 
-function Signal-AkaneDesktopActivation {
-    param([string]$InstanceId)
+function Start-AkaneDesktopUi {
+    param(
+        [string]$ExePath,
+        [string]$DesktopDir,
+        [string]$DataRoot,
+        [string]$ExpectedInstanceId,
+        [int]$TimeoutSeconds = 120
+    )
 
-    $safeId = ($InstanceId -replace '[^A-Za-z0-9_.-]', '_')
-    $eventName = "Local\Akane.Desktop.Activate.$safeId"
-    try {
-        $event = [System.Threading.EventWaitHandle]::OpenExisting($eventName)
+    $runDir = Join-Path $DataRoot "run"
+    $statePath = Join-Path $runDir "desktop-ui-state.json"
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+        Write-Host "[INFO] Starting Akane Next for instance '$ExpectedInstanceId' (UI attempt $attempt/2)..."
+        $desktopStart = @{ FilePath = $ExePath; WorkingDirectory = $DesktopDir; PassThru = $true }
+        $desktopProcess = Start-Process @desktopStart
+        Write-Host "[INFO] Akane Next PID: $($desktopProcess.Id)"
+        Write-Host "[INFO] Exe: $ExePath"
         try {
-            return $event.Set()
-        } finally {
-            $event.Dispose()
+            $null = Wait-AkaneDesktopReady -DataRoot $DataRoot -ExpectedInstanceId $ExpectedInstanceId `
+                -ProcessId $desktopProcess.Id -TimeoutSeconds $TimeoutSeconds
+            return $desktopProcess
+        } catch {
+            $startupFailure = $_
+            if (-not ($startupFailure.Exception -is [System.TimeoutException])) { throw }
+            $uiReported = $startupFailure.Exception.Data["AkaneUiReported"]
+            # Wait-AkaneDesktopReady has stopped only this launch's PID. A UI
+            # that never reached its first report can be relaunched once; an
+            # initialized page may already have performed work, so do not replay it.
+            $retry = $attempt -eq 1 -and $uiReported -eq $false -and $desktopProcess.WaitForExit(5000)
+            $failurePath = Join-Path $runDir "desktop-ui-startup-failure.json"
+            $pendingPath = "$failurePath.$([Guid]::NewGuid().ToString('N')).tmp"
+            try {
+                New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+                $failureState = @{
+                    schema_version = 1; instance_id = $ExpectedInstanceId; process_id = $desktopProcess.Id
+                    reason = "ui_ready_timeout"; ui_reported = $uiReported; attempt = $attempt
+                    retry = [bool]$retry; at = [DateTime]::UtcNow.ToString("o")
+                } | ConvertTo-Json -Compress
+                [System.IO.File]::WriteAllText($pendingPath, $failureState, [System.Text.UTF8Encoding]::new($false))
+                Move-Item -LiteralPath $pendingPath -Destination $failurePath -Force
+            } catch {
+                Write-Warning "The desktop startup failure record could not be saved."
+            } finally {
+                Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+            }
+            if (-not $retry) { throw $startupFailure }
+            Write-Host "[WARN] Desktop UI never reported initialization; retrying only the UI once. Backend and device executor remain running."
         }
-    } catch [System.Threading.WaitHandleCannotBeOpenedException] {
-        return $false
-    } catch {
-        Write-Host "[WARN] Existing desktop could not be activated: $($_.Exception.Message)"
-        return $false
     }
 }
 
@@ -408,6 +442,7 @@ function Wait-AkaneDesktopReadyState {
 
     $statePath = Join-Path $DataRoot "run\desktop-ui-state.json"
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $uiReported = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         $processAlive = $false
         try {
@@ -421,6 +456,7 @@ function Wait-AkaneDesktopReadyState {
                 $state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
                 $sameInstance = [string]$state.instance_id -eq $ExpectedInstanceId
                 $sameProcess = [int]$state.process_id -eq $ProcessId
+                if ($sameInstance -and $sameProcess) { $uiReported = $true }
                 if ($sameInstance -and $sameProcess -and [string]$state.status -eq "ready") {
                     Write-Host "[INFO] Desktop UI is ready for instance '$ExpectedInstanceId'."
                     return $true
@@ -443,7 +479,9 @@ function Wait-AkaneDesktopReadyState {
         }
         Start-Sleep -Milliseconds 500
     }
-    throw "Desktop UI did not report ui_ready within $TimeoutSeconds seconds. Check the instance log and WebView2 runtime."
+    $timeout = [System.TimeoutException]::new("Desktop UI did not report ui_ready within $TimeoutSeconds seconds. Check the instance log and WebView2 runtime.")
+    $timeout.Data["AkaneUiReported"] = $uiReported
+    throw $timeout
 }
 
 function Wait-AkaneDeviceReady {
@@ -632,10 +670,10 @@ function Get-NewestInputWriteTime {
         (Join-Path $DesktopDir "package-lock.json"),
         (Join-Path $DesktopDir "vite.config.js"),
         (Join-Path $DesktopDir "index.html"),
-        (Join-Path $DesktopDir "settings.html"),
+        (Join-Path $DesktopDir "panel.html"),
+        (Join-Path $DesktopDir "workbench.html"),
         (Join-Path $DesktopDir "workspace.html"),
-        (Join-Path $DesktopDir "workshop.html"),
-        (Join-Path $DesktopDir "control-center-lab.html")
+        (Join-Path $DesktopDir "workshop.html")
     )
 
     $newest = $null
@@ -721,6 +759,31 @@ $dataRoot = $dataStatus.Root
 $instanceBin = Join-Path $dataRoot "bin"
 $instanceExe = Join-Path $instanceBin "akane_desktop_pet_next.exe"
 $deviceExe = Join-Path $instanceBin "akane_desktop_pet_next_device.exe"
+if ($OpenWorkbench) {
+    if ($Action -ne "Start" -or $RestartBackend -or $ForceRestart -or $DeviceOnly -or $SkipDesktop -or $Rebuild) {
+        throw "workbench_open_cannot_restart_or_replace_runtime"
+    }
+    $existingWorkbenchHost = Get-AkaneDesktopProcess -ExePath $instanceExe
+    if ($existingWorkbenchHost) {
+        $activation = $null
+        try {
+            $activation = [System.Threading.EventWaitHandle]::OpenExisting("Local\Akane.Workbench.Activate.$expectedInstanceId")
+            $null = $activation.Set()
+            Write-Host "[INFO] Opening Agent workbench on existing instance '$expectedInstanceId'."
+            return
+        } catch [System.Threading.WaitHandleCannotBeOpenedException] {
+            throw "running_desktop_has_no_workbench_entry_update_it_on_next_normal_restart"
+        } finally {
+            if ($activation) { $activation.Dispose() }
+        }
+    }
+    # A cold workbench launch starts a viewer and reuses an owned backend.
+    # Ordinary Start remains an explicit code-reloading restart.
+    $ReuseBackend = $true
+    $env:AKANE_OPEN_WORKBENCH = "1"
+} else {
+    Remove-Item Env:\AKANE_OPEN_WORKBENCH -ErrorAction SilentlyContinue
+}
 if ($Action -in @("Status", "Stop", "Doctor")) {
     $portInUse = Test-TcpPort -HostName "127.0.0.1" -Port $BackendPort
     $health = Get-BackendHealth -HostName "127.0.0.1" -Port $BackendPort
@@ -841,7 +904,7 @@ Write-Host "[INFO] Akane Next one-click launcher"
 Write-Host "[INFO] Project: $projectDir"
 Write-Host "[INFO] Backend: $resolvedBackendUrl/"
 
-Write-Host "[INFO] Settings center: control-center-lab.html"
+Write-Host "[INFO] Settings center: workbench.html?settings=1"
 
 if ($OpenSettings) {
     $env:AKANE_OPEN_SETTINGS_ON_START = "1"
@@ -864,9 +927,10 @@ if (-not $CloudSatellite -and -not $SkipBackend) {
             -ManagedProcess $managedProcess `
             -RestartBackend ([bool]$RestartBackend)
         if ($decision -eq "reuse") {
-            Write-Host "[INFO] Matching Akane instance '$expectedInstanceId' is already listening on port $BackendPort. Reusing it."
+            Write-Host "[INFO] Explicit backend reuse requested for instance '$expectedInstanceId' (PID $healthPid)."
         } elseif ($decision -eq "stop") {
-            Write-Host "[INFO] Backend instance '$expectedInstanceId' is listening on port $BackendPort. Explicit restart requested."
+            Write-Host "[INFO] Restarting backend instance '$expectedInstanceId' (previous PID $healthPid)."
+            Wait-AkaneBackendRestartReady -Port $BackendPort -ProcessId $healthPid -Force:$ForceRestart
             Stop-AkaneBackendProcess -ProcessId $healthPid -Port $BackendPort
         } else {
             throw "Port $BackendPort is not a stoppable or reusable backend for instance '$expectedInstanceId'."
@@ -877,18 +941,21 @@ if (-not $CloudSatellite -and -not $SkipBackend) {
         $python = Resolve-Python -ProjectDir $projectDir
         Write-Host "[INFO] Starting backend with: $python"
         Write-Host "[INFO] Backend log: $backendLog"
-        $backendProcess = Start-Process `
-            -FilePath $python `
-            -ArgumentList @("launch_akane_memory_v01.py") `
-            -WorkingDirectory $projectDir `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $backendLog `
-            -RedirectStandardError $backendErrLog `
-            -PassThru
+        $backendLaunchJson = & $python -B (Join-Path $projectDir "scripts\launch_akane_backend.py") `
+            --project-root $projectDir --stdout-log $backendLog --stderr-log $backendErrLog
+        if ($LASTEXITCODE -ne 0) {
+            throw "Backend could not start independently of the launcher. See the launch error above."
+        }
+        $backendLaunch = $backendLaunchJson | ConvertFrom-Json
+        $backendProcessId = [int]$backendLaunch.process_id
+        if ($backendProcessId -le 0 -or -not [bool]$backendLaunch.independent) {
+            throw "invalid_independent_backend_launch_result"
+        }
+        Write-Host "[INFO] New backend PID: $backendProcessId"
 
         Write-Host "[INFO] Waiting for backend health and instance binding..."
-        if (-not (Wait-AkaneBackendReady -Port $BackendPort -ExpectedInstanceId $expectedInstanceId -ProcessId $backendProcess.Id)) {
-            Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
+        if (-not (Wait-AkaneBackendReady -Port $BackendPort -ExpectedInstanceId $expectedInstanceId -ProcessId $backendProcessId)) {
+            Stop-Process -Id $backendProcessId -Force -ErrorAction SilentlyContinue
             Write-Host "[INFO] Backend logs:"
             Write-Host "       $backendLog"
             Write-Host "       $backendErrLog"
@@ -899,6 +966,17 @@ if (-not $CloudSatellite -and -not $SkipBackend) {
 }
 
 if (-not $SkipDesktop -or $DeviceOnly) {
+    # A launch replaces this instance's clients as well as its backend.
+    $existingDesktop = Get-AkaneDesktopProcess -ExePath $instanceExe
+    $existingDevice = Get-AkaneDesktopProcess -ExePath $deviceExe
+    if ($null -ne $existingDesktop -and -not $DeviceOnly) {
+        Stop-AkaneDesktopProcesses -ExePath $instanceExe
+        Remove-Item -LiteralPath (Join-Path $dataRoot "run\desktop-ui-state.json") -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $existingDevice) {
+        Stop-AkaneDesktopProcesses -ExePath $deviceExe
+        Remove-Item -LiteralPath (Join-Path $dataRoot "run\desktop-device-state.json") -Force -ErrorAction SilentlyContinue
+    }
     if ($Dev -and -not $DeviceOnly) {
         Ensure-NpmInstall -DesktopDir $desktopDir
         Push-Location -LiteralPath $desktopDir
@@ -912,46 +990,7 @@ if (-not $SkipDesktop -or $DeviceOnly) {
     }
 
     New-Item -ItemType Directory -Force -Path $instanceBin | Out-Null
-    $existingDesktop = Get-AkaneDesktopProcess -ExePath $instanceExe
-    $existingDevice = Get-AkaneDesktopProcess -ExePath $deviceExe
     $externalDeviceConfigured = -not [string]::IsNullOrWhiteSpace([string]$env:AKANE_DESKTOP_SATELLITE_TOKEN)
-
-    if ($null -ne $existingDesktop -and -not $Rebuild -and -not $DeviceOnly) {
-        # A live process can still contain an uninitialized, blank WebView.
-        # Verify the same instance/PID before treating activation as success.
-        Wait-AkaneDesktopReady -DataRoot $dataRoot -ExpectedInstanceId $expectedInstanceId -ProcessId $existingDesktop.Id | Out-Null
-        # A desktop started by this launcher owns a separate headless executor.
-        # If its process disappeared, the next activation repairs that executor;
-        # an older UI without the state marker keeps its original in-process
-        # satellite instead of accidentally creating a competing lease.
-        $deviceStatePath = Join-Path $dataRoot "run\desktop-device-state.json"
-        $deviceStateHasMarker = Test-Path -LiteralPath $deviceStatePath -PathType Leaf
-        if ($externalDeviceConfigured -and ($deviceStateHasMarker -or $null -ne $existingDevice)) {
-            $deviceSource = if (Test-Path -LiteralPath $releaseExe -PathType Leaf) { $releaseExe } else { $instanceExe }
-            Start-AkaneDeviceExecutor `
-                -SourceExe $deviceSource `
-                -DeviceExe $deviceExe `
-                -DesktopDir $desktopDir `
-                -DataRoot $dataRoot `
-                -ExpectedInstanceId $expectedInstanceId `
-                -ReadyTimeoutSeconds 5 `
-                -BestEffort | Out-Null
-        }
-        if (Signal-AkaneDesktopActivation -InstanceId $expectedInstanceId) {
-            Write-Host "[INFO] Existing Akane desktop activated for instance '$expectedInstanceId' (PID $($existingDesktop.Id))."
-        } else {
-            Write-Host "[INFO] Existing Akane desktop is already running for instance '$expectedInstanceId' (PID $($existingDesktop.Id)); no second window will be started."
-        }
-        Write-Host "[INFO] Done."
-        return
-    }
-
-    if ($null -ne $existingDevice -and -not $Rebuild -and $DeviceOnly) {
-        Wait-AkaneDeviceReady -DataRoot $dataRoot -ExpectedInstanceId $expectedInstanceId -ProcessId $existingDevice.Id
-        Write-Host "[INFO] Device executor for instance '$expectedInstanceId' is already running (PID $($existingDevice.Id)). Reusing it."
-        Write-Host "[INFO] Done."
-        return
-    }
 
     $releaseExists = Test-Path -LiteralPath $releaseExe
     $inputWriteTime = Get-NewestInputWriteTime -DesktopDir $desktopDir
@@ -978,11 +1017,6 @@ if (-not $SkipDesktop -or $DeviceOnly) {
     }
 
     if ($shouldBuild) {
-        if ($null -ne $existingDesktop -or $null -ne $existingDevice) {
-            Write-Host "[INFO] Stopping this instance's desktop processes before rebuilding..."
-            Stop-AkaneDesktopProcesses -ExePath $instanceExe
-            Stop-AkaneDesktopProcesses -ExePath $deviceExe
-        }
         $buildReason = if (-not $releaseExists) {
             "找不到现成的桌宠 exe (首次启动)"
         } elseif ($Rebuild) {
@@ -1041,15 +1075,9 @@ if (-not $SkipDesktop -or $DeviceOnly) {
         }
 
         Stop-AkaneDesktopProcesses -ExePath $instanceExe
-        $uiStatePath = Join-Path $dataRoot "run\desktop-ui-state.json"
-        Remove-Item -LiteralPath $uiStatePath -Force -ErrorAction SilentlyContinue
         Copy-AkaneInstanceExecutable -SourcePath $releaseExe -DestinationPath $instanceExe
-        Write-Host "[INFO] Starting Akane Next for instance '$expectedInstanceId'..."
-        $desktopStart = @{ FilePath = $instanceExe; WorkingDirectory = $desktopDir; PassThru = $true }
-        $desktopProcess = Start-Process @desktopStart
-        Write-Host "[INFO] Akane Next PID: $($desktopProcess.Id)"
-        Write-Host "[INFO] Exe: $instanceExe"
-        Wait-AkaneDesktopReady -DataRoot $dataRoot -ExpectedInstanceId $expectedInstanceId -ProcessId $desktopProcess.Id
+        Start-AkaneDesktopUi -ExePath $instanceExe -DesktopDir $desktopDir `
+            -DataRoot $dataRoot -ExpectedInstanceId $expectedInstanceId | Out-Null
     }
 }
 

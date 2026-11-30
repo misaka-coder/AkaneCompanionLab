@@ -1,4 +1,5 @@
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import asyncio
 import json
@@ -8,15 +9,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services import response_builder
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.persona_config import load_persona_config
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.prompt_profiles import PromptProfileRegistry
-from companion_v01.voice_runtime import VOICE_PLAYBACK_OUTPUT_MODE
-from companion_v01.voice_runtime.playback_context import render_unsettled_playback_context
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.prompts.context import memory_projection
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.characters.profiles import load_persona_config
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.prompts.profiles import PromptProfileRegistry
+from companion_v01.voice.playback.contracts import VOICE_PLAYBACK_OUTPUT_MODE
+from companion_v01.voice.playback.context import render_unsettled_playback_context
 from tests.test_prompt_builder import _build_minimal_final
 from tests.test_turn_mainline_contract import _Harness, _speech_output
 from tests import test_voice_runtime_production as production
@@ -101,7 +103,7 @@ class VoicePlaybackContextTests(unittest.TestCase):
                     self.contexts = []
 
                 def history(self, kwargs):
-                    return response_builder._build_memcore_provider_history(
+                    return memory_projection._build_memcore_provider_history(
                         self,
                         profile_user_id=kwargs["profile_user_id"],
                         session_id=kwargs["session_id"],
@@ -252,19 +254,19 @@ class VoicePlaybackContextTests(unittest.TestCase):
                 with patch("config.MEMORY_BACKEND", "legacy"):
                     response_builder.prepare_context(
                         context_engine,
-                        session_id="s1",
-                        profile_user_id="u1",
-                        user_message="接着说",
-                        recent_raw=[],
-                        recent_episodic_summaries=[],
-                        recent_semantic_summaries=[],
-                        confirmed_snippets=[],
-                        now_ts=1784016000,
-                        extra_user_context=value,
-                        client_context=ClientProtocolContext(
+                        request=ContextRequest(
+                            session_id="s1",
+                            profile_user_id="u1",
+                            user_message="接着说",
+                            recent_raw=[],
+                            confirmed_snippets=[],
+                            now_ts=1784016000,
+                            extra_user_context=value,
+                            client_context=ClientProtocolContext(
                             requested_mode=ClientMode.DESKTOP_PET,
                             effective_mode=ClientMode.DESKTOP_PET,
                             capabilities=(),
+                        ),
                         ),
                     )
                 prepared = context_engine.prompt_builder.kwargs
@@ -279,7 +281,7 @@ class VoicePlaybackContextTests(unittest.TestCase):
                     system_prompt_override=profile.system_prompt_override,
                     mode_prompt_override=profile.mode_prompt_override(debug_enabled=False),
                 )
-                key = AkaneMemoryEngine._final_prompt_cache_key(generated)
+                key = AkaneMemoryEngine._generation_cache_key(generated)
                 keys.append(key)
                 payloads.append(
                     runtime._build_completion_kwargs(

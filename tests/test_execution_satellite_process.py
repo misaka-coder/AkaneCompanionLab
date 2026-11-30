@@ -3,14 +3,10 @@ from __future__ import annotations
 import json
 import unittest
 
-from companion_v01.desktop_satellite import DesktopSatelliteService
-from companion_v01.desktop_satellite_specs import (
-    DESKTOP_SATELLITE_TOOL_SPECS,
-    SYSTEM_PROCESS_SNAPSHOT_TOOL_SPEC,
-    desktop_satellite_spec,
-)
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.tool_runtime import DesktopSatelliteToolHandler
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.tools.definitions.desktop import DESKTOP_SATELLITE_TOOL_SPECS, SYSTEM_PROCESS_SNAPSHOT_TOOL_SPEC, desktop_satellite_spec
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.tools.handlers.adapters import DesktopSatelliteToolHandler
 
 
 class SystemProcessSnapshotContractTests(unittest.TestCase):

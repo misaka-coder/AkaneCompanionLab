@@ -9,9 +9,10 @@ import unittest
 from unittest.mock import patch
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.tool_handlers.core import ToolExecutionResult
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.tools.contracts import ToolExecutionResult
 from tests.test_host_tool_jobs import _Engine, _context
 
 
@@ -130,14 +131,19 @@ class HostToolJobBoundaryTests(unittest.TestCase):
         job_id = self.assert_registered_failure(result, status="failed")
         job = self.get(job_id)
         self.assertEqual(job.last_error, "host_job_schedule_RuntimeError")
-        self.assertEqual(job.completion_status, "delivered")
+        self.assertEqual(job.completion_status, "pending")
+        self.assertEqual(job.model_consumed_by, "")
         self.assertEqual(self.factory.executions, [])
         self.assertEqual(self.runtime._scheduled, set())
         self.assertEqual(self.runtime._admitted_handlers, {})
         self.runtime.background_tasks = BackgroundTaskRunner()
         self.addCleanup(self.runtime.background_tasks.close, timeout=3)
+        self.assertEqual(self.runtime.recover(), 1)
+        self.assertTrue(self.runtime.background_tasks.wait_idle(lane="host-job-completions", timeout=3))
+        self.assertEqual([job.job_id for job in self.completions], [job_id])
+        self.assertEqual(self.get(job_id).completion_status, "delivered")
+        self.assertEqual(self.factory.executions, [])
         self.assertEqual(self.runtime.recover(), 0)
-        self.assertEqual(self.completions, [])
         self.assertEqual(self.store.pending_job_ids(), [])
 
     def test_release_failure_during_scheduler_rejection_still_settles_the_job(self):
@@ -146,7 +152,9 @@ class HostToolJobBoundaryTests(unittest.TestCase):
         with self.assertLogs("akane.host_tool_jobs", level="ERROR"):
             result = self.submit()
         job_id = self.assert_registered_failure(result, status="failed")
-        self.assertEqual(self.get(job_id).completion_status, "delivered")
+        self.assertEqual(self.get(job_id).completion_status, "pending")
+        self.assertEqual(self.get(job_id).model_consumed_by, "")
+        self.assertEqual(self.completions, [])
         self.assertEqual(sorted(self.factory.releases), [1, 2])
         self.assertEqual(self.store.pending_job_ids(), [])
 
@@ -155,12 +163,18 @@ class HostToolJobBoundaryTests(unittest.TestCase):
         result = self.submit()
         job_id = self.assert_registered_failure(result, status="failed")
         self.assertEqual(self.get(job_id).last_error, "long_tool_handler_retention_failed")
-        self.assertEqual(self.get(job_id).completion_status, "delivered")
+        self.assertEqual(self.get(job_id).completion_status, "pending")
+        self.assertEqual(self.get(job_id).model_consumed_by, "")
         self.assertEqual(self.factory.releases, [1])
         self.assertEqual(self.factory.executions, [])
         self.assertEqual(self.runtime._admitted_handlers, {})
         self.assertEqual(self.store.pending_job_ids(), [])
         self.assertNotIn("private_retention_details", result.followup_context)
+        self.assertEqual(self.runtime.recover(), 1)
+        self.drain()
+        self.assertEqual(self.get(job_id).completion_status, "delivered")
+        self.assertEqual([job.job_id for job in self.completions], [job_id])
+        self.assertEqual(self.factory.executions, [])
 
     def test_initial_retention_failure_creates_no_job(self):
         self.factory.fail_retain = 1

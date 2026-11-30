@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mesh-trial-capability",
+  "description": "Standalone mesh trial: close and drag commands only; no HTTP or cross-window event permissions.",
+  "windows": ["mesh-trial"],
+  "permissions": [
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
+  ]
+}

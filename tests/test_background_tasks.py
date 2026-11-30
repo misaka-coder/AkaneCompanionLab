@@ -9,6 +9,52 @@ from companion_v01.background_tasks import BackgroundTaskRunner
 
 
 class BackgroundTaskRunnerTests(unittest.TestCase):
+    def test_close_can_join_again_without_skipping_already_accepted_work(self) -> None:
+        runner = BackgroundTaskRunner()
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def blocked() -> None:
+            entered.set()
+            release.wait(timeout=3.0)
+
+        runner.submit(lane="attachment", name="blocked", fn=blocked)
+        runner.submit(lane="attachment", name="accepted-tail", fn=finished.set)
+        try:
+            self.assertTrue(entered.wait(timeout=1.0))
+            self.assertFalse(runner.close(timeout=0.01))
+            self.assertEqual(runner.snapshot()["lanes"]["attachment"]["alive_workers"], 1)
+            with self.assertRaises(RuntimeError):
+                runner.submit(lane="late-lane", name="rejected", fn=lambda: None)
+            release.set()
+            self.assertTrue(runner.close(timeout=1.0))
+            self.assertTrue(finished.is_set())
+            self.assertNotIn("late-lane", runner.snapshot()["lanes"])
+            self.assertEqual(runner.snapshot()["lanes"]["attachment"]["alive_workers"], 0)
+        finally:
+            release.set()
+            runner.close()
+
+    def test_close_signals_all_lanes_before_waiting_under_one_deadline(self) -> None:
+        runner = BackgroundTaskRunner()
+        release = threading.Event()
+        for lane in ("attachment", "timeline"):
+            runner.submit(lane=lane, name="blocked", fn=lambda: release.wait(timeout=3.0))
+        first = runner._lanes["attachment"]
+        original_close = first.close
+
+        def observed_close(*, timeout: float) -> bool:
+            self.assertTrue(runner._lanes["timeline"].closed.is_set())
+            return original_close(timeout=timeout)
+
+        try:
+            with patch.object(first, "close", side_effect=observed_close):
+                self.assertFalse(runner.close(timeout=0.01))
+            release.set()
+            self.assertTrue(runner.close(timeout=1.0))
+        finally:
+            release.set()
+            runner.close()
+
     def test_wait_idle_includes_a_lane_created_by_a_running_task(self) -> None:
         runner = BackgroundTaskRunner()
         release_parent = threading.Event()

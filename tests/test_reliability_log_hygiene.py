@@ -16,7 +16,8 @@ from pathlib import Path
 
 from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.store import MemoryStore
-from companion_v01.vision_service import VisionObservationService, VisionTarget
+from companion_v01.vision.service import VisionObservationService
+from companion_v01.vision.contracts import VisionTarget
 
 
 class VisionObservationLogHygieneTests(unittest.TestCase):
@@ -97,7 +98,6 @@ class ToolCallRejectionLogHygieneTests(unittest.TestCase):
         logger = logging.getLogger("akane.engine")
         with self.assertLogs(logger, level="WARNING") as captured:
             engine._record_tool_call_rejection(
-                final_output={"tool_call": {"type": ""}},
                 rejection=(
                     "工具 fetch_media_from_url 的调用参数不完整或格式不对，"
                     "你提交的是 C:\\Users\\TestUser\\secret.txt token=hidden-value。"
@@ -119,7 +119,6 @@ class ToolCallRejectionLogHygieneTests(unittest.TestCase):
         logger = logging.getLogger("akane.engine")
         with self.assertLogs(logger, level="WARNING") as captured:
             engine._record_tool_call_rejection(
-                final_output={},
                 rejection="",
                 tool_followups=[],
                 session_id="qq_group_shared_302814983",

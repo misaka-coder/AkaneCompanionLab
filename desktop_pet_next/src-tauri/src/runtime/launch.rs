@@ -1,5 +1,6 @@
 use crate::character_packs::storage::write_text_atomic;
 use serde::Serialize;
+use tauri::Manager;
 use std::{
     fs,
     path::PathBuf,
@@ -21,6 +22,7 @@ pub(crate) const DEVICE_RUNTIME_STATE_SCHEMA_VERSION: u64 = 1;
 // Until the page can present its UI, the transparent main window stays hidden.
 // Activation must not reveal a WebView that never finished initializing.
 static UI_PRESENTATION_READY: AtomicBool = AtomicBool::new(false);
+static UI_RUNTIME_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn ui_presentation_ready() -> bool {
     UI_PRESENTATION_READY.load(Ordering::Acquire)
@@ -114,6 +116,42 @@ pub(crate) fn report_ui_ready(
     if window.label() != "main" {
         return Err("main_window_required".to_string());
     }
+    // A late reply from a failed renderer must never reveal its blank window.
+    if UI_RUNTIME_FAILED.load(Ordering::Acquire) {
+        return Err("ui_runtime_failed".to_string());
+    }
+    let state = build_ui_launch_state(&status, &phase, &reason)?;
+    let workbench = crate::runtime::config::env_flag_enabled("AKANE_OPEN_WORKBENCH");
+    if state.status != "starting" && !workbench {
+        window.show().map_err(|error| error.to_string())?;
+    }
+    persist_ui_launch_state(&state)?;
+    let was_ready = UI_PRESENTATION_READY.swap(state.status != "starting", Ordering::AcqRel);
+    if workbench && state.status != "starting" && !was_ready {
+        // Main has now saved its session identity. Keep its device services
+        // alive without revealing the pet; only this viewer opens.
+        let app = window.app_handle().clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = crate::pet_windows::secondary::open_workbench_window(app).await {
+                eprintln!("Akane workbench could not open: {error}");
+            }
+        });
+    }
+    Ok(state)
+}
+
+#[cfg(windows)]
+pub(crate) fn report_ui_runtime_failure(reason: &str) -> Result<(), String> {
+    UI_RUNTIME_FAILED.store(true, Ordering::Release);
+    UI_PRESENTATION_READY.store(false, Ordering::Release);
+    persist_ui_launch_state(&build_ui_launch_state(
+        "failed",
+        "webview_process_failed",
+        reason,
+    )?)
+}
+
+fn build_ui_launch_state(status: &str, phase: &str, reason: &str) -> Result<UiLaunchState, String> {
     let normalized_status = match status.trim().to_ascii_lowercase().as_str() {
         "ready" => "ready",
         "failed" => "failed",
@@ -130,7 +168,7 @@ pub(crate) fn report_ui_ready(
         .take(240)
         .collect();
     let instance_id = runtime_instance_id()?;
-    let state = UiLaunchState {
+    Ok(UiLaunchState {
         schema_version: UI_LAUNCH_STATE_SCHEMA_VERSION,
         status: normalized_status.to_string(),
         phase: clean_phase,
@@ -140,12 +178,11 @@ pub(crate) fn report_ui_ready(
         instance_id,
         process_id: std::process::id(),
         at: current_time_millis(),
-    };
-    let raw = serde_json::to_string(&state).map_err(|error| error.to_string())?;
-    if normalized_status != "starting" {
-        window.show().map_err(|error| error.to_string())?;
-    }
+    })
+}
+
+fn persist_ui_launch_state(state: &UiLaunchState) -> Result<(), String> {
+    let raw = serde_json::to_string(state).map_err(|error| error.to_string())?;
     write_text_atomic(&ui_launch_state_path()?, &raw)?;
-    UI_PRESENTATION_READY.store(normalized_status != "starting", Ordering::Release);
-    Ok(state)
+    Ok(())
 }

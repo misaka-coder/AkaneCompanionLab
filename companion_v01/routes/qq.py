@@ -9,7 +9,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from companion_v01.channels.qq.assembly import build_qq_event_handler
-from companion_v01.deployment_security import AdminWriteAuth, QQChannelRuntimeConfig
+from companion_v01.host.security.deployment import AdminWriteAuth, QQChannelRuntimeConfig
 
 LogEvent = Callable[..., None]
 _QQ_ROUTE_BASE_RE = re.compile(r"^/api(?:/[A-Za-z0-9._-]+)+$")
@@ -42,6 +42,7 @@ def build_qq_router(
     plugin_conversation_ref_issuer: Callable[..., str] | None = None,
     plugin_turn_router: Any = None,
     thinking_mode_setter: Callable[[str], str] | None = None,
+    model_service_configuration: Any = None,
     turn_coordinator: Any = None,
     session_work_queue: Any = None,
 ) -> APIRouter:
@@ -57,6 +58,7 @@ def build_qq_router(
         plugin_agent_event_handler_registrar=plugin_agent_event_handler_registrar,
         plugin_conversation_ref_issuer=plugin_conversation_ref_issuer,
         plugin_turn_router=plugin_turn_router, thinking_mode_setter=thinking_mode_setter,
+        model_service_configuration=model_service_configuration,
         turn_coordinator=turn_coordinator, session_work_queue=session_work_queue,
     )
 

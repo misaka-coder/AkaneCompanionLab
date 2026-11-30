@@ -10,11 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from companion_v01.bot_runtime_components import factory as factory_module
-from companion_v01.bot_runtime_components import plugins as plugin_module
-from companion_v01.instance_profile import instance_context_from_bot_config
-from companion_v01.instance_runtime import InstanceRuntimeError, bind_instance_runtime
-from companion_v01.runtime_settings import BotSettingsView
+from companion_v01.bots import assembly as factory_module
+from companion_v01.bots.bindings import plugins as plugin_module
+from companion_v01.instances.profiles import instance_context_from_bot_config
+from companion_v01.instances.binding import InstanceRuntimeError, bind_instance_runtime
+from companion_v01.configuration.runtime import BotSettingsView
 from tests.test_bot_runtime import _leased_runtime, _runtime
 
 
@@ -170,10 +170,45 @@ class BotLifecycleBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await runtime.stop())["status"], "stopped")
         self.assertEqual(engine.close_count, 1)
 
+    async def test_inflight_initiative_tick_defers_writer_close_and_allows_retry(self):
+        runtime, plugins, engine, _followups = _runtime()
+        runtime.initiative_scheduler = SimpleNamespace(close=AsyncMock(side_effect=[
+            {"status": "draining", "reason": "initiative_tick_in_progress"}, {"status": "stopped"}]))
+
+        partial = await runtime.stop()
+        self.assertEqual(partial["reason"], "initiative_scheduler_shutdown_incomplete")
+        self.assertEqual(partial["engine_status"]["reason"], "initiative_tick_not_drained")
+        self.assertEqual(engine.close_count, 0)
+        self.assertEqual(plugins.stop_count, 0)
+        self.assertEqual((await runtime.stop())["status"], "stopped")
+        self.assertEqual(engine.close_count, 1)
+
+    async def test_engine_drain_retry_does_not_repeat_closed_services_or_erase_other_failures(self):
+        for plugin_failure in (False, True):
+            with self.subTest(plugin_failure=plugin_failure):
+                runtime, plugins, engine, followups = _runtime()
+                engine.close = Mock(side_effect=[
+                    {"status": "degraded", "failures": ["background_tasks_timeout"], "retryable": True},
+                    {"status": "stopped", "failures": [], "retryable": False},
+                ])
+                if plugin_failure:
+                    plugins.stop = AsyncMock(side_effect=RuntimeError("fixture failure"))
+                first = await runtime.stop()
+                self.assertEqual(first["status"], "degraded")
+                second = await runtime.stop()
+                self.assertEqual(second["engine_status"]["status"], "stopped")
+                self.assertEqual(second["status"], "degraded" if plugin_failure else "stopped")
+                self.assertEqual(second["failures"], ["plugin_runtime_shutdown_failed"] if plugin_failure else [])
+                self.assertEqual(engine.close.call_count, 2)
+                self.assertEqual(followups.close_count, 1)
+                self.assertEqual((plugins.stop.await_count if plugin_failure else plugins.stop_count), 1)
+                self.assertEqual(await runtime.stop(), second)
+                self.assertEqual(engine.close.call_count, 2)
+
     async def test_router_drain_failure_defers_engine_cleanup_and_can_retry(self):
         runtime, plugins, engine, _followups = _runtime()
-        original_close = runtime.plugin_agent_event_router.aclose
-        runtime.plugin_agent_event_router.aclose = AsyncMock(side_effect=RuntimeError("drain failed"))
+        original_close = runtime.turn_requests.aclose
+        runtime.turn_requests.aclose = AsyncMock(side_effect=RuntimeError("drain failed"))
 
         failed = await runtime.stop()
         self.assertEqual(failed["status"], "degraded")
@@ -181,13 +216,13 @@ class BotLifecycleBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed["engine_status"]["status"], "deferred")
         self.assertEqual(engine.close_count, 0)
         self.assertEqual(plugins.stop_count, 0)
-        runtime.plugin_agent_event_router.aclose = original_close
+        runtime.turn_requests.aclose = original_close
         self.assertEqual((await runtime.stop())["status"], "stopped")
 
     async def test_router_shutdown_signal_failure_defers_engine_cleanup_and_can_retry(self):
         runtime, plugins, engine, _followups = _runtime()
-        original_signal = runtime.plugin_agent_event_router.request_shutdown
-        runtime.plugin_agent_event_router.request_shutdown = Mock(side_effect=RuntimeError("signal failed"))
+        original_signal = runtime.turn_requests.request_shutdown
+        runtime.turn_requests.request_shutdown = Mock(side_effect=RuntimeError("signal failed"))
 
         failed = await runtime.stop()
 
@@ -196,7 +231,7 @@ class BotLifecycleBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(engine.close_count, 0)
         self.assertEqual(plugins.stop_count, 0)
         self.assertEqual((await runtime.start())["status"], "unavailable")
-        runtime.plugin_agent_event_router.request_shutdown = original_signal
+        runtime.turn_requests.request_shutdown = original_signal
         self.assertEqual((await runtime.stop())["status"], "stopped")
 
     async def test_callback_unbind_failure_does_not_skip_remaining_cleanup(self):
@@ -235,6 +270,81 @@ class BotLifecycleBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 runtime.instance_runtime.release()
 
 
+    async def test_command_leases_close_only_after_engine_drain_including_retry(self):
+        runtime, _plugins, engine, _followups = _runtime()
+        runtime.host_execution_jobs = SimpleNamespace(close=Mock(return_value=True))
+        engine.close = Mock(side_effect=[{"status": "deferred", "retryable": True}, {"status": "stopped"}])
+        self.assertEqual((await runtime.stop())["status"], "degraded")
+        runtime.host_execution_jobs.close.assert_not_called()
+        self.assertEqual((await runtime.stop())["status"], "stopped")
+        runtime.host_execution_jobs.close.assert_called_once_with(timeout=2.0)
+        await runtime.stop()
+        runtime.host_execution_jobs.close.assert_called_once_with(timeout=2.0)
+
+    async def test_real_run_delayed_terminal_is_persisted_after_engine_shutdown_signal(self):
+        import threading
+        from companion_v01.engine import AkaneMemoryEngine
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
+        from companion_v01.execution.runs.models import ExecutionRunOwner
+        from companion_v01.execution.runs.output import new_run_id
+        from companion_v01.jobs.contracts import HostJobOwner
+        from companion_v01.jobs.processes import HostExecutionJobRuntime
+        from companion_v01.jobs.store.service import HostJobStore
+        from tests.test_host_execution_jobs import _context
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = HostJobStore(root / "jobs.db")
+            jobs = HostExecutionJobRuntime(store=store, conversation_ref_issuer=lambda _context: "fixture-ref")
+            provider = TrustedLocalExecutor(workspace_root=root, run_log_dir=root / "logs")
+            jobs.bind_provider(provider)
+            run_id, owner = new_run_id(), ExecutionRunOwner("profile-a", "session-a", "local")
+            started = jobs.begin(run_id=run_id, run_owner=owner, context=_context(), argument_fingerprint="fixture")
+            provider.store.register(run_id, owner=owner)
+            jobs.observe_start(run_id, status="running", exit_code=None, reason="")
+            lease = jobs._runs[run_id].lease
+            engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+            engine._close_lock, engine._closed, engine._close_status = threading.RLock(), False, None
+            engine.execution_provider = provider
+            runtime, *_ = _runtime()
+            runtime.host_execution_jobs = jobs
+            try:
+                engine_status = engine.close()
+                self.assertEqual(engine_status["status"], "stopped")
+                self.assertEqual(provider.store.get(run_id, owner=owner).status, "running")
+                first = []
+                await runtime._release_execution_leases(engine_status, first)
+                self.assertEqual(first, ["execution_jobs_shutdown_pending"])
+                self.assertTrue(lease._thread.is_alive())
+                self.assertTrue(provider.store.confirm_cancelled(run_id, owner=owner))
+                current = store.get(started["job_id"], owner=HostJobOwner("profile-a", "session-a"))
+                self.assertEqual(current.status, "cancelled")
+                second = []
+                await runtime._release_execution_leases(engine_status, second)
+                self.assertEqual(second, [])
+                self.assertEqual(jobs._runs, {})
+                self.assertFalse(lease._thread.is_alive())
+            finally:
+                provider.store.request_cancel(run_id, owner=owner)
+                provider.store.confirm_cancelled(run_id, owner=owner)
+                jobs.close()
+
+    async def test_pending_command_observation_is_retried_without_reclosing_stopped_services(self):
+        runtime, plugins, engine, followups = _runtime()
+        runtime.host_execution_jobs = SimpleNamespace(close=Mock(side_effect=[False, True]))
+        first = await runtime.stop()
+        self.assertEqual(first["status"], "degraded")
+        self.assertIn("execution_jobs_shutdown_pending", first["failures"])
+        second = await runtime.stop()
+        self.assertEqual(second["status"], "stopped")
+        self.assertEqual(second["failures"], [])
+        self.assertEqual(engine.close_count, 1)
+        self.assertEqual(plugins.stop_count, 1)
+        self.assertEqual(followups.close_count, 1)
+        self.assertEqual(runtime.host_execution_jobs.close.call_count, 2)
+        self.assertEqual(await runtime.stop(), second)
+
+
 class BotAssemblyBoundaryTests(unittest.TestCase):
     def _assert_failed_construction(self, stage, *, cleanup_fails=False):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -257,8 +367,8 @@ class BotAssemblyBoundaryTests(unittest.TestCase):
             engine = SimpleNamespace(close=Mock(side_effect=close))
             plugins = SimpleNamespace(
                 plugin_runtime=Mock(),
-                plugin_agent_event_router=Mock(),
-                plugin_conversation_refs=Mock(),
+                turn_requests=Mock(),
+                conversation_refs=Mock(),
                 extension_management_service=Mock(),
                 plugin_capability_source=Mock(),
             )
@@ -344,6 +454,11 @@ class BotAssemblyBoundaryTests(unittest.TestCase):
                         instance_context=context,
                         runtime_config=SimpleNamespace(),
                         execution_policies=(),
+                        turn_requests=prototype.turn_requests,
+                        conversation_refs=plugin_module.ConversationReferenceAuthority(
+                            lease.layout.state_dir / "plugin_conversation_ref.key",
+                            instance_id=context.instance_id,
+                        ),
                     )
                 project_root = Path(__file__).resolve().parents[1]
                 self.assertEqual(builder.call_args.kwargs["project_root"], project_root)

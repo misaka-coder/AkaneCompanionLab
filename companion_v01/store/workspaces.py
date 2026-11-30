@@ -1,22 +1,13 @@
+"""Workspace file focus, task/project ledgers, events and row conversion."""
 from __future__ import annotations
 
 import json
-import logging
-import re
-import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from ..conversation.private.scope import private_asset_scope
+from .json_utils import safe_json_loads
 
 
 class WorkspaceStoreMixin:
@@ -65,8 +56,6 @@ class WorkspaceStoreMixin:
             )
         return payload
 
-
-
     def get_project_workspace(self, workspace_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -74,8 +63,6 @@ class WorkspaceStoreMixin:
                 (str(workspace_id or "").strip(),),
             ).fetchone()
         return dict(row) if row else None
-
-
 
     def list_project_workspaces(
         self,
@@ -96,8 +83,6 @@ class WorkspaceStoreMixin:
         with self._connect() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
         return [dict(row) for row in rows]
-
-
 
     def reassign_project_workspaces(
         self,
@@ -132,8 +117,6 @@ class WorkspaceStoreMixin:
             )
             return max(0, int(cursor.rowcount or 0))
 
-
-
     def update_project_workspace_state(
         self,
         *,
@@ -161,8 +144,6 @@ class WorkspaceStoreMixin:
             ).fetchone()
         return dict(row) if row else None
 
-
-
     def set_project_workspace_selection(
         self,
         *,
@@ -182,7 +163,18 @@ class WorkspaceStoreMixin:
                 (str(selection_key), str(workspace_id), int(timestamp or time.time())),
             )
 
-
+    def get_project_workspace_selections(self, *, selection_keys: list[str]) -> dict[str, str]:
+        """Read an explicit bounded set of selection metadata without filesystem IO."""
+        keys = list(dict.fromkeys(selection_keys))
+        if not keys:
+            return {}
+        if len(keys) > 50:
+            raise ValueError("project_selection_batch_too_large")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT selection_key, workspace_id FROM project_workspace_selections WHERE selection_key IN ("
+                + ",".join("?" for _ in keys) + ")", keys).fetchall()
+        return {str(row["selection_key"]): str(row["workspace_id"]) for row in rows}
 
     def get_project_workspace_selection(self, *, selection_key: str) -> str:
         with self._connect() as conn:
@@ -192,27 +184,37 @@ class WorkspaceStoreMixin:
             ).fetchone()
         return str(row["workspace_id"] or "") if row else ""
 
-
-
     def clear_project_workspace_selection(
         self,
         *,
         selection_key: str,
         workspace_id: str = "",
+        expected_empty: bool = False,
     ) -> None:
+        # Keep an explicit empty choice distinct from a legacy absent row.
+        # The optional expected ID prevents an invalidation of an old selection
+        # from clearing a newer choice made concurrently.
         with self._connect() as conn:
             if workspace_id:
                 conn.execute(
-                    "DELETE FROM project_workspace_selections WHERE selection_key = ? AND workspace_id = ?",
-                    (str(selection_key), str(workspace_id)),
+                    "UPDATE project_workspace_selections SET workspace_id = '', updated_at = ? "
+                    "WHERE selection_key = ? AND workspace_id = ?",
+                    (int(time.time()), str(selection_key), str(workspace_id)),
+                )
+            elif expected_empty:
+                # The caller observed no selection. Record that empty fact only
+                # if another writer has not selected a project in the meantime.
+                conn.execute(
+                    "INSERT INTO project_workspace_selections (selection_key, workspace_id, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(selection_key) DO NOTHING",
+                    (str(selection_key), int(time.time())),
                 )
             else:
                 conn.execute(
-                    "DELETE FROM project_workspace_selections WHERE selection_key = ?",
-                    (str(selection_key),),
+                    "INSERT INTO project_workspace_selections (selection_key, workspace_id, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(selection_key) DO UPDATE SET workspace_id = '', updated_at = excluded.updated_at",
+                    (str(selection_key), int(time.time())),
                 )
-
-
 
     def add_task_workspace(
         self,
@@ -287,8 +289,6 @@ class WorkspaceStoreMixin:
             )
         return self._row_to_task_workspace(payload)
 
-
-
     def get_task_workspace(self, task_id: str) -> dict[str, Any] | None:
         normalized_id = str(task_id or "").strip()
         if not normalized_id:
@@ -303,8 +303,6 @@ class WorkspaceStoreMixin:
                 (normalized_id,),
             ).fetchone()
         return self._row_to_task_workspace(dict(row)) if row else None
-
-
 
     def list_task_workspaces(
         self,
@@ -337,8 +335,6 @@ class WorkspaceStoreMixin:
         with self._connect() as conn:
             rows = conn.execute("\n".join(query), tuple(params)).fetchall()
         return [self._row_to_task_workspace(dict(row)) for row in rows]
-
-
 
     def update_task_workspace(
         self,
@@ -433,8 +429,6 @@ class WorkspaceStoreMixin:
             ).fetchone()
         return self._row_to_task_workspace(dict(updated)) if updated else None
 
-
-
     def append_task_workspace_event(
         self,
         *,
@@ -494,8 +488,6 @@ class WorkspaceStoreMixin:
             )
         return self._row_to_task_workspace_event(event)
 
-
-
     def list_task_workspace_events(
         self,
         *,
@@ -540,8 +532,6 @@ class WorkspaceStoreMixin:
             ).fetchall()
         return [self._row_to_task_workspace_event(dict(row)) for row in rows]
 
-
-
     def mark_task_workspace_event_handled(
         self,
         *,
@@ -582,3 +572,247 @@ class WorkspaceStoreMixin:
                 (normalized_id,),
             ).fetchone()
         return self._row_to_task_workspace_event(dict(updated)) if updated else None
+
+    def _row_to_task_workspace(self, row: dict[str, Any]) -> dict[str, Any]:
+        raw_request = safe_json_loads(row.get("raw_request_json"), fallback={})
+        if not isinstance(raw_request, dict):
+            raw_request = {}
+        success_criteria = safe_json_loads(row.get("success_criteria_json"), fallback=[])
+        if not isinstance(success_criteria, list):
+            success_criteria = []
+        constraints = safe_json_loads(row.get("constraints_json"), fallback=[])
+        if not isinstance(constraints, list):
+            constraints = []
+        steps = safe_json_loads(row.get("steps_json"), fallback=[])
+        if not isinstance(steps, list):
+            steps = []
+        artifacts = safe_json_loads(row.get("artifacts_json"), fallback=[])
+        if not isinstance(artifacts, list):
+            artifacts = []
+        pending_question = safe_json_loads(row.get("pending_question_json"), fallback={})
+        if not isinstance(pending_question, dict):
+            pending_question = {}
+        metadata = safe_json_loads(row.get("metadata_json"), fallback={})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        return {
+            "task_id": str(row.get("task_id") or ""),
+            "profile_user_id": str(row.get("profile_user_id") or ""),
+            "session_id": str(row.get("session_id") or ""),
+            "owner": str(row.get("owner") or "Akane"),
+            "status": self._normalize_task_workspace_status(row.get("status")),
+            "raw_request": raw_request,
+            "normalized_goal": str(row.get("normalized_goal") or ""),
+            "success_criteria": success_criteria,
+            "constraints": constraints,
+            "steps": steps,
+            "artifacts": artifacts,
+            "pending_question": pending_question,
+            "metadata": metadata,
+            "created_at": int(row.get("created_at", 0) or 0),
+            "updated_at": int(row.get("updated_at", row.get("created_at", 0)) or 0),
+            "completed_at": int(row.get("completed_at", 0) or 0),
+            "cleaned_at": int(row.get("cleaned_at", 0) or 0),
+        }
+
+    def _row_to_task_workspace_event(self, row: dict[str, Any]) -> dict[str, Any]:
+        payload = safe_json_loads(row.get("payload_json"), fallback={})
+        if not isinstance(payload, dict):
+            payload = {}
+        return {
+            "event_id": str(row.get("event_id") or ""),
+            "task_id": str(row.get("task_id") or ""),
+            "profile_user_id": str(row.get("profile_user_id") or ""),
+            "session_id": str(row.get("session_id") or ""),
+            "event_type": str(row.get("event_type") or ""),
+            "from_actor": str(row.get("from_actor") or ""),
+            "priority": self._normalize_task_event_priority(row.get("priority")),
+            "requires_user": bool(int(row.get("requires_user", 0) or 0)),
+            "message": str(row.get("message") or ""),
+            "payload": payload,
+            "status": self._normalize_task_event_status(row.get("status")),
+            "created_at": int(row.get("created_at", 0) or 0),
+            "handled_at": int(row.get("handled_at", 0) or 0),
+        }
+
+    def _normalize_task_workspace_status(self, value: Any) -> str:
+        normalized = str(value or "").strip().lower()
+        aliases = {
+            "todo": "queued",
+            "pending": "queued",
+            "working": "running",
+            "done": "completed",
+            "ok": "completed",
+            "error": "failed",
+            "cancelled": "canceled",
+            "deleted": "cleaned",
+            "cleared": "cleaned",
+        }
+        normalized = aliases.get(normalized, normalized)
+        if normalized in {"queued", "running", "waiting_user", "completed", "failed", "canceled", "cleaned"}:
+            return normalized
+        return "queued"
+
+    def _normalize_task_workspace_status_list(
+        self,
+        values: list[str] | tuple[str, ...] | set[str] | None,
+    ) -> list[str]:
+        normalized: list[str] = []
+        for value in values or []:
+            status = self._normalize_task_workspace_status(value)
+            if status not in normalized:
+                normalized.append(status)
+        return normalized
+
+    def _normalize_task_event_status(self, value: Any) -> str:
+        normalized = str(value or "").strip().lower()
+        aliases = {
+            "done": "handled",
+            "ok": "handled",
+            "read": "handled",
+            "new": "pending",
+        }
+        normalized = aliases.get(normalized, normalized)
+        if normalized in {"pending", "handled", "dismissed"}:
+            return normalized
+        return "pending"
+
+    def _normalize_task_event_priority(self, value: Any) -> str:
+        normalized = str(value or "").strip().lower()
+        if normalized in {"low", "normal", "high", "urgent"}:
+            return normalized
+        return "normal"
+
+    @private_asset_scope
+    def list_workspace_file_states(
+        self,
+        *,
+        profile_user_id: str,
+        session_id: str,
+        focused_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        query = """
+            SELECT profile_user_id, session_id, workspace_uri, focus_rank,
+                   created_at, updated_at, last_used_at
+            FROM workspace_file_states
+            WHERE profile_user_id = ? AND session_id = ?
+        """
+        params: list[Any] = [str(profile_user_id), str(session_id)]
+        if focused_only:
+            query += " AND focus_rank > 0"
+        query += " ORDER BY CASE WHEN focus_rank > 0 THEN 0 ELSE 1 END, focus_rank ASC, updated_at DESC"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    @private_asset_scope
+    def update_workspace_file_focus(
+        self,
+        *,
+        profile_user_id: str,
+        session_id: str,
+        workspace_uris: list[str],
+        action: str,
+        timestamp: int | None = None,
+    ) -> list[dict[str, Any]]:
+        normalized_action = str(action or "").strip().lower()
+        if normalized_action not in {"add", "set", "remove"}:
+            raise ValueError(f"unsupported workspace focus action: {normalized_action}")
+
+        normalized_uris: list[str] = []
+        for workspace_uri in workspace_uris or []:
+            normalized = str(workspace_uri or "").strip()
+            if normalized and normalized not in normalized_uris:
+                normalized_uris.append(normalized)
+
+        effective_ts = int(timestamp or time.time())
+        profile_id = str(profile_user_id)
+        session = str(session_id)
+        with self._workspace_file_write_lock:
+            with self._connect() as conn:
+                if normalized_action == "set":
+                    conn.execute(
+                        """
+                        UPDATE workspace_file_states
+                        SET focus_rank = 0, updated_at = ?
+                        WHERE profile_user_id = ? AND session_id = ? AND focus_rank > 0
+                        """,
+                        (effective_ts, profile_id, session),
+                    )
+
+                if normalized_action in {"add", "set"}:
+                    row = conn.execute(
+                        """
+                        SELECT COALESCE(MAX(focus_rank), 0) AS max_rank
+                        FROM workspace_file_states
+                        WHERE profile_user_id = ? AND session_id = ?
+                        """,
+                        (profile_id, session),
+                    ).fetchone()
+                    next_rank = int(row["max_rank"] or 0) + 1 if row else 1
+                    for workspace_uri in normalized_uris:
+                        existing = conn.execute(
+                            """
+                            SELECT focus_rank
+                            FROM workspace_file_states
+                            WHERE profile_user_id = ? AND session_id = ? AND workspace_uri = ?
+                            """,
+                            (profile_id, session, workspace_uri),
+                        ).fetchone()
+                        if normalized_action == "add" and existing and int(existing["focus_rank"] or 0) > 0:
+                            conn.execute(
+                                """
+                                UPDATE workspace_file_states
+                                SET last_used_at = ?, updated_at = ?
+                                WHERE profile_user_id = ? AND session_id = ? AND workspace_uri = ?
+                                """,
+                                (effective_ts, effective_ts, profile_id, session, workspace_uri),
+                            )
+                            continue
+                        conn.execute(
+                            """
+                            INSERT INTO workspace_file_states (
+                                profile_user_id, session_id, workspace_uri, focus_rank,
+                                created_at, updated_at, last_used_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(profile_user_id, session_id, workspace_uri)
+                            DO UPDATE SET
+                                focus_rank = excluded.focus_rank,
+                                updated_at = excluded.updated_at,
+                                last_used_at = excluded.last_used_at
+                            """,
+                            (
+                                profile_id,
+                                session,
+                                workspace_uri,
+                                next_rank,
+                                effective_ts,
+                                effective_ts,
+                                effective_ts,
+                            ),
+                        )
+                        next_rank += 1
+                else:
+                    for workspace_uri in normalized_uris:
+                        conn.execute(
+                            """
+                            INSERT INTO workspace_file_states (
+                                profile_user_id, session_id, workspace_uri, focus_rank,
+                                created_at, updated_at, last_used_at
+                            ) VALUES (?, ?, ?, 0, ?, ?, 0)
+                            ON CONFLICT(profile_user_id, session_id, workspace_uri)
+                            DO UPDATE SET focus_rank = 0, updated_at = excluded.updated_at
+                            """,
+                            (
+                                profile_id,
+                                session,
+                                workspace_uri,
+                                effective_ts,
+                                effective_ts,
+                            ),
+                        )
+
+        return self.list_workspace_file_states(
+            profile_user_id=profile_id,
+            session_id=session,
+        )

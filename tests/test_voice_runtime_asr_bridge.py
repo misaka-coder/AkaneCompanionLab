@@ -9,7 +9,7 @@ from capcore_adapter_speech import (
     ASRSessionUpdate,
     ASRTranscriptRevision,
 )
-from companion_v01.voice_runtime import VoiceASRSessionBridge
+from companion_v01.voice.asr.bridge import VoiceASRSessionBridge
 from voicecore import (
     InputTurnStatus,
     Response,

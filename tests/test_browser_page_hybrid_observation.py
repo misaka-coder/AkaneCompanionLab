@@ -11,22 +11,14 @@ from pathlib import Path
 from urllib.parse import quote
 from unittest.mock import MagicMock
 
-from companion_v01.browser_page_download import (
-    BrowserDownloadRecord,
-    BrowserDownloadTracker,
-    sanitize_download_filename,
-)
-from companion_v01.browser_page_observation import (
-    ObservationRecord,
-    ObservationStore,
-    generate_observation_id,
-    generate_screenshot_id,
-)
-from companion_v01.browser_page_runtime import BrowserPageResult, ManagedBrowserPageRunner
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.browser.downloads import BrowserDownloadRecord, BrowserDownloadTracker, sanitize_download_filename
+from companion_v01.browser.observations import ObservationRecord, ObservationStore, generate_observation_id, generate_screenshot_id
+from companion_v01.browser.managed.models import BrowserPageResult
+from companion_v01.browser.managed.runner import ManagedBrowserPageRunner
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.web_browser import BrowserPageToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.web_browser import BrowserPageToolHandler
 
 
 def _make_context(profile_user_id: str = "p1", session_id: str = "s1") -> ToolExecutionContext:

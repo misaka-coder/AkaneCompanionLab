@@ -16,17 +16,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.capability_diagnosis import (
+from companion_v01.channels.qq.commands.capability_diagnosis import (
     CAPABILITY_COMMAND,
     build_capability_diagnosis,
     build_host_command_registrations,
 )
-from companion_v01.plugin_api import PluginQQCommandRequest
-from companion_v01.plugin_qq_commands import PluginQQCommandBroker
+from akane_plugin import PluginQQCommandRequest
+from companion_v01.plugins.contributions.qq_commands import PluginQQCommandBroker
 
 
 class _FakeSelection:
-    tool_names = ("exec_run", "load_material", "transcribe_media", "send_file", "load_skill")
+    tool_names = ("run_command", "load_images", "transcribe_media", "send_file", "load_skill")
     schema_tool_names = (*tool_names, "open_browser")
 
 
@@ -66,7 +66,7 @@ class _FakeEngine:
         self.capability_config_base_dir = str(base_dir or Path(tempfile.mkdtemp(prefix="capdiag_")))
         self.execution_provider = _FakeProvider() if execution_enabled else None
         self.skill_registry = _FakeSkillRegistry()
-        self.tool_handlers = {"exec_run": _FakeExecHandler() if execution_enabled else {}}
+        self.tool_handlers = {"run_command": _FakeExecHandler() if execution_enabled else {}}
         self._shell_mode = shell_mode
         self._execution_qq_enabled = execution_qq_enabled
         self._selection = _FakeSelection() if selection is self._DEFAULT_SELECTION else selection
@@ -123,12 +123,12 @@ def _build(
     gateway: _FakeGateway,
     satellite: _FakeSatellite | None = None,
     *,
-    session_id: str = "qq_group_shared_1027685626",
-    group_id: int = 1027685626,
+    session_id: str = "qq_group_shared_900110011",
+    group_id: int = 900110011,
     is_group: bool = True,
     qq_number: int = 10001,
 ) -> dict:
-    from companion_v01.local_capability_config import save_capability_approval_modes
+    from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
 
     save_capability_approval_modes(
         base_dir=engine.capability_config_base_dir,
@@ -136,7 +136,7 @@ def _build(
         modes={
             "ops": "trusted_auto_allow",
             "extensions": "trusted_auto_allow",
-            "exec_run": engine._shell_mode,
+            "run_command": engine._shell_mode,
         },
     )
     return build_capability_diagnosis(
@@ -205,8 +205,8 @@ class CapabilityDiagnosisContentTests(unittest.TestCase):
     def test_selection_failure_is_reported_as_unknown_not_unavailable(self) -> None:
         reply = _build(_FakeEngine(selection=None), _FakeGateway())["reply"]
         self.assertIn("工具画像：未知", reply)
-        self.assertIn("load_material=未知", reply)
-        self.assertNotIn("load_material=当前不可用", reply)
+        self.assertIn("load_images=未知", reply)
+        self.assertNotIn("load_images=当前不可用", reply)
 
     def test_skill_snapshot_failure_is_not_reported_as_zero_skills(self) -> None:
         class _BrokenSkillRegistry:
@@ -236,7 +236,7 @@ class CapabilityDiagnosisContentTests(unittest.TestCase):
     def test_reply_leaks_no_session_path_or_endpoint(self) -> None:
         engine = _FakeEngine(base_dir=Path(tempfile.gettempdir()))
         gateway = _FakeGateway()
-        session_id = "qq_group_shared_1027685626"
+        session_id = "qq_group_shared_900110011"
         reply = _build(engine, gateway, session_id=session_id)["reply"]
         self.assertNotIn(session_id, reply)
         self.assertNotIn(tempfile.gettempdir(), reply)
@@ -276,10 +276,10 @@ class CapabilityDiagnosisBrokerTests(unittest.TestCase):
                 command=CAPABILITY_COMMAND,
                 args="详情",
                 qq_number=10001,
-                group_id=1027685626,
+                group_id=900110011,
                 is_group=True,
-                profile_user_id="qq_group_shared_1027685626",
-                session_id="qq_group_shared_1027685626",
+                profile_user_id="qq_group_shared_900110011",
+                session_id="qq_group_shared_900110011",
             )
         )
         self.assertTrue(result.handled)
@@ -288,8 +288,8 @@ class CapabilityDiagnosisBrokerTests(unittest.TestCase):
         self.assertIn("工具画像", result.reply_text)
 
     def test_host_command_takes_precedence_over_plugin_same_token(self) -> None:
-        from companion_v01.plugin_api import PluginQQCommandResult
-        from companion_v01.plugin_qq_commands import _PluginCommandRegistration
+        from akane_plugin import PluginQQCommandResult
+        from companion_v01.plugins.contributions.qq_commands import _PluginCommandRegistration
 
         class _PluginHandler:
             async def handle(self, request) -> PluginQQCommandResult:

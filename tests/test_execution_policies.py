@@ -10,25 +10,27 @@ import threading
 
 from capcore import InvocationContext
 from akane_plugin import Plugin, ServiceDependency, ToolContext
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.execution_policies import ExecutionPolicyPipeline, load_execution_policies
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_resources import ResourceInvocation
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_service_dependencies import resolve_dependencies
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_orchestration_engine import execute_tool_invocation
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_host import FakeEntryPoint
-from tests.test_plugin_resources import services
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.execution.policies.pipeline import ExecutionPolicyPipeline
+from companion_v01.execution.policies.selection import load_execution_policies
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.host_services.resources import ResourceInvocation
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.contributions.dependencies import resolve_dependencies
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_host import FakeEntryPoint
+from tests.support.plugin_resources import services
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,8 +38,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class PolicyConfigurationTests(unittest.TestCase):
     def test_bot_factory_binds_deployment_policies_and_bootstrap_requirements(self):
         import config
-        from companion_v01.bot_runtime import BotRuntimeFactory
-        from companion_v01.settings_overrides import RuntimeConfigView
+        from companion_v01.bots.assembly import BotRuntimeFactory
+        from companion_v01.configuration.overrides import RuntimeConfigView
         from tests.test_bot_runtime import _runtime
         configuration = RuntimeConfigView(config, {"AKANE_EXECUTION_POLICIES": '[{"policy_id":"example.guard"}]',
             "AKANE_ADMIN_TOKEN": "test-admin", "QQ_BRIDGE_ENABLED": False, "AKANE_DESKTOP_SATELLITE_TOKEN": ""})
@@ -91,7 +93,7 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.bridge = PluginCapabilityToolBridge(self.host, config_base_dir=root)
         self.engine = EngineFacade(self.bridge)
         self.engine.store, _, self.files = services(root)
-        from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
+        from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
         self.host.bind_managed_artifact_sink(GeneratedFileManagedArtifactSink(self.files))
         self.engine.capability_config_base_dir = root
         self.engine.executor_broker = ExecutorBroker(None)
@@ -106,8 +108,17 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         return pipeline
 
     async def call(self, tool_id, arguments, invocation_id):
+        from companion_v01.tools.exposure.projection import route_invocation
+        from companion_v01.tools.protocol.invocation import invocation_from_call
+
+        selection = self.engine._resolve_capability_selection(
+            profile_user_id="owner", session_id="session")
+        call, selection = route_invocation({"type": "capability_invoke",
+            "capability_id": tool_id, "arguments": arguments}, selection)
+        invocation = invocation_from_call(call, source="", invocation_id=invocation_id,
+                                          capability_selection=selection)
         return await asyncio.to_thread(execute_tool_invocation, self.engine,
-            invocation=ToolInvocation(tool_id, {"arguments": arguments}, id=invocation_id),
+            invocation=invocation,
             profile_user_id="owner", session_id="session", visual_payload={}, now_ts=1)
 
     async def test_transform_order_program_value_model_projection_and_read_only_observer(self):
@@ -153,7 +164,8 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[-2:], [("observe", 10), ("observe", 10)])
 
     async def test_wrap_retries_failed_read_only_dispatch_and_exposes_attempt_lifecycle(self):
-        from capcore import CapabilityResult
+        from capcore import CapabilityResult, CapabilityToolSpec
+        from companion_v01.tools.contracts import ToolExecutionResult
 
         guard = Plugin("example.wrap")
         policy = guard.policy("example.wrap")
@@ -166,17 +178,31 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
                 return {"action": "continue", "max_attempts": 2}
             return {"action": "retry" if request["outcome"]["status"] == "temporary_failure" else "return"}
 
-        business = Plugin("example.business")
         calls = []
 
-        @business.tool(output_schema={"type": "integer"})
-        def flaky():
-            calls.append(len(calls) + 1)
-            if len(calls) == 1:
-                return CapabilityResult(is_error=True, status="temporary_failure", reason="upstream_busy")
-            return 42
+        # Empty plugin effects are not a read-only contract. Use a target that
+        # explicitly declares the real retry-safety contract at the host boundary.
+        class ReadOnlyFlaky:
+            tool_type = "example.business.flaky"
 
-        await self.start(guard, business)
+            def tool_spec(self):
+                return CapabilityToolSpec(capability_id=self.tool_type,
+                    display_name="Read-only flaky", description="Read a test value",
+                    input_schema={"type": "object", "properties": {}},
+                    output_schema={"type": "integer"}, risk="low", confirm="never",
+                    effects=(), idempotency="read_only", visible_in=("base", "web"))
+
+            def normalize_call(self, call):
+                return {"type": self.tool_type}
+
+            def execute(self, *, call, context):
+                calls.append(len(calls) + 1)
+                outcome = (CapabilityResult(is_error=True, status="temporary_failure", reason="upstream_busy")
+                           if len(calls) == 1 else CapabilityResult(is_error=False, status="ok", value=42))
+                return ToolExecutionResult(tool_type=self.tool_type, capability_result=outcome)
+
+        await self.start(guard)
+        self.engine.tool_handlers[ReadOnlyFlaky.tool_type] = ReadOnlyFlaky()
         pipeline = self.select('[{"policy_id":"example.wrap"}]')
         result, envelope = await self.call("example.business.flaky", {}, "wrapped-retry")
         self.assertEqual(result.capability_result.value, 42)
@@ -270,9 +296,9 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_transform_real_artifact_metadata_and_full_value_paging(self):
         from capcore import CapabilityIOSlot
         from akane_plugin import Result, ManagedArtifactPayload, ManagedArtifactDraft
-        from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-        from companion_v01.tool_handlers.generated_media import InspectGeneratedFileToolHandler
-        from companion_v01.tool_handlers.core import ToolExecutionContext
+        from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+        from companion_v01.tools.handlers.generated_media import InspectGeneratedFileToolHandler
+        from companion_v01.tools.contracts import ToolExecutionContext
         guard = Plugin("example.transform")
         policy = guard.policy("example.transform")
         forged = {"generated_id": "generated::invented", "generated_handle": "invented",
@@ -335,8 +361,8 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions, ["created", "created", "created"])
 
     async def test_transform_also_processes_builtin_python_adapter_results(self):
-        from companion_v01.capability_adapters.python_local import AkanePythonCapabilityAdapter
-        from companion_v01.tool_handlers.adapters import AdapterCapabilityToolHandler
+        from companion_v01.capabilities.adapters.python import AkanePythonCapabilityAdapter
+        from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
         guard = Plugin("example.transform")
         seen = []
         @guard.policy("example.transform").transform
@@ -400,9 +426,9 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item[0] for item in seen], ["second", "first"])
 
     async def test_present_adapter_failure_keeps_original_text_and_program_value(self):
-        from companion_v01.capability_adapters.python_local import AkanePythonCapabilityAdapter
-        from companion_v01.tool_handlers.adapters import AdapterCapabilityToolHandler
-        from companion_v01.tool_handlers.core import ToolExecutionContext
+        from companion_v01.capabilities.adapters.python import AkanePythonCapabilityAdapter
+        from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
+        from companion_v01.tools.contracts import ToolExecutionContext
         guard = Plugin("example.present")
         seen = []
 
@@ -465,7 +491,7 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
             return Result(value={"canonical": True}, content={"producer": "old"})
 
         await self.start(guard, business)
-        from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
+        from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
         self.bridge.bind_result_sink(GeneratedFileManagedArtifactSink(self.files))
         self.bridge._result_preview_chars = 300
         self.select('[{"policy_id":"example.present"}]')
@@ -480,8 +506,8 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(saved["absolute_path"]).read_text(encoding="utf-8"), expected)
         self.assertNotIn("producer", Path(saved["absolute_path"]).read_text(encoding="utf-8"))
 
-        from companion_v01.tool_handlers.generated_media import InspectGeneratedFileToolHandler
-        from companion_v01.tool_handlers.core import ToolExecutionContext
+        from companion_v01.tools.handlers.generated_media import InspectGeneratedFileToolHandler
+        from companion_v01.tools.contracts import ToolExecutionContext
         reader = InspectGeneratedFileToolHandler(generated_file_service=self.files)
         page = reader.execute(
             call=reader.normalize_call(dict(continuation)),
@@ -660,11 +686,15 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_native_presentation_and_remote_socket_dispatch_share_policy(self):
         from fastapi.testclient import TestClient
-        from companion_v01.capability_registry import OPEN_BROWSER_TOOL_SPEC
-        from companion_v01.desktop_satellite import DesktopSatelliteService
-        from companion_v01.tool_runtime import OpenMusicSearchToolHandler
-        from companion_v01.tool_orchestration_engine import _execute_open_browser_with_broker
-        from tests.test_capability_fabric_m66 import CapabilityFabricM66Tests, _registration, _execution_message
+        from companion_v01.tools.definitions.browser import OPEN_BROWSER_TOOL_SPEC
+        from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+        from companion_v01.tools.handlers.web_browser import OpenMusicSearchToolHandler
+        from companion_v01.tools.execution.desktop import _execute_open_browser_with_broker
+        from tests.test_capability_fabric_m66 import (
+            CapabilityFabricM66Tests,
+            _registration,
+            _execution_message,
+        )
         guard = Plugin("example.guard")
         policy = guard.policy("example.guard")
         seen = []
@@ -676,9 +706,7 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.engine.tool_handlers["open_music_search"] = OpenMusicSearchToolHandler()
         self.select('[{"policy_id":"example.guard","options":{"deny":true}}]')
         async def music(identifier):
-            return await asyncio.to_thread(execute_tool_invocation, self.engine,
-                invocation=ToolInvocation("open_music_search", {"title": "Song", "platform": "qq_music"}, id=identifier),
-                profile_user_id="owner", session_id="session", visual_payload={}, now_ts=1)
+            return await self.call("open_music_search", {"title": "Song", "platform": "qq_music"}, identifier)
         blocked, envelope = await music("native-blocked")
         self.assertEqual(blocked.capability_result.status, "policy_rejected")
         self.assertEqual(envelope.status, "error")
@@ -724,9 +752,11 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_policy_rejection_settles_tool_and_workflow_jobs(self):
         from companion_v01.background_tasks import BackgroundTaskRunner
         from companion_v01.engine import AkaneMemoryEngine
-        from companion_v01.host_jobs import HostJobOwner, HostJobStore
-        from companion_v01.host_tool_jobs import HostToolJobRuntime
-        from companion_v01.host_workflow_jobs import HostWorkflowJobRuntime, WorkflowJobAssetStore
+        from companion_v01.jobs.contracts import HostJobOwner
+        from companion_v01.jobs.store.service import HostJobStore
+        from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+        from companion_v01.jobs.workflows.runtime import HostWorkflowJobRuntime
+        from companion_v01.jobs.workflows.assets import WorkflowJobAssetStore
         from tests.test_host_tool_jobs import _context
         from tests.test_host_workflow_jobs import _WorkflowRunner, _preflight
         guard = Plugin("example.guard")
@@ -748,7 +778,7 @@ class PublicPolicyTests(unittest.IsolatedAsyncioTestCase):
         await self.start(guard, business)
         self.select('[{"policy_id":"example.guard"}]')
         self.engine._tool_hook_result_status = AkaneMemoryEngine._tool_hook_result_status
-        from companion_v01.mode_profiles import ModeProfileRegistry
+        from companion_v01.channels.modes import ModeProfileRegistry
         self.engine._resolve_client_protocol_context = ModeProfileRegistry().resolve_from_payload
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -897,23 +927,25 @@ class InstalledPolicyTests(unittest.IsolatedAsyncioTestCase):
                         "numeric_factors": {"example.batch.measure": 2}}}
                 ]), source=bridge)
                 async def model(text, identifier):
-                    with bridge.turn_scope():
-                        # Use a disclosed contract regardless of the developer's
-                        # default exposure preference. A raw direct call to an
-                        # on-demand id has no published native contract.
-                        from companion_v01.capability_exposure import route_invocation
-                        from companion_v01.tool_orchestration_engine import normalize_tool_invocation
-                        selection = await asyncio.to_thread(engine._resolve_capability_selection,
-                            profile_user_id="owner", session_id="session")
-                        target = "example.batch.measure"
-                        contract = selection.capability_catalog.load([target])["capabilities"][0]
-                        call, selection = route_invocation({"type": "capability_invoke",
-                            "capability_id": target, "arguments": {"text": text}}, selection)
-                        invocation = normalize_tool_invocation(engine, call, capability_selection=selection)
-                        invocation = replace(invocation, id=identifier)
-                        return await asyncio.to_thread(execute_tool_invocation, engine,
-                            invocation=invocation,
-                            profile_user_id="owner", session_id="session", visual_payload={}, now_ts=1)
+                    # Use a disclosed contract regardless of the developer's
+                    # default exposure preference. A raw direct call to an
+                    # on-demand id has no published native contract; routing the
+                    # call through the resolved selection is what discloses it.
+                    from companion_v01.tools.exposure.projection import route_invocation
+                    from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+                    selection = await asyncio.to_thread(engine._resolve_capability_selection,
+                        profile_user_id="owner", session_id="session")
+                    target = "example.batch.measure"
+                    call, selection = route_invocation({"type": "capability_invoke",
+                        "capability_id": target, "arguments": {"text": text}}, selection)
+                    from companion_v01.tools.protocol.invocation import invocation_from_call
+                    invocation = normalize_tool_invocation(engine, invocation_from_call(
+                        call, source="native_openai", invocation_id=identifier,
+                        capability_selection=selection), capability_selection=selection)
+                    invocation = replace(invocation, id=identifier)
+                    return await asyncio.to_thread(execute_tool_invocation, engine,
+                        invocation=invocation,
+                        profile_user_id="owner", session_id="session", visual_payload={}, now_ts=1)
                 pending = asyncio.create_task(model("wait", "old-policy"))
                 try:
                     async with asyncio.timeout(5):
@@ -925,12 +957,15 @@ class InstalledPolicyTests(unittest.IsolatedAsyncioTestCase):
                     staged = await manager.stage_source(source_path=str(policy_source))
                     self.assertTrue(staged["ok"], staged)
                     upgraded = await manager.install_stage(stage_id=staged["stage_id"], approved_permissions=staged["permissions"])
-                    self.assertTrue(upgraded["ok"], upgraded)
+                    self.assertEqual(upgraded["status"], "busy", upgraded)
                     (gate / "release").touch()
                     old, _ = await asyncio.wait_for(pending, 5)
                     self.assertIsNotNone(old.capability_result, old)
                     self.assertEqual(old.capability_result.value, 8, old.capability_result)
                     self.assertEqual((gate / "observed").read_text(), "old:ok")
+                    staged = await manager.stage_source(source_path=str(policy_source))
+                    upgraded = await manager.install_stage(stage_id=staged["stage_id"], approved_permissions=staged["permissions"])
+                    self.assertTrue(upgraded["ok"], upgraded)
                     new, envelope = await model("next", "new-policy")
                     self.assertEqual(new.capability_result.content["reason"], "new_deployment_policy")
                     self.assertEqual(envelope.status, "error")

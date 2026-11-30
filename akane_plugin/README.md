@@ -190,14 +190,15 @@ snapshot. Use `requires_services` for mandatory activation dependencies.
 
 ## Host tool exposure and exact loading
 
-The control center lets users choose resident or on-demand exposure per tool,
-including different modes within one plugin. A resident tool is called by its
-native name. An on-demand tool appears in a short directory with its exact id
-and purpose: `capability_load(capability_ids=[id])` returns its complete contract
-and `contract_ref` as a real tool result; `capability_invoke(capability_id=id,
-contract_ref=ref, arguments={...})` executes through the same permission,
-validation, approval, job and result chain. Loading never adds native schemas.
-A previously loaded, still-valid reference can be reused without another load.
+The control center lets users choose resident, on-demand or catalog-only exposure
+per tool, including different modes within one plugin. Resident tools have native
+declarations; on-demand tools appear in the short directory; catalog-only tools
+remain discoverable through the full catalog. For an exact known id,
+`capability_invoke(capability_id=id, arguments={...})` executes through the same
+current validation, permission, approval, job and result chain. Use
+`capability_load(capability_ids=[id])` when the current usage is unclear; it
+publishes the complete instructions through the host's context mechanism.
+Loading does not add native schemas, change exposure preferences or grant permission.
 `capability_list` offers deterministic paging; optional `capability_search` uses
 case-insensitive substring matching, not semantic search. No search receipt is
 needed to load an exact id. Scope or query mismatch returns `cursor_invalid`;
@@ -211,28 +212,21 @@ services and tools without model visibility remain outside the model directory.
 Stable prompt blocks, Skills and model tools are independent contributions;
 prompt-only and service-only plugins do not need dummy tools.
 
-On an available authoritative MemCore projection (`MEMORY_BACKEND=memcore`),
-resident declarations and plugin system blocks are frozen per real compaction
-generation. Preferences save immediately; changes merge after successful
-compaction, or when a genuinely new session establishes its baseline. Reopening
-an old session or restarting the host does not clear pending changes. New tools
-can be loaded and invoked immediately. Uninstall, disable and permission
-revocation take effect immediately; revoked higher-priority plugin system rules
-are removed immediately as an explicit prefix-stability exception.
+Preferences and published declarations are separate facts. On the authoritative
+MemCore projection, ordinary mode changes take effect at the next rebuild;
+changes to the available capability inventory or public contract rebuild the
+publication at the next provider request. Read the exposure receipt rather than
+treating a successful preference save as proof of native publication. Non-MemCore
+paths keep their existing immediate projection behavior.
 
-Provider generation changes invalidate old bindings even when the input schema
-is identical. A stale native call returns a paired `executed=false` error:
-load the current contract, invoke with its reference, then resume direct native
-calls only after a new baseline publishes that contract. Loading cannot rebind
-an old native declaration. The host checks again at actual execution; contract
-references identify versions and never grant permission.
-
-`legacy` and `dual` keep their existing memory behavior and use the same execution
-chain with immediate presentation, without a simulated compaction generation.
-The old `ENABLE_PROGRESSIVE_CAPABILITY_DISCOVERY` flag is only a default-migration
-input when no saved preference exists: true maps host/plugin defaults to
-on-demand, false to resident. Explicit per-tool preferences win. No old G1
-schema-injection engine remains. See the [implementation and migration record](../docs/tool_exposure_memcore_implementation_20260910.md).
+Execution binds the current implementation once for the call and checks live
+admission again before dispatch. Disclosure fingerprints are not execution
+grants; callers do not supply a host contract reference. Removal, disable and
+permission revocation remain effective at execution. See the authoritative
+[exposure and execution map](../companion_v01/tools/docs/exposure.md) for selection,
+session scope, publication and binding, and the dated
+[implementation record](../docs/archive/tool_exposure_20260911/tool_exposure_memcore_implementation_20260910.md)
+for the earlier migration.
 
 SDK 0.8 adds required service declarations. The generation builder first prepares
 all declarations, checks provider selection and dependency cycles, then activates
@@ -394,8 +388,10 @@ of claiming that a running side effect stopped.
 playback. Job execution can succeed while its delivery fails. No implicit retry
 repeats the action. A stopped parent or disabled capability revokes accepted jobs' future work,
 without erasing completed results. See the independent
-`examples/plugins/akane_sdk_change_check` project and
-`docs/plugin_followup_migration_v2.md` for migration details.
+`examples/plugins/akane_sdk_change_check` project and the current
+[result guide](../companion_v01/plugins/docs/results.md). The
+[P4 migration record](../docs/archive/plugin_system_v2_20260908/plugin_followup_migration_v2.md)
+preserves the historical V1 window, not the current worker-retention contract.
 
 ## Full JSON Schema
 
@@ -584,7 +580,7 @@ def present_for_model(request):
 
 Present policies run in deployment order. They receive a copied outcome and the current rendered text, and can change only that text. Program consumers return the canonical value before this stage, so program composition never sees display prose. Presenter exceptions or invalid responses preserve the producer text and add an identifier-only diagnostic. When a changed presentation is longer than the preview budget, the existing result material service stores the final display text as a text artifact for the same `inspect_generated_file` continuation; it is not auto-sent and does not rerun the action.
 
-SDK/host 0.8.8 adds `@policy.wrap` for a declaration-based execution lifecycle. The host calls it before and after each real dispatch attempt. The `before` response may set `max_attempts` (up to eight); the `after` response may return `retry` or `return`. A retry is considered only for a real failed outcome, only when every selected wrapper votes to retry, and only for a tool with no declared effects. Effectful actions are never repeated by this contract. Wrapper callbacks do not receive a Python `next()` function, so the host remains the owner of dispatch, cancellation, liveness and side-effect safety. A post-dispatch callback failure reports a structured policy failure with the actual execution receipt rather than claiming the action did not run.
+SDK/host 0.8.8 adds `@policy.wrap` for a declaration-based execution lifecycle. The host calls it before and after each real dispatch attempt. The `before` response may set `max_attempts` (up to eight); the `after` response may return `retry` or `return`. A retry is considered only for a real retryable outcome, only when every selected wrapper votes to retry, and only for a tool whose actual contract explicitly declares `read_only` or `idempotent` and has no declared effects. An absent contract, unknown idempotency, or `effectful` action never gains retry permission from empty effects. Wrapper callbacks do not receive a Python `next()` function, so the host remains the owner of dispatch, cancellation, liveness and side-effect safety. A post-dispatch callback failure reports a structured policy failure with the actual execution receipt rather than claiming the action did not run.
 
 Observers receive a copied outcome containing status/reason and the complete
 canonical value when one exists. Legacy presentation-only returns have status

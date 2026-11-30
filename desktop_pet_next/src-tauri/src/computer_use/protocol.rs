@@ -1,9 +1,9 @@
 use serde_json::{json, Value};
 pub const TOOL_ID: &str = "computer_use";
-pub const SPEC_VERSION: &str = "1.4.0";
-pub const SCHEMA_VERSION: u64 = 5;
+pub const SPEC_VERSION: &str = "1.5.0";
+pub const SCHEMA_VERSION: u64 = 6;
 pub const SCHEMA_HASH: &str =
-    "sha256:cd077893ba568f953e7bbf967cd1f879aa8a87bc8738efd5f13a2d1d06cf7a2d";
+    "sha256:8678a8cf15c9c688b3edc6e2de386decc7e5888169193539e8454adb07d47ec1";
 pub fn fail(reason: &str) -> Value {
     let mut out = json!({"ok":false,"action_state":"not_started","observation_state":"failed","reason":reason});
     let recovery=match reason{

@@ -8,12 +8,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.generated_files import GeneratedFileService
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.generated.service import GeneratedFileService
 from companion_v01.paged_reading import NEXT_PAGE_BUDGET_CHARS
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.generated_media import InspectGeneratedFileToolHandler
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.handlers.generated_media import InspectGeneratedFileToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 class GeneratedFileDeliveryBoundaryTests(unittest.TestCase):

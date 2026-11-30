@@ -34,7 +34,10 @@ def _link_or_copy(source: Path, target: Path) -> None:
 
 def _download(requirement: str, target: Path) -> None:
     completed = subprocess.run(
-        [sys.executable, "-m", "pip", "download", "--no-deps", "--dest", str(target), requirement],
+        [
+            sys.executable, "-m", "pip", "download",
+            "--find-links", str(target), "--dest", str(target), requirement,
+        ],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -65,7 +68,6 @@ def wheelhouse(*requirements: str) -> Path:
                 "-m",
                 "pip",
                 "install",
-                "--no-deps",
                 "--dry-run",
                 # The host environment must not satisfy a requirement the
                 # offline wheelhouse cannot, or the fixture would silently pass

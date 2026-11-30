@@ -16,12 +16,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from companion_v01.plugin_installation import (
-    ManagedPluginArtifactStore,
-    PluginInstallationError,
-)
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.instance_profile import PluginSelection
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.installation.contracts import PluginInstallationError
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.instances.profiles import PluginSelection
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -202,7 +200,7 @@ class ManagedPluginArtifactStoreTests(unittest.TestCase):
             """import unittest
 
 from capcore import CapabilityResult
-from companion_v01.plugin_api import PluginManifest
+from akane_plugin import PluginManifest
 from akane_gentle_checkin import create_plugin
 
 

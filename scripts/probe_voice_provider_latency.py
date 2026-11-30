@@ -19,9 +19,9 @@ from dataclasses import replace
 import av
 
 import config
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.voice_runtime.asr_provider import build_voice_asr_provider
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.voice.asr.providers import build_voice_asr_provider
 from services.tts_client import EdgeTTSClient
 
 

@@ -20,7 +20,7 @@ from tests.test_voice_runtime_production import (
     VoiceRuntimeProductionTests, _Adapter, _AheadOfTTSThinkingEngine,
     _open_request, _commit_realtime_turn, VOICE_PLAYBACK_OUTPUT_MODE,
 )
-from companion_v01.voice_runtime.tts_executor import AkaneVoiceTTSCommandExecutor
+from companion_v01.voice.tts.executor import AkaneVoiceTTSCommandExecutor
 
 
 class ControlledProvider:

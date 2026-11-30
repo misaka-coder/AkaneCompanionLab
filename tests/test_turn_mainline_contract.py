@@ -1,4 +1,8 @@
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
+
+from companion_v01.model_runtime.contracts import ChatJSONResult, ChatJSONStreamResult
+from companion_v01.model_runtime.failures import ModelFailure
 
 import asyncio
 from types import SimpleNamespace
@@ -6,11 +10,11 @@ import unittest
 from unittest.mock import patch
 
 import config
-from companion_v01.client_protocol import ClientMode
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.tool_invocation import NATIVE_TOOL_CALL_FIELD, NATIVE_TOOL_CALLS_FIELD
-from companion_v01.tool_runtime import ToolExecutionResult, ToolFollowupEnvelope
-from companion_v01.turn_coordination import SteeringInput, TurnCoordinator
+from companion_v01.tools.protocol.invocation import NATIVE_TOOL_CALL_FIELD, NATIVE_TOOL_CALLS_FIELD
+from companion_v01.tools.contracts import ToolExecutionResult, ToolFollowupEnvelope
+from companion_v01.agent.controls.coordinator import SteeringInput, TurnCoordinator
 
 
 def _tool_call(kind: str, call_id: str) -> dict[str, object]:
@@ -85,12 +89,12 @@ class _ScriptedOutputs:
         self.generation_calls.append(output)
         return output
 
-    def sync_gen(self, **kwargs: object) -> dict[str, object]:
-        self.generation_kwargs.append(dict(kwargs))
+    def sync_gen(self, *, inputs: ContextRequest) -> dict[str, object]:
+        self.generation_kwargs.append(vars(inputs).copy())
         return self._next()
 
-    def stream_gen(self, **kwargs: object):
-        self.generation_kwargs.append(dict(kwargs))
+    def stream_gen(self, *, inputs: ContextRequest):
+        self.generation_kwargs.append(vars(inputs).copy())
         output = self._next()
         yield {"type": "turn_start", "speaker": "Akane"}
         return output
@@ -146,16 +150,15 @@ class _Harness:
         engine._resolve_turn_actor = lambda payload: ("", "")
         engine._resolve_turn_domain_profile = lambda payload: ""
         engine._resolve_turn_resource_manifest = lambda payload, client_context: None
-        engine._prepare_care_context_for_turn = (
-            lambda payload, client_context, **kwargs: payload
-        )
-        engine._build_turn_extra_user_context = lambda payload, client_context: ""
+        engine.care_feature = SimpleNamespace(
+            prepare_turn=lambda payload, client_context, **kwargs: payload)
+        engine._build_turn_extra_user_context = lambda payload, client_context, **kwargs: ""
         engine._extract_native_user_images = lambda payload: []
         engine._extract_desktop_screen_frame_images = lambda payload: []
         engine._resolve_turn_execution_target = lambda **kwargs: None
         engine._memcore_owns_compaction = lambda: memcore_owns_compaction
         engine._apply_message_addressing = lambda user_record, message_addressing: ("", "")
-        engine._load_turn_visible_memory = lambda **kwargs: ([], [], [])
+        engine._load_turn_visible_memory = lambda **kwargs: []
         engine._run_pre_retrieval_pipeline = lambda **kwargs: SimpleNamespace(
             router_output={},
             router_timing={},
@@ -164,10 +167,6 @@ class _Harness:
             confirmed_snippets=[],
             verifier_timing={},
         )
-        engine._apply_user_vector_index_policy = (
-            lambda *, user_record, **kwargs: user_record
-        )
-        engine._upsert_raw_record = record("upsert_raw_record")
         engine._begin_memcore_input_turn = record(
             "begin_memcore_input_turn", {"turn_id": "turn-generated-1"}
         )
@@ -209,7 +208,7 @@ class _Harness:
             return kwargs["final_output"]
 
         engine._apply_persona_state_to_final_output = apply_persona
-        engine._apply_care_state_request = record("apply_care_state_request")
+        engine.care_feature.settle_turn = record("apply_care_state_request")
         engine._resolve_turn_speaker_identity = (
             lambda client_context, character_pack_id: {"assistant_name": "Akane"}
         )
@@ -271,8 +270,8 @@ class _Harness:
             lambda **kwargs: {"enabled": False}
         )
 
-        engine._build_final_response = self.script.sync_gen
-        engine._stream_final_response = self.script.stream_gen
+        engine._generate_model_response = self.script.sync_gen
+        engine._stream_model_response = self.script.stream_gen
         engine._prepare_tool_round_decisions = self.script.decisions
 
     def payload(self, **extra: object) -> dict[str, object]:
@@ -294,6 +293,31 @@ class _Harness:
 
 
 class TurnMainlineContractTests(unittest.TestCase):
+    def test_input_arriving_during_a_normal_reply_is_released_after_final_delivery(self):
+        async def exercise():
+            harness = _Harness([_speech_output("第一条回复。")])
+            coordinator = TurnCoordinator()
+            harness.engine.turn_coordinator = coordinator
+            released = []
+            async def release_inputs(*, turn_token, steers):
+                released.extend(steers)
+            coordinator.bind_input_release_listener(release_inputs)
+            original = harness.engine._stream_model_response
+            def generate(**kwargs):
+                self.assertTrue(coordinator.offer_steer(profile_user_id="u1", session_id="s1",
+                    actor_id="qq:1", content="好了好了", channel="qq", source_id="later-input")["ok"])
+                return (yield from original(**kwargs))
+            harness.engine._stream_model_response = generate
+            async with coordinator.hold("u1", "s1", actor_id="qq:1", channel="qq") as token:
+                events = harness.run_stream(harness.payload(_turn_control_id=token))
+                self.assertEqual(released, [])
+                self.assertEqual(len(harness.script.generation_calls), 1)
+                self.assertEqual(harness.rec["append_memcore_turn_user_input"].calls, [])
+                self.assertEqual(next(event["payload"] for event in events
+                                     if event.get("type") == "final")["speech"], "第一条回复。")
+            self.assertEqual([item.source_id for item in released], ["later-input"])
+        asyncio.run(exercise())
+
     def test_sync_and_stream_tool_execution_marks_the_active_turn(self) -> None:
         async def exercise(streaming):
             harness = _Harness(self._two_round_script())
@@ -333,7 +357,7 @@ class TurnMainlineContractTests(unittest.TestCase):
 
     def _two_round_script(self) -> list[dict[str, object]]:
         return [
-            _tool_round_output("我查一下资料。", "load_material", "call-1"),
+            _tool_round_output("我查一下资料。", "load_images", "call-1"),
             _speech_output("查到了，是一份 PDF。"),
         ]
 
@@ -382,7 +406,7 @@ class TurnMainlineContractTests(unittest.TestCase):
                 provider_closed.append(True)
 
         engine._begin_memcore_input_turn = begin_tracked
-        engine._stream_final_response = suspended_provider
+        engine._stream_model_response = suspended_provider
         stream = engine.process_turn_stream(harness.payload())
         self.assertEqual(next(stream), {"type": "turn_start"})
         self.assertEqual(provider_closed, [])
@@ -487,7 +511,7 @@ class TurnMainlineContractTests(unittest.TestCase):
     def test_qq_actor_relation_is_frozen_into_each_current_request(self) -> None:
         cases = (
             ("qq:987654321", "owner"),
-            ("qq:2660153472", "participant"),
+            ("qq:900080008", "participant"),
         )
         for actor_stable_id, expected_relation in cases:
             with self.subTest(actor_stable_id=actor_stable_id):
@@ -499,23 +523,34 @@ class TurnMainlineContractTests(unittest.TestCase):
                 projection_state = harness.script.generation_kwargs[0]["request_projection_state"]
                 self.assertEqual(projection_state["current_actor_relation"], expected_relation)
 
-    def test_user_steer_is_persisted_and_regenerates_before_stale_final_delivery(self) -> None:
+    def test_user_input_during_request_joins_the_tool_result_request(self) -> None:
         harness = _Harness([
-            _speech_output("旧方向已经做完。"),
+            _tool_round_output("", "inspect_one", "initial-call"),
             _speech_output("收到调整，我先补测试。"),
         ])
 
         receipt_store = SimpleNamespace(
+            get=_Recorder(SimpleNamespace(claim_token="claim-steer-1")),
+            begin_processing=_Recorder({"ok": True, "status": "started"}),
             commit=_Recorder({"ok": True, "status": "committed"}),
             fail=_Recorder({"ok": True, "status": "failed"}),
         )
         harness.engine.session_inbox_store = receipt_store
 
         class Coordinator:
+            def wait_for_resume(self, _token):
+                return True
+
+            def mark_tool_activity(self, _token):
+                return True
+
+            def has_pending_controls(self, _token):
+                return False
+
             drained = False
 
-            def drain(self, _token: str) -> dict[str, object]:
-                if self.drained:
+            def drain(self, _token: str, *, include_steers=True) -> dict[str, object]:
+                if self.drained or not include_steers or not harness.script.generation_calls:
                     return {"ok": True, "stop_requested": False, "steers": []}
                 self.drained = True
                 return {
@@ -535,7 +570,7 @@ class TurnMainlineContractTests(unittest.TestCase):
                     ],
                 }
 
-            def begin_finalization(self, _token: str) -> dict[str, object]:
+            def begin_finalization(self, _token: str, *, include_steers=True) -> dict[str, object]:
                 return {"ok": True, "status": "finalizing", "stop_requested": False, "steers": []}
 
         harness.engine.turn_coordinator = Coordinator()
@@ -552,14 +587,13 @@ class TurnMainlineContractTests(unittest.TestCase):
             [(('inbox-steer-1',), {"claim_token": "claim-steer-1"})],
         )
         self.assertEqual(receipt_store.fail.calls, [])
+        self.assertEqual(len(receipt_store.begin_processing.calls), 1)
         self.assertEqual([item.get("role") for item in harness.store.messages[:2]], ["user", "user"])
         self.assertEqual(len(harness.script.generation_kwargs), 2)
         self.assertTrue(harness.script.generation_kwargs[0]["allow_tool_call"])
         self.assertTrue(harness.script.generation_kwargs[1]["allow_tool_call"])
-        self.assertEqual(
-            harness.script.generation_kwargs[1]["post_user_turns"] or [],
-            harness.script.generation_kwargs[0]["post_user_turns"] or [],
-        )
+        self.assertEqual(len(harness.rec["record_memcore_tool_batch"].calls), 1)
+        self.assertIn("改一下，先把测试补齐", str(harness.script.generation_kwargs[1]["recent_raw"]))
 
     def test_failed_steer_memcore_append_marks_durable_receipt_failed(self) -> None:
         harness = _Harness([_speech_output("原回复继续。")])
@@ -567,16 +601,21 @@ class TurnMainlineContractTests(unittest.TestCase):
             {"ok": False, "status": "failed", "reason": "memcore_write_failed"}
         )
         receipt_store = SimpleNamespace(
+            get=_Recorder(SimpleNamespace(claim_token="claim-failed-1")),
+            begin_processing=_Recorder({"ok": True, "status": "started"}),
             commit=_Recorder({"ok": True, "status": "committed"}),
             fail=_Recorder({"ok": True, "status": "failed"}),
         )
         harness.engine.session_inbox_store = receipt_store
 
         class Coordinator:
+            def wait_for_resume(self, _token):
+                return True
+
             drained = False
 
-            def drain(self, _token: str) -> dict[str, object]:
-                if self.drained:
+            def drain(self, _token: str, *, include_steers=True) -> dict[str, object]:
+                if self.drained or not include_steers:
                     return {"ok": True, "stop_requested": False, "steers": []}
                 self.drained = True
                 return {
@@ -594,7 +633,7 @@ class TurnMainlineContractTests(unittest.TestCase):
                     ],
                 }
 
-            def begin_finalization(self, _token: str) -> dict[str, object]:
+            def begin_finalization(self, _token: str, *, include_steers=True) -> dict[str, object]:
                 return {"ok": True, "status": "finalizing", "stop_requested": False, "steers": []}
 
         harness.engine.turn_coordinator = Coordinator()
@@ -618,7 +657,7 @@ class TurnMainlineContractTests(unittest.TestCase):
 
     def test_image_steer_upgrades_next_existing_round_without_load_material_or_extra_round(self) -> None:
         harness = _Harness([
-            _speech_output("我先按文字处理。"),
+            _tool_round_output("", "inspect_one", "image-before-call"),
             _speech_output("我已经直接看到了你追加的原图。"),
         ])
         resolved_targets: list[dict[str, object]] = []
@@ -631,10 +670,19 @@ class TurnMainlineContractTests(unittest.TestCase):
         harness.engine._resolve_turn_execution_target = resolve_target
 
         class Coordinator:
+            def wait_for_resume(self, _token):
+                return True
+
+            def mark_tool_activity(self, _token):
+                return True
+
+            def has_pending_controls(self, _token):
+                return False
+
             drained = False
 
-            def drain(self, _token: str) -> dict[str, object]:
-                if self.drained:
+            def drain(self, _token: str, *, include_steers=True) -> dict[str, object]:
+                if self.drained or not include_steers or not harness.script.generation_calls:
                     return {"ok": True, "stop_requested": False, "steers": []}
                 self.drained = True
                 return {
@@ -659,7 +707,7 @@ class TurnMainlineContractTests(unittest.TestCase):
                     ],
                 }
 
-            def begin_finalization(self, _token: str) -> dict[str, object]:
+            def begin_finalization(self, _token: str, *, include_steers=True) -> dict[str, object]:
                 return {"ok": True, "status": "finalizing", "stop_requested": False, "steers": []}
 
         harness.engine.turn_coordinator = Coordinator()
@@ -671,7 +719,7 @@ class TurnMainlineContractTests(unittest.TestCase):
         self.assertEqual(harness.script.generation_kwargs[0]["execution_target"].role, "chat")
         self.assertEqual(harness.script.generation_kwargs[1]["execution_target"].role, "vision")
         self.assertEqual(
-            harness.script.generation_kwargs[1]["user_images"][0]["attachment_handle"],
+            harness.script.generation_kwargs[1]["native_user_images"][0]["attachment_handle"],
             "img_001",
         )
         self.assertIn("provider 原生多模态通道", harness.script.generation_kwargs[1]["extra_user_context"])
@@ -692,7 +740,10 @@ class TurnMainlineContractTests(unittest.TestCase):
         harness = _Harness([_speech_output("这条不应该交付。")])
 
         class Coordinator:
-            def drain(self, _token: str) -> dict[str, object]:
+            def wait_for_resume(self, _token):
+                return True
+
+            def drain(self, _token: str, *, include_steers=True) -> dict[str, object]:
                 return {"ok": True, "stop_requested": True, "steers": []}
 
         harness.engine.turn_coordinator = Coordinator()
@@ -707,7 +758,7 @@ class TurnMainlineContractTests(unittest.TestCase):
     def test_preemption_reason_survives_engine_stop_frame_and_memory_settlement(self) -> None:
         harness = _Harness([_speech_output("stale output")])
         reason = "addressed_input_preempts_optional_turn"
-        harness.engine.turn_coordinator = SimpleNamespace(drain=lambda token: {
+        harness.engine.turn_coordinator = SimpleNamespace(wait_for_resume=lambda token: True, drain=lambda token, **kwargs: {
             "ok": True, "stop_requested": True, "stop_reason": reason, "steers": []})
         events = harness.run_stream(harness.payload(_turn_control_id="control-preempt"))
         stopped = next(event for event in events if event.get("type") == "turn_stopped")
@@ -718,7 +769,7 @@ class TurnMainlineContractTests(unittest.TestCase):
 
     def test_stop_requests_cancellation_for_a_confirmed_running_exec(self) -> None:
         harness = _Harness([
-            _tool_round_output("开始跑。", "exec_run", "call-run"),
+            _tool_round_output("开始跑。", "run_command", "call-run"),
             _speech_output("还在执行。"),
         ])
         executed_types: list[str] = []
@@ -726,24 +777,24 @@ class TurnMainlineContractTests(unittest.TestCase):
         def execute_tool_call(*, tool_call: dict[str, object], **_kwargs: object) -> ToolExecutionResult:
             tool_type = str(tool_call.get("type") or "")
             executed_types.append(tool_type)
-            if tool_type == "exec_run":
+            if tool_type == "run_command":
                 return ToolExecutionResult(
-                    tool_type="exec_run",
+                    tool_type="run_command",
                     followup_context="命令仍在执行",
                     state_updates={
                         "capability_execution": {
-                            "tool_type": "exec_run",
+                            "tool_type": "run_command",
                             "status": "running",
                             "run_id": "run_12345678",
                         }
                     },
                 )
             return ToolExecutionResult(
-                tool_type="exec_cancel",
+                tool_type="cancel_task",
                 followup_context="命令已停止",
                 state_updates={
                     "capability_execution": {
-                        "tool_type": "exec_cancel",
+                        "tool_type": "cancel_task",
                         "status": "cancelled",
                         "run_id": "run_12345678",
                     }
@@ -751,13 +802,19 @@ class TurnMainlineContractTests(unittest.TestCase):
             )
 
         class Coordinator:
+            def wait_for_resume(self, _token):
+                return True
+
             polls = 0
 
             def mark_tool_activity(self, _token: str) -> bool:
                 return True
 
-            def drain(self, _token: str) -> dict[str, object]:
-                self.polls += 1
+            def has_pending_controls(self, _token):
+                return False
+
+            def drain(self, _token: str, *, include_steers=True) -> dict[str, object]:
+                self.polls += bool(harness.rec["record_memcore_tool_batch"].calls)
                 return {
                     "ok": True,
                     "stop_requested": self.polls >= 2,
@@ -768,7 +825,7 @@ class TurnMainlineContractTests(unittest.TestCase):
         harness.engine.turn_coordinator = Coordinator()
         events = harness.run_stream(harness.payload(_turn_control_id="control-stop-run"))
 
-        self.assertEqual(executed_types, ["exec_run", "exec_cancel"])
+        self.assertEqual(executed_types, ["run_command", "cancel_task"])
         stopped = next(event for event in events if event.get("type") == "turn_stopped")
         self.assertEqual(
             stopped["payload"]["execution_cancellations"][0]["capability_execution"]["status"],
@@ -778,7 +835,7 @@ class TurnMainlineContractTests(unittest.TestCase):
     def test_two_tool_rounds_drive_batches_in_order_and_accumulate(self) -> None:
         harness = _Harness(
             [
-                _tool_round_output("先查原图。", "load_material", "call-1"),
+                _tool_round_output("先查原图。", "load_images", "call-1"),
                 _tool_round_output("再搜一下。", "web_search", "call-2"),
                 _speech_output("都拿到了。"),
             ]
@@ -789,7 +846,7 @@ class TurnMainlineContractTests(unittest.TestCase):
         self.assertEqual(len(batch_calls), 2)
         first_items = batch_calls[0][1]["items"]
         second_items = batch_calls[1][1]["items"]
-        self.assertEqual(first_items[0][0]["type"], "load_material")
+        self.assertEqual(first_items[0][0]["type"], "load_images")
         self.assertEqual(second_items[0][0]["type"], "web_search")
         self.assertEqual(result.get("speech"), "都拿到了。")
         self.assertEqual(len(result.get("npc_turns") or []), 0)
@@ -800,7 +857,7 @@ class TurnMainlineContractTests(unittest.TestCase):
     def test_load_material_pixels_append_as_media_evidence_for_next_decision(self) -> None:
         harness = _Harness(
             [
-                _tool_round_output("我加载原图。", "load_material", "call-image"),
+                _tool_round_output("我加载原图。", "load_images", "call-image"),
                 _speech_output("看到了。"),
             ]
         )
@@ -813,7 +870,7 @@ class TurnMainlineContractTests(unittest.TestCase):
         def execute_tool_call(**kwargs: object) -> ToolExecutionResult:
             tool_call = dict(kwargs["tool_call"])
             return ToolExecutionResult(
-                tool_type=str(tool_call.get("type") or "load_material"),
+                tool_type=str(tool_call.get("type") or "load_images"),
                 followup_context="原始图片已加载。",
                 model_image_inputs=[image_input],
             )
@@ -828,7 +885,7 @@ class TurnMainlineContractTests(unittest.TestCase):
                         {
                             "id": "call-image",
                             "type": "function",
-                            "function": {"name": "load_material", "arguments": "{}"},
+                            "function": {"name": "load_images", "arguments": "{}"},
                         }
                     ],
                 },
@@ -852,8 +909,8 @@ class TurnMainlineContractTests(unittest.TestCase):
         result = harness.run_sync(harness.payload(message="再看一下刚才的图"))
 
         self.assertEqual(result.get("speech"), "看到了。")
-        self.assertEqual(harness.script.generation_kwargs[0]["user_images"], [])
-        self.assertEqual(harness.script.generation_kwargs[1]["user_images"], [])
+        self.assertEqual(harness.script.generation_kwargs[0]["native_user_images"], [])
+        self.assertEqual(harness.script.generation_kwargs[1]["native_user_images"], [])
         next_history = harness.script.generation_kwargs[1]["post_user_turns"]
         self.assertIn("img_001", next_history[-1]["content"][0]["text"])
         self.assertEqual(next_history[-1]["content"][-1]["image_url"]["url"], image_input["data_url"])
@@ -934,7 +991,7 @@ class TurnMainlineContractTests(unittest.TestCase):
             kwargs for kwargs in harness.script.generation_kwargs if not kwargs.get("allow_tool_call")
         ]
         self.assertEqual(len(delivery_only), 2)
-        self.assertIn("最后一批工具已经真实执行", delivery_only[0]["extra_user_context"])
+        self.assertIn("The final batch has executed.", delivery_only[0]["extra_user_context"])
 
     def test_failed_tool_result_does_not_close_other_tools(self) -> None:
         harness = _Harness(
@@ -1053,7 +1110,7 @@ class TurnMainlineContractTests(unittest.TestCase):
             [
                 _tool_round_output(
                     "我查一下资料。",
-                    "load_material",
+                    "load_images",
                     "call-1",
                     native_preface="我查一下资料。",
                 ),
@@ -1078,7 +1135,7 @@ class TurnMainlineContractTests(unittest.TestCase):
         )
         stage = events[2]
         self.assertTrue(stage.get("has_tool_call"))
-        self.assertEqual(stage.get("tool_type"), "load_material")
+        self.assertEqual(stage.get("tool_type"), "load_images")
         self.assertEqual(stage.get("tool_count"), 1)
         self.assertFalse(stage.get("rejected_tool_call"))
         final_stage = events[6]
@@ -1092,14 +1149,14 @@ class TurnMainlineContractTests(unittest.TestCase):
             [
                 _tool_round_output(
                     "我查一下资料。",
-                    "load_material",
+                    "load_images",
                     "call-1",
                     native_preface="我查一下资料。",
                 ),
                 _speech_output("查到了。"),
             ]
         )
-        original_stream = harness.engine._stream_final_response
+        original_stream = harness.engine._stream_model_response
 
         def stream_with_parser_preface(**kwargs: object):
             generator = original_stream(**kwargs)
@@ -1119,7 +1176,7 @@ class TurnMainlineContractTests(unittest.TestCase):
                     return output
                 yield event
 
-        harness.engine._stream_final_response = stream_with_parser_preface
+        harness.engine._stream_model_response = stream_with_parser_preface
         events = harness.run_stream(harness.payload())
 
         self.assertEqual(
@@ -1260,7 +1317,7 @@ class TurnMainlineContractTests(unittest.TestCase):
 
 
 class StreamFallbackContractTests(unittest.TestCase):
-    def test_stream_final_response_transport_fallback_still_reaches_user(self) -> None:
+    def test_stream_final_response_explicit_unsupported_compatibility_still_reaches_user(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
 
         class FakeLLM:
@@ -1275,17 +1332,19 @@ class StreamFallbackContractTests(unittest.TestCase):
             def stream_chat_json(self, **kwargs: object):
                 del kwargs
                 yield from ()
-                return SimpleNamespace(
+                return ChatJSONStreamResult(elapsed_ms=0.0,
                     parsed=None,
                     raw_text="",
                     error="transport_error",
+                    failure=ModelFailure("http_status", 400, compatibility="stream_unsupported"),
+                    fallback_used=True,
                     latest_emotion="",
                     latest_speech="",
                 )
 
             def call_chat_json_result(self, **kwargs: object):
                 del kwargs
-                return SimpleNamespace(
+                return ChatJSONResult(
                     parsed={"speech": "降级后的答复", "emotion": "neutral", "memory_metadata": {}},
                     raw_text="raw-fallback",
                     error="",
@@ -1296,7 +1355,7 @@ class StreamFallbackContractTests(unittest.TestCase):
         engine._resolve_turn_speaker_identity = (
             lambda client_context, character_pack_id: {"assistant_name": "Akane"}
         )
-        engine._prepare_final_response_context = lambda **kwargs: {
+        engine._prepare_generation_context = lambda **kwargs: {
             "system_prompt": "stable persona [assistant_state_marker]",
             "user_prompt": "hi",
             "fallback": {"persona": {"active": "akane"}},
@@ -1316,34 +1375,34 @@ class StreamFallbackContractTests(unittest.TestCase):
                 "memory_metadata": dict(raw_result.get("memory_metadata") or {}),
             }
 
-        engine._normalize_final_output = normalize
+        engine._normalize_model_output = normalize
 
         events: list[dict[str, object]] = []
         result: dict[str, object] = {}
 
         def drive() -> None:
             nonlocal result
-            generator = engine._stream_final_response(
-                session_id="s",
-                profile_user_id="u",
-                user_message="hi",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1,
-                client_context=None,
-                resource_manifest=None,
-                character_pack_id="akane_v1",
-                user_images=[],
-                allow_tool_call=True,
-                final_debug_enabled=None,
-                chat_model_override="",
-                execution_target=None,
-                post_user_turns=None,
-                prompt_exclude_source_ids=None,
-                domain_profile_id="",
-                prompt_scope="",
+            generator = engine._stream_model_response(
+                inputs=ContextRequest(
+                    session_id="s",
+                    profile_user_id="u",
+                    user_message="hi",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1,
+                    client_context=None,
+                    resource_manifest=None,
+                    character_pack_id="akane_v1",
+                    native_user_images=[],
+                    allow_tool_call=True,
+                    final_debug_enabled=None,
+                    chat_model_override="",
+                    execution_target=None,
+                    post_user_turns=None,
+                    prompt_exclude_source_ids=None,
+                    domain_profile_id="",
+                    prompt_scope="",
+                ),
             )
             while True:
                 try:
@@ -1361,7 +1420,7 @@ class StreamFallbackContractTests(unittest.TestCase):
 class SyncDrainContractTests(unittest.TestCase):
     def _build_sync_engine(self):
         harness = _Harness([_speech_output("好的。")])
-        harness.engine._build_final_response = (
+        harness.engine._generate_model_response = (
             lambda **kwargs: _speech_output("好的。")
         )
         return harness

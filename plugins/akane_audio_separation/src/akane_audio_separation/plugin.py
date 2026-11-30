@@ -10,7 +10,7 @@ import shutil
 import uuid
 
 from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus
-from companion_v01.plugin_api import (
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     ManagedArtifactDraft,
     ManagedArtifactPayload,

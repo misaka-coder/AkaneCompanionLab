@@ -1,4 +1,5 @@
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import json
 import tempfile
@@ -8,33 +9,35 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01 import care_shop_settings as shop
-from companion_v01 import tool_orchestration_engine as orchestration
-from companion_v01.capability_discovery import CAPABILITY_DISCOVERY_TOOL_IDS
+from companion_v01.care import shop_settings as shop
+
+from companion_v01.tools.exposure.discovery import CAPABILITY_DISCOVERY_TOOL_IDS
 from companion_v01.channels.qq.cards.commerce import build_qq_commerce_card, render_qq_commerce_card
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.desktop_pet_character_resources import (
-    DesktopPetCharacterResourceService,
-    load_character_care_shop_items,
-)
-from companion_v01.dialogue_targets import DialogueRegistry, DialogueTarget
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from charpack_core.character_resources import DesktopPetCharacterResourceService
+from companion_v01.characters.pack_config import load_character_care_shop_items
+from companion_v01.conversation.targets import DialogueRegistry, DialogueTarget
+from companion_v01.channels.qq.commands.directed import parse_directed_dialogue
 from companion_v01.engine import PERSONA, AkaneMemoryEngine
-from companion_v01.engine_services.response_builder import prepare_context
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.memory_read_policy import MemoryReadPolicy
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.prompt_profiles import PromptProfileRegistry
-from companion_v01.tool_handlers.character_shop import CharacterShopToolHandler
-from companion_v01.tool_handlers.core import BaseToolHandler, ToolExecutionContext
-from companion_v01.tool_invocation import TOOL_CAPABILITY_SELECTION_FIELD
+from companion_v01.prompts.assembly import prepare_context
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.memcore_integration.retrieval.access import MemoryReadPolicy
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.prompts.profiles import PromptProfileRegistry
+from companion_v01.tools.handlers.character_shop import CharacterShopToolHandler
+from companion_v01.tools.contracts import BaseToolHandler, ToolExecutionContext
+from companion_v01.tools.protocol.invocation import TOOL_CAPABILITY_SELECTION_FIELD
 from tests.test_capability_adapter_mcp_orchestration import build_engine
-from tests.test_memcore_integration import _FakeEmbeddingProvider, _FakeLLM, _PromptContextEngine
+from tests.support.memcore import _FakeEmbeddingProvider, _FakeLLM, _PromptContextEngine
 from tests.test_plugin_events import _Response
 
+
+
+from companion_v01.tools.execution.dispatch import execute_tool_call as _orchestration_execute_tool_call
 
 def make_resources(root: Path):
     root.mkdir(parents=True, exist_ok=True)
@@ -93,7 +96,7 @@ class ServiceCharacterShopTests(unittest.TestCase):
         )
         self.addCleanup(self.manager.close)
         self.engine.memcore_manager = self.manager
-        self.authority = PluginConversationReferenceAuthority(self.root / "ref.key", instance_id="fixture")
+        self.authority = ConversationReferenceAuthority(self.root / "ref.key", instance_id="fixture")
         self.engine.memory_read_policy = MemoryReadPolicy(
             store=self.manager._store,
             bot_id="10001",
@@ -102,8 +105,13 @@ class ServiceCharacterShopTests(unittest.TestCase):
             resolve_origin=self.authority.resolve,
             key=b"k" * 32,
         )
-        self.reader = CharacterShopToolHandler(self.engine)
-        self.writer = CharacterShopToolHandler(self.engine, write=True)
+        dependencies = dict(resources=self.resources, registry=self.engine.dialogue_registry,
+                            card_cache_dir=self.engine.base_dir / "qq_commerce_cache",
+                            append_event=lambda *a, **kw: self.manager.append_standalone_event(*a, **kw))
+        self.reader = CharacterShopToolHandler(**dependencies)
+        self.writer = CharacterShopToolHandler(**dependencies, write=True)
+        for handler in (self.reader, self.writer):
+            handler.bind_qq_authority(master_qq="10002", resolve_origin=self.authority.resolve)
         self.engine.tool_handlers.update(
             read_character_shop=self.reader, edit_character_shop=self.writer, read_memory_timeline=_TimelineHandler()
         )
@@ -279,7 +287,7 @@ class ServiceCharacterShopTests(unittest.TestCase):
 
     def test_memory_failure_reports_committed_shop_edit_honestly(self):
         with (
-            self.assertLogs("companion_v01.tool_handlers.character_shop", level="WARNING"),
+            self.assertLogs('companion_v01.tools.handlers.character_shop', level="WARNING"),
             patch.object(self.manager, "append_standalone_event", side_effect=RuntimeError("private-path")),
         ):
             result = self.execute(self.call())
@@ -287,6 +295,57 @@ class ServiceCharacterShopTests(unittest.TestCase):
         self.assertEqual(result["event_notification"], {"ok": False, "status": "failed"})
         self.assertNotIn("private-path", str(result))
         self.assertEqual(len(shop.read_shop(self.resources, "cecilia")["items"]), 2)
+
+    def test_explicit_dependencies_do_not_reach_back_into_engine_or_memory_policy(self):
+        self.engine.memory_read_policy = None
+        self.engine.desktop_pet_character_resources = None
+        self.engine.dialogue_registry = None
+        self.engine.memcore_manager = None
+        self.engine.base_dir = None
+        self.assertFalse(hasattr(self.writer, "engine"))
+        result = self.execute(self.call())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["event_notification"]["status"], "recorded")
+        self.assertEqual(result["confirmation_card"]["status"], "ready")
+
+    def test_unbound_authority_cannot_edit_even_with_a_signed_context(self):
+        handler = CharacterShopToolHandler(resources=self.resources, registry=self.engine.dialogue_registry,
+                                           card_cache_dir=self.root / "cards", write=True)
+        result = json.loads(handler.execute(call=self.call(), context=self.context).followup_context)
+        self.assertEqual(result["reason"], "shop_verified_qq_origin_required")
+        self.assertEqual(len(shop.read_shop(self.resources, "cecilia")["items"]), 1)
+
+    def test_authority_rebind_retires_previous_owner_and_reference_instance(self):
+        authority = ConversationReferenceAuthority(self.root / "second.key", instance_id="second")
+        self.writer.bind_qq_authority(master_qq="10003", resolve_origin=authority.resolve)
+        self.assertEqual(self.execute(self.call())["reason"], "shop_verified_qq_origin_required")
+        reference = authority.issue_qq(profile_user_id="qq_10002", session_id="qq_pri_10002",
+                                       character_pack_id=self.target.memory_domain, user_id=10002)
+        former = replace(self.context, profile_user_id="qq_10002", session_id="qq_pri_10002",
+                         request_context={"_memory_qq_ref": reference})
+        self.assertEqual(self.execute(self.call(), former)["reason"], "shop_owner_required")
+
+    def test_absent_event_sink_preserves_commit_with_unavailable_notice(self):
+        self.writer.append_event = None
+        result = self.execute(self.call())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["event_notification"], {"ok": False, "status": "unavailable"})
+        self.assertEqual(len(shop.read_shop(self.resources, "cecilia")["items"]), 2)
+        self.assertEqual(self.surface(), [])
+
+    def test_disabled_event_sink_preserves_commit_with_unavailable_notice(self):
+        self.writer.append_event = lambda *args, **kwargs: None
+        result = self.execute(self.call())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["event_notification"], {"ok": False, "status": "unavailable"})
+        self.assertEqual(self.surface(), [])
+
+    def test_rejected_event_sink_is_reported_as_failed_not_unavailable(self):
+        self.writer.append_event = lambda *args, **kwargs: {"ok": False}
+        result = self.execute(self.call())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["event_notification"], {"ok": False, "status": "failed"})
+        self.assertEqual(self.surface(), [])
 
     def test_partial_effect_update_and_description_clear_preserve_other_fields(self):
         created = self.execute(self.call())
@@ -330,7 +389,7 @@ class ServiceCharacterShopTests(unittest.TestCase):
         self.assertNotIn("web_search", selection.capability_catalog.capability_ids)
         self.assertNotIn("web_search", selection.capability_catalog.current().capability_ids)
         call = {**self.call(), TOOL_CAPABILITY_SELECTION_FIELD: selection}
-        result = orchestration.execute_tool_call(
+        result = _orchestration_execute_tool_call(
             self.engine,
             tool_call=call,
             profile_user_id="master",
@@ -414,15 +473,15 @@ class ServiceCharacterShopTests(unittest.TestCase):
         def prepare():
             return prepare_context(
                 engine,
-                user_message="继续看看",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1790790000,
-                current_input_transient=True,
-                allow_tool_call=False,
-                **scope,
+                request=ContextRequest(
+                    user_message="继续看看",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1790790000,
+                    current_input_transient=True,
+                    allow_tool_call=False,
+                    **scope,
+                ),
             )
 
         with patch("config.MEMORY_BACKEND", "memcore"), patch("config.LLM_AUTO_COMPACT_TOKEN_LIMIT", 0):
@@ -441,7 +500,7 @@ class ServiceCharacterShopTests(unittest.TestCase):
         self.assertEqual(before["native_tools"], after["native_tools"])
         self.assertEqual(before["history_turns"], after["history_turns"][: len(before["history_turns"])])
         self.assertEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(before), AkaneMemoryEngine._final_prompt_cache_key(after)
+            AkaneMemoryEngine._generation_cache_key(before), AkaneMemoryEngine._generation_cache_key(after)
         )
         compact_persona = self.engine._build_memory_compaction_persona_context(**scope)
         self.assertIn("你是花店姐姐", compact_persona["system_context"])
@@ -463,9 +522,9 @@ class ServiceCharacterShopTests(unittest.TestCase):
         for invalid in ({"name": ""}, {"tools": ["web_search"]}, {"command": "姐姐"}, {"persona": "长" * 2001}):
             data["dialogue_services"]["shopkeeper"] = invalid
             path.write_text(json.dumps(data), encoding="utf-8")
-            parsed = self.engine.dialogue_registry.parse("/售货员 你好", default_pack="cecilia")
+            parsed = parse_directed_dialogue(self.engine.dialogue_registry, "/售货员 你好", default_pack="cecilia")
             self.assertEqual(parsed.error, "service_customization_invalid", invalid)
-            self.assertEqual(self.engine.dialogue_registry.parse("/reimu 你好", default_pack="cecilia").error, "")
+            self.assertEqual(parse_directed_dialogue(self.engine.dialogue_registry, "/reimu 你好", default_pack="cecilia").error, "")
         data.pop("dialogue_services")
         path.write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(self.engine.dialogue_registry.service_persona(self.target).name, "售货员")
@@ -527,7 +586,7 @@ class ServiceCharacterShopTests(unittest.TestCase):
         self.assertEqual(len(images), 1)
 
     def test_confirmation_failure_does_not_undo_committed_item_or_event(self):
-        with patch("companion_v01.tool_handlers.character_shop.render_qq_shop_change_card", side_effect=OSError("private-path")):
+        with patch('companion_v01.tools.handlers.character_shop.render_qq_shop_change_card', side_effect=OSError("private-path")):
             result = self.writer.execute(call=self.call(), context=self.context)
         feedback = json.loads(result.followup_context)
         self.assertTrue(feedback["ok"], feedback)
@@ -559,7 +618,7 @@ class ServiceCharacterShopTests(unittest.TestCase):
         call = {"type": "edit_character_shop", "action": "update", "item_id": created["item_id"],
                 "revision": created["revision"], "description": "改为清淡奶油。", "effects": {"energy": 9}}
         from companion_v01.channels.qq.cards.commerce import render_qq_shop_change_card
-        with patch("companion_v01.tool_handlers.character_shop.render_qq_shop_change_card", wraps=render_qq_shop_change_card) as render:
+        with patch('companion_v01.tools.handlers.character_shop.render_qq_shop_change_card', wraps=render_qq_shop_change_card) as render:
             changed = self.writer.execute(call=call, context=self.context)
             doc = render.call_args.args[0]
             self.assertEqual(doc.action, "update")
@@ -584,14 +643,14 @@ class ServiceCharacterShopTests(unittest.TestCase):
         self.check_confirmation_fallback(render_failed=True)
 
     def check_confirmation_fallback(self, *, render_failed=False):
-        with patch("companion_v01.tool_handlers.character_shop.render_qq_shop_change_card", side_effect=OSError("render_failed")) if render_failed else self.subTest():
+        with patch('companion_v01.tools.handlers.character_shop.render_qq_shop_change_card', side_effect=OSError("render_failed")) if render_failed else self.subTest():
             result = self.writer.execute(call=self.call(), context=self.context)
         self.engine._get_generated_file_service = lambda: None
         gateway = NapCatQQGateway(state_path=self.root / "qq-state.json")
         context = QQMessageContext(True, "qq_directed_dialogue", target_id=10002, user_id=10002,
             profile_user_id="master", session_id="master", character_pack_id=self.target.memory_domain,
             dialogue_target=self.target, reply_mode="text")
-        with patch.object(gateway, "send_image", return_value={"ok": False, "reason": "image_send_failed"}) as image_send, \
+        with patch.object(gateway, "send_image", return_value={"ok": False, "reason": "image_send_failed"}) as image_send,\
              patch("companion_v01.channels.qq.onebot.transport.requests.Session.request", return_value=_Response()) as network:
             delivered = _process_qq_turn_streaming(engine=self.engine, qq_gateway=gateway, context=context,
                 turn_payload={}, config_module=SimpleNamespace(), prepared_frame={"status": "ok", "speech": "",

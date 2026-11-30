@@ -1,5 +1,7 @@
 # Petdesk Release Acceptance M57
 
+历史实施记录（2026-07-08，M57）；2026-11-08第108组独立全文核验后原位保全，真实测试及bundle导出/审计直接读取本路径。历史19项与CheckOnly明确没有运行default/full验收，不能写成真机或模型闭环。当前默认doctor再startup-only；Full可POST真实回合并合成音频，StartBackend只允许后续smoke启动，前置doctor仍可能先失败；SkipDoctor/SkipSmoke改变覆盖，成功标记不是全量验收或人工听到。当前见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)和[同组入口](archive/README.md#petdesk-操作与发布工具链)，不自动执行旧命令。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

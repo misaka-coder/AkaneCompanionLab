@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from channelcore_onebot import parse_message_chain
+
 
 @dataclass(frozen=True, slots=True)
 class ModelOneBotAction:
@@ -120,6 +122,7 @@ def model_onebot_capabilities() -> dict[str, Any]:
             "context_defaults": "current group, current private peer, current sender or current message may be inferred when unambiguous",
             "message_selectors": "current_message, replied_message, or recent_bot_message(position=N) resolve real message ids in the current conversation",
             "forward_reads": "non-owner reads require a host-verified forward_id from the current message or its same-conversation quote",
+            "forward_sources": "single-message forwards and nested node references require current-conversation message ids; destination is checked separately",
             "cross_conversation": "requires the configured Akane owner",
             "owner_only": "message recall, global contact/history discovery and other explicitly marked actions",
             "excluded": "credentials, account exit, friend deletion, kick/ban and group/account administration",
@@ -218,6 +221,7 @@ def authorize_model_onebot_action(
     source_message_id: str,
     message_selector_applied: str = "",
     verified_forward_ids: tuple[str, ...] = (),
+    verified_message_ids: tuple[str, ...] = (),
 ) -> tuple[bool, str, str]:
     """Authorize one action against the triggering QQ conversation.
 
@@ -251,6 +255,35 @@ def authorize_model_onebot_action(
     target_user = _id_text(params.get("user_id"))
     target_message = _id_text(params.get("message_id"))
     current_message = _id_text(source_message_id)
+    trusted_messages = {_id_text(value) for value in verified_message_ids if _id_text(value)}
+    if current_message:
+        trusted_messages.add(current_message)
+
+    if action in {"forward_group_single_msg", "forward_friend_single_msg"}:
+        # Forwarding discloses the source as well as writing to the destination.
+        # Resource ids for get_forward_msg are not ordinary message ids.
+        if not target_message or (
+            message_selector_applied not in MODEL_ONEBOT_MESSAGE_SELECTOR_KINDS
+            and target_message not in trusted_messages
+        ):
+            return False, "message_source_unverified", "current_conversation_message"
+
+    if action in {"send_group_msg", "send_private_msg", "send_group_forward_msg", "send_private_forward_msg"}:
+        # NapCat's ordinary send and merged-forward endpoints share the node
+        # implementation; both aliases and nested CQ node content need checks.
+        for field in ("message", "messages"):
+            if (
+                action in {"send_group_msg", "send_private_msg"}
+                and field == "message"
+                and isinstance(params.get(field), str)
+                and params.get("auto_escape") in (True, "true")
+            ):
+                # Only ordinary sends get the inert top-level string exception.
+                # Forward APIs normalize aliases/content; don't depend on the
+                # installed version's ordering of normalization and auto_escape.
+                continue
+            if not _node_sources_verified(params.get(field), trusted_messages):
+                return False, "message_source_unverified", "current_conversation_message"
 
     if action in {
         "send_group_msg",
@@ -287,6 +320,28 @@ def authorize_model_onebot_action(
     if action in {"get_msg", "set_msg_emoji_like"}:
         return _same_target(target_message, current_message, "current_message")
     return False, "owner_required", "owner_only"
+
+
+def _node_sources_verified(message: Any, trusted_messages: set[str]) -> bool:
+    """Inspect actual node/content syntax, never text-segment contents as CQ."""
+    pending = [message]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            pending.extend({"type": part.segment_type, "data": part.data_dict()}
+                           for part in parse_message_chain({"message": item}).parts)
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif isinstance(item, Mapping) and item.get("type") == "node":
+            data = item.get("data")
+            if not isinstance(data, Mapping):
+                return False
+            if data.get("id"):
+                if _id_text(data["id"]) not in trusted_messages:
+                    return False
+            else:
+                pending.append(data.get("content"))
+    return True
 
 
 def _same_target(requested: str, current: str, scope: str) -> tuple[bool, str, str]:

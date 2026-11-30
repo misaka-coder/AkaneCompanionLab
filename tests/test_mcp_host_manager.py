@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -7,20 +8,20 @@ import unittest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.local_capability_config import (
+from companion_v01.capabilities.configuration.mcp import (
     get_mcp_server_runtime_config,
-    load_capability_config,
     load_host_mcp_server_configs,
-    normalize_mcp_tool_discovery_payload,
-    save_capability_approval_mode,
-    write_capability_config,
 )
-from companion_v01.mcp_host_manager import McpManagementService
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
-from companion_v01.client_protocol import ClientMode
+from companion_v01.capabilities.configuration.storage import load_capability_config, write_capability_config
+from companion_v01.capabilities.configuration.mcp_validation import normalize_mcp_tool_discovery_payload
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.mcp.management import McpManagementService
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.routes.capabilities import build_capabilities_router
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.mcp_management import LoadMcpToolHandler, McpManageToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.mcp_management import LoadMcpToolHandler, McpManageToolHandler
 from capcore_adapter_mcp import McpClientError
 
 
@@ -64,7 +65,59 @@ class McpManagementServiceTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def test_configure_starts_candidate_before_atomic_save_and_defaults_to_on_demand(self) -> None:
+    def _write_invalid_registration(self) -> None:
+        path = self.base_dir / "capabilities" / "mcp_servers.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"mcpServers": {"demo": {"enabled": True, "transport": "websocket"}}}),
+            encoding="utf-8",
+        )
+
+    def test_invalid_registration_is_not_an_executable_runtime_config(self) -> None:
+        self._write_invalid_registration()
+        self.assertEqual(
+            get_mcp_server_runtime_config(base_dir=self.base_dir, profile_user_id="owner", server_id="demo"),
+            {},
+        )
+
+    def test_repair_invalid_registration_does_not_stop_an_error_record(self) -> None:
+        self._write_invalid_registration()
+        result = self.service.configure(
+            profile_user_id="owner", server_id="demo",
+            payload={"enabled": True, "transport": "stdio", "command": "demo-mcp"},
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.manager.stops, [])
+        self.assertEqual(len(self.manager.discoveries), 1)
+
+    def test_failed_repair_does_not_claim_an_invalid_record_as_last_good(self) -> None:
+        self._write_invalid_registration()
+        self.manager.fail = True
+        result = self.service.configure(
+            profile_user_id="owner", server_id="demo",
+            payload={"enabled": True, "transport": "stdio", "command": "demo-mcp"},
+        )
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["lastGoodPreserved"])
+        self.assertEqual(self.manager.stops, [])
+
+    def test_invalid_registration_reports_config_error_before_lifecycle_actions(self) -> None:
+        self._write_invalid_registration()
+        actions = (
+            lambda: self.service.discover(profile_user_id="owner", server_id="demo"),
+            lambda: self.service.restart(profile_user_id="owner", server_id="demo"),
+            lambda: self.service.set_enabled(profile_user_id="owner", server_id="demo", enabled=True),
+        )
+        for action in actions:
+            with self.subTest(action=action):
+                result = action()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "unsupported_transport")
+                self.assertEqual(result["reason"], "mcp_transport_not_supported")
+        self.assertEqual(self.manager.discoveries, [])
+        self.assertEqual(self.manager.stops, [])
+
+    def test_configure_starts_candidate_before_atomic_save_without_display_settings(self) -> None:
         result = self.service.configure(
             profile_user_id="owner",
             server_id="demo",
@@ -86,12 +139,40 @@ class McpManagementServiceTests(unittest.TestCase):
         self.assertEqual(self.manager.discoveries[0][2]["command"], "demo-mcp")
         self.assertEqual(saved["tools"][0]["name"], "echo")
         self.assertFalse(saved["tools"][0]["promptExposed"])
-        self.assertEqual(saved["activationMode"], "on_demand")
+        self.assertNotIn("activationMode", saved)
+        self.assertNotIn("pinnedTools", saved)
         self.assertIn("demo：Demo tools", self.service.prompt_catalog(profile_user_id="owner"))
+
+    def test_retired_display_fields_do_not_reject_or_override_connection_config(self) -> None:
+        path = self.base_dir / "capabilities" / "mcp_servers.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"mcpServers": {"demo": {
+            "enabled": True, "transport": "stdio", "command": "demo-mcp",
+            "activationMode": "obsolete", "pinnedTools": ["echo"],
+        }}}), encoding="utf-8")
+        profile = load_capability_config(base_dir=self.base_dir, profile_user_id="owner")
+        profile["mcpServerOverrides"] = {"demo": {
+            "activationMode": "pinned", "pinnedTools": ["other"], "enabled": True,
+        }}
+        write_capability_config(base_dir=self.base_dir, profile_user_id="owner", config=profile)
+        host = load_host_mcp_server_configs(base_dir=self.base_dir)
+        self.assertFalse(host.get("warnings"), host)
+        runtime = get_mcp_server_runtime_config(base_dir=self.base_dir, profile_user_id="owner", server_id="demo")
+        self.assertEqual(runtime["command"], "demo-mcp")
+        for view in (host["mcpServers"]["demo"], runtime, self.service.list(profile_user_id="owner")["mcpServers"][0]):
+            self.assertNotIn("activationMode", view)
+            self.assertNotIn("pinnedTools", view)
+        result = self.service.configure(profile_user_id="owner", server_id="demo", payload={
+            "transport": "stdio", "command": "demo-mcp", "activationMode": "obsolete", "pinnedTools": ["echo"],
+        })
+        self.assertTrue(result["ok"], result)
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn("activationMode", text)
+        self.assertNotIn("pinnedTools", text)
 
     def test_group_install_is_host_visible_in_private_while_enablement_is_profile_scoped(self) -> None:
         installed = self.service.configure(
-            profile_user_id="qq_group_shared_872732158",
+            profile_user_id="qq_group_shared_900010001",
             server_id="reimu",
             payload={
                 "enabled": True,
@@ -111,13 +192,13 @@ class McpManagementServiceTests(unittest.TestCase):
             server_id="reimu",
         )
         disabled_group = self.service.set_enabled(
-            profile_user_id="qq_group_shared_872732158",
+            profile_user_id="qq_group_shared_900010001",
             server_id="reimu",
             enabled=False,
         )
         group_after = get_mcp_server_runtime_config(
             base_dir=self.base_dir,
-            profile_user_id="qq_group_shared_872732158",
+            profile_user_id="qq_group_shared_900010001",
             server_id="reimu",
         )
         private_after = get_mcp_server_runtime_config(
@@ -134,7 +215,7 @@ class McpManagementServiceTests(unittest.TestCase):
         self.assertEqual(disabled_group["scope"], "profile")
         self.assertFalse(group_after["enabled"])
         self.assertTrue(private_after["enabled"])
-        self.assertNotIn("reimu：", self.service.prompt_catalog(profile_user_id="qq_group_shared_872732158"))
+        self.assertNotIn("reimu：", self.service.prompt_catalog(profile_user_id="qq_group_shared_900010001"))
         self.assertIn("reimu：Reimu QQ tools", self.service.prompt_catalog(profile_user_id="master"))
 
         save_capability_approval_mode(
@@ -145,13 +226,13 @@ class McpManagementServiceTests(unittest.TestCase):
         )
         self.assertEqual(self.service.prompt_catalog(profile_user_id="master"), "")
         from types import SimpleNamespace
-        from companion_v01.engine_services.tool_rounds import resolve_capability_selection
+        from companion_v01.tools.exposure.resolution import resolve_capability_selection
         engine = SimpleNamespace(tool_handlers={}, capability_config_base_dir=self.base_dir)
         selected = resolve_capability_selection(engine, profile_user_id="master", session_id="private")
         self.assertFalse(any(name.startswith("mcp.") for name in selected.capability_catalog.capability_ids))
 
     def test_legacy_profile_mcp_is_promoted_without_copying_it_to_other_profiles(self) -> None:
-        legacy_profile = "qq_group_shared_872732158"
+        legacy_profile = "qq_group_shared_900010001"
         write_capability_config(
             base_dir=self.base_dir,
             profile_user_id=legacy_profile,
@@ -373,7 +454,6 @@ class McpManagementServiceTests(unittest.TestCase):
         self.assertIn("remove", handler.tool_spec().description.lower())
         self.assertIn("never uninstalls", handler.tool_spec().description.lower())
         self.assertIn("official repository or registry", handler.tool_spec().description.lower())
-        self.assertIn("不要只凭训练记忆或搜索摘要", handler.build_prompt_instruction())
         registry = CapabilityRegistry()
         desktop = registry.select(CapabilitySnapshot(client_mode=ClientMode.DESKTOP_PET, execution_enabled=True))
         qq = registry.select(
@@ -391,7 +471,7 @@ class McpManagementServiceTests(unittest.TestCase):
         self.assertIn("load_mcp", qq.tool_names)
 
     def test_load_mcp_returns_full_contract_through_shared_catalog(self) -> None:
-        from companion_v01.engine_services.tool_rounds import resolve_capability_selection
+        from companion_v01.tools.exposure.resolution import resolve_capability_selection
         from types import SimpleNamespace
         self.service.configure(profile_user_id="owner", server_id="demo",
             payload={"enabled": True, "transport": "stdio", "command": "demo-mcp"})
@@ -404,7 +484,13 @@ class McpManagementServiceTests(unittest.TestCase):
             call={"type": "load_mcp", "server_ids": ["demo"]},
             context=ToolExecutionContext(profile_user_id="owner", session_id="s", now_ts=1,
                 visual_payload={}, client_mode="qq", capability_selection=selection))
-        self.assertIn('"input_schema"', result.followup_context)
+        # The bundle renders each member as a TypeScript declaration, not as a
+        # dumped JSON schema (see tests/test_tool_instruction_snapshot.py).  The
+        # old assertion looked for the literal `"input_schema"` key and could
+        # never pass against that renderer.
+        self.assertIn("interface McpDemoEchoInput", result.followup_context)
+        self.assertIn("declare function mcp_demo_echo", result.followup_context)
+        self.assertNotIn('"input_schema"', result.followup_context)
         self.assertNotIn('"contract_ref"', result.followup_context)
         self.assertEqual(result.state_updates, {})
         self.assertEqual(before, selection.schema_tool_names)

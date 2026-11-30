@@ -13,11 +13,11 @@ import unittest
 from typing import Any
 
 from akane_plugin import DIRECT_CONVERSATION_EVENT, GROUP_CONVERSATION_EVENT, PluginInvocationContext
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_storage import InstancePluginStorageService
-from companion_v01.skill_runtime import SkillRegistry
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.storage import InstancePluginStorageService
+from companion_v01.skills.registry import SkillRegistry
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

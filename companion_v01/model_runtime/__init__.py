@@ -1,1 +1,1 @@
-"""Model runtime implementation modules; use companion_v01.llm_runtime as the entry."""
+"""Host model calls; see README.md for runtime, request and protocol owners."""

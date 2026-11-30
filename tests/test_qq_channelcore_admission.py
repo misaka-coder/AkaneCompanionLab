@@ -5,7 +5,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from companion_v01.deployment_security import QQChannelRuntimeConfig
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 
 

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { mountFeatureMenu } from "./desktop-features.js";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -90,8 +91,6 @@ const els = {
   mcNext:        document.getElementById("mc-next"),
   progressFill:  document.getElementById("progress-fill"),
   progressTime:  document.getElementById("progress-time"),
-  btnWorkspace:  document.getElementById("btn-workspace"),
-  btnGomoku:     document.getElementById("btn-gomoku"),
   btnShop:       document.getElementById("btn-shop"),
   btnStop:       document.getElementById("btn-stop"),
   btnMute:       document.getElementById("btn-mute"),
@@ -102,7 +101,6 @@ const els = {
   opacityOutput: document.getElementById("opacity-output"),
   recentList:    document.getElementById("recent-list"),
   btnSettings:   document.getElementById("btn-settings"),
-  btnWorkshop:   document.getElementById("btn-workshop"),
   btnQuit:       document.getElementById("btn-quit"),
 };
 
@@ -380,6 +378,13 @@ async function setupEventBridge() {
     const items = Array.isArray(event.payload) ? event.payload : [];
     renderRecent(items);
   });
+
+  await listen("panel:reopened", () => {
+    void pollHealth();
+    void emitTo("main", "panel:ready", {}).catch(() => emit("panel:ready", {}));
+    void emitPanelAction({ action: "refresh-co-listen" });
+    void emitPanelAction({ action: "refresh-music-controller" });
+  });
 }
 
 function renderRecent(items) {
@@ -410,13 +415,13 @@ function wireButtons() {
     appWindow?.close();
   });
 
-  els.btnWorkspace.addEventListener("click", async () => {
-    await openPanelOwnedWindow("open_workspace_window", "open-workspace");
-  });
-
-  els.btnGomoku?.addEventListener("click", async () => {
-    await openPanelOwnedWindow("open_gomoku_window", "open-gomoku");
-  });
+  for (const { feature, button } of mountFeatureMenu(document, "panel")) {
+    button.addEventListener("click", async () => {
+      if (feature.available({ isTauriRuntime: isTauri })) {
+        await openPanelOwnedWindow(feature.command, `open-${feature.id}`);
+      }
+    });
+  }
 
   els.btnShop.addEventListener("click", async () => {
     if (!isCareFeatureEnabled(state.careFeature) || !state.shopAvailable) return;
@@ -478,10 +483,6 @@ function wireButtons() {
     tauriCall("open_settings_window", {});
   });
 
-  els.btnWorkshop.addEventListener("click", async () => {
-    await openPanelOwnedWindow("open_workshop_window", "open-workshop");
-  });
-
   els.btnQuit.addEventListener("click", async () => {
     await emitPanelAction({ action: "quit" });
   });
@@ -518,7 +519,9 @@ async function init() {
     state.boundBotId = String(petState?.boundBotId || petState?.instanceId || "");
     state.backendUrl = String(petState?.backendUrl || DEFAULT_BACKEND_URL).replace(/\/+$/, "");
     pollHealth();
-    setInterval(pollHealth, 10_000);
+    setInterval(() => {
+      if (!document.hidden) void pollHealth();
+    }, 10_000);
     // Signal to main window that panel is ready for a state push
     await emitTo("main", "panel:ready", {}).catch(() => emit("panel:ready", {}));
     await emitPanelAction({ action: "refresh-co-listen" });

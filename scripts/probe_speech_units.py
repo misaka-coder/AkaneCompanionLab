@@ -30,13 +30,14 @@ def main():
     from types import SimpleNamespace
 
     import config
-    from companion_v01.client_protocol import ClientMode
-    from companion_v01.llm_runtime import LLMRuntime
-    from companion_v01.model_service_config import ModelServiceConfigStore
-    from companion_v01.prompt_profiles import PromptProfileRegistry
-    from companion_v01.runtime_settings import BotSettingsView
-    from companion_v01.speech_policy import character_speech_policy, speech_prompt_profile
-    from companion_v01.speech_units import voice_segments
+    from companion_v01.channels.protocol import ClientMode
+    from companion_v01.model_runtime.runtime import LLMRuntime
+    from companion_v01.configuration.models.storage import ModelServiceConfigStore
+    from companion_v01.prompts.profiles import PromptProfileRegistry
+    from companion_v01.configuration.runtime import BotSettingsView
+    from companion_v01.voice.policy import character_speech_policy
+    from companion_v01.prompts.context.speech import speech_prompt_profile
+    from companion_v01.replies.utterances import voice_segments
 
     saved = ModelServiceConfigStore(args.model_config).load()
     if saved is None:
@@ -46,7 +47,7 @@ def main():
     runtime = LLMRuntime(settings=settings, log_dir=args.output_dir / "logs", instance_id="speech-units-probe")
     policy = {"language": "日语", "default_style": "calm", "styles": {"calm": {"description": "平静、柔和"}}}
     if args.characters_dir:
-        from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService
+        from charpack_core.character_resources import DesktopPetCharacterResourceService
         resources = DesktopPetCharacterResourceService(characters_dir=args.characters_dir)
         policy = character_speech_policy(SimpleNamespace(desktop_pet_character_resources=resources), args.character_pack_id)
         if not policy:

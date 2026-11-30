@@ -10,9 +10,9 @@ from pathlib import Path
 
 from capcore import InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_contribution_policy import M65CDiagnosticContributionPolicy
-from companion_v01.plugin_host import PluginHost
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.contributions.policy import M65CDiagnosticContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

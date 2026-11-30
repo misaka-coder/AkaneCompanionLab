@@ -6,8 +6,8 @@ import json
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.model_runtime.models import ModelBundle
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.contracts import ModelBundle
 from companion_v01 import text_utils
 
 

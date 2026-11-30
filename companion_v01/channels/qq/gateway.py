@@ -8,7 +8,8 @@ from typing import Any, Callable, Mapping
 from channelcore_onebot import EventAdmissionConfig, MentionRef, OneBotEventAdmission, OutboundAction
 
 import config
-from companion_v01.care_runtime import DEFAULT_CHECKIN_COINS, CareModulePort
+from companion_v01.care.catalog import DEFAULT_CHECKIN_COINS
+from companion_v01.care.runtime import CareModulePort
 from companion_v01.channels.qq.commands.administration import QQAdministrationCommands
 from companion_v01.channels.qq.commands.care import QQCareCommands
 from companion_v01.channels.qq.commands.care_results import _parse_item_and_quantity
@@ -36,8 +37,8 @@ from companion_v01.channels.qq.validation import (
     _safe_character_pack_id,
     _safe_reply_mode,
 )
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.plugin_api import PluginHookEnvelope
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from akane_plugin import PluginHookEnvelope
 
 
 class NapCatQQGateway:
@@ -365,8 +366,9 @@ class NapCatQQGateway:
         *,
         command: dict[str, Any] | None = None,
         character_resource_service: Any = None,
+        sender_role: str = "",
     ) -> dict[str, Any] | None:
-        return self._characters.handle_character_command(context, command=command, character_resource_service=character_resource_service)
+        return self._characters.handle_character_command(context, command=command, character_resource_service=character_resource_service, sender_role=sender_role)
 
     def handle_outfit_command(
         self,
@@ -374,8 +376,9 @@ class NapCatQQGateway:
         *,
         command: dict[str, Any] | None = None,
         resource_manifest_builder: Any = None,
+        sender_role: str = "",
     ) -> dict[str, Any] | None:
-        return self._characters.handle_outfit_command(context, command=command, resource_manifest_builder=resource_manifest_builder)
+        return self._characters.handle_outfit_command(context, command=command, resource_manifest_builder=resource_manifest_builder, sender_role=sender_role)
 
     def parse_character_command(self, message: str) -> dict[str, str] | None:
         return self._parse_qq_command(message, "角色")
@@ -465,8 +468,9 @@ class NapCatQQGateway:
         context: QQMessageContext,
         *,
         command: dict[str, Any] | None = None,
+        sender_role: str = "",
     ) -> dict[str, Any] | None:
-        return self._models.handle_reply_mode_command(context, command=command)
+        return self._models.handle_reply_mode_command(context, command=command, sender_role=sender_role)
 
     def parse_reply_mode_command(self, message: str) -> dict[str, str] | None:
         return self._parse_qq_command(message, "回复")
@@ -781,9 +785,11 @@ class NapCatQQGateway:
 
     def send_generated_files(
         self, context: QQMessageContext, tool_events: list[dict[str, Any]] | None,
-        *, target_allowed: Callable | None = None,
+        *, target_allowed: Callable | None = None, prior_results: list[dict[str, Any]] | None = None,
+        delivery_observer=None,
     ) -> dict[str, Any]:
-        return self._messages.send_generated_files(context, tool_events, target_allowed=target_allowed)
+        return self._messages.send_generated_files(context, tool_events, target_allowed=target_allowed,
+            prior_results=prior_results, delivery_observer=delivery_observer)
 
     _qq_file_delivery_target_identity = staticmethod(QQMessageDelivery._qq_file_delivery_target_identity)
 
@@ -791,9 +797,10 @@ class NapCatQQGateway:
         self,
         context: QQMessageContext,
         targets: list[dict[str, Any]],
-        *, target_allowed: Callable | None = None,
+        *, target_allowed: Callable | None = None, prior_results: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        return self._messages._send_generated_file_targets(context, targets, target_allowed=target_allowed)
+        return self._messages._send_generated_file_targets(context, targets, target_allowed=target_allowed,
+            prior_results=prior_results)
 
     def _event_allows_qq_file_delivery(self, event: dict[str, Any]) -> bool:
         return self._messages._event_allows_qq_file_delivery(event)
@@ -875,8 +882,6 @@ class NapCatQQGateway:
         min_interval_seconds: int = 20,
     ) -> dict[str, Any]:
         return self._emotions.send_emotion_image(context, frame, image=image, min_interval_seconds=min_interval_seconds)
-
-    _frame_has_artifact_delivery_activity = staticmethod(QQEmotionDelivery._frame_has_artifact_delivery_activity)
 
     def send_image(self, context: QQMessageContext, *, image_path: str, name: str = "") -> dict[str, Any]:
         return self._media.send_image(context, image_path=image_path, name=name)

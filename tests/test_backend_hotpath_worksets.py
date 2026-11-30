@@ -5,9 +5,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from companion_v01.care_runtime import CareRuntimeStore
-from companion_v01.care_state_migration import SCHEMA_VERSION
-from companion_v01 import capability_exposure
+from companion_v01.care.runtime import CareRuntimeStore
+from companion_v01.care.migrations import SCHEMA_VERSION
+from companion_v01.tools.exposure import projection as capability_exposure
 from tests import test_tool_exposure_wire
 
 
@@ -63,7 +63,7 @@ class CareCommittedWorksetTests(unittest.TestCase):
     def test_first_load_baseline_reset_is_preserved_in_each_isolated_view(self):
         self.path.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
         store = CareRuntimeStore(self.path, reset_baseline_on_first_load=True)
-        with patch("companion_v01.care_persistence.time.time", return_value=5):
+        with patch("companion_v01.care.persistence.time.time", return_value=5):
             first = store._load()
         self.assertEqual(first["bodies"]["cecilia"]["master"]["vitals_updated_at_ms"], 5000)
         first["bodies"]["cecilia"]["master"]["vitals_updated_at_ms"] = 0

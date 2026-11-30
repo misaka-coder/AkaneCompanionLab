@@ -10,14 +10,10 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.capability_adapters import (
-    CapabilityProtocolError,
-    CapabilityResult,
-    InvocationContext,
-    OpenAICompatASRAdapter,
-)
-from companion_v01.local_capability_config import save_provider_config
-from companion_v01.local_capability_catalog import build_local_capability_catalog
+from capcore import CapabilityProtocolError, CapabilityResult, InvocationContext
+from capcore_adapter_speech import OpenAICompatASRAdapter
+from companion_v01.capabilities.configuration.providers import save_provider_config
+from companion_v01.capabilities.catalog.service import build_local_capability_catalog
 from companion_v01.routes.capabilities import build_capabilities_router
 from companion_v01.routes.voice import build_voice_router
 

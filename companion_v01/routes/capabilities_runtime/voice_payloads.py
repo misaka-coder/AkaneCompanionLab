@@ -3,7 +3,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any, Mapping
-from ...local_capability_config import load_capability_config, normalize_voice_profile_config_payload
+from companion_v01.capabilities.configuration.storage import load_capability_config
+from companion_v01.capabilities.configuration.common import (
+    _safe_optional_bool,
+    _safe_optional_float,
+    _safe_optional_int,
+)
+from companion_v01.capabilities.configuration.voice_validation import normalize_voice_profile_config_payload
 from services.tts_client import SynthesizedAudio
 from .definitions import (
     GPT_SOVITS_PROVIDER_ID,
@@ -21,7 +27,7 @@ def _resolve_provider_tts_test_endpoint(
 ) -> dict[str, Any]:
     endpoint_value = str(payload.get("endpoint") or "").strip()
     if endpoint_value:
-        from ...local_capability_config import normalize_local_http_endpoint
+        from companion_v01.capabilities.configuration.provider_validation import normalize_local_http_endpoint
 
         normalized = normalize_local_http_endpoint(endpoint_value)
         if not normalized.get("ok"):
@@ -44,9 +50,9 @@ def _safe_provider_tts_test_text(value: Any) -> str:
 
 def _provider_tts_test_profile_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     profile: dict[str, Any] = {}
-    text_lang = _safe_provider_tts_profile_id(payload.get("textLang") or payload.get("text_lang"))
-    prompt_lang = _safe_provider_tts_profile_id(payload.get("promptLang") or payload.get("prompt_lang"))
-    media_type = _safe_provider_tts_profile_id(payload.get("mediaType") or payload.get("media_type"))
+    text_lang = _safe_provider_token(payload.get("textLang") or payload.get("text_lang"))
+    prompt_lang = _safe_provider_token(payload.get("promptLang") or payload.get("prompt_lang"))
+    media_type = _safe_provider_token(payload.get("mediaType") or payload.get("media_type"))
     ref_audio_path = _safe_provider_private_path(payload.get("refAudioPath") or payload.get("ref_audio_path"))
     prompt_text = _safe_provider_prompt_text(payload.get("promptText") or payload.get("prompt_text"))
     if text_lang:
@@ -106,7 +112,7 @@ def _provider_tts_test_profile_payload(payload: Mapping[str, Any]) -> dict[str, 
     )
     if fragment_interval is not None:
         profile["fragmentInterval"] = fragment_interval
-    text_split_method = _safe_provider_tts_profile_id(
+    text_split_method = _safe_provider_token(
         payload.get("textSplitMethod") if "textSplitMethod" in payload else payload.get("text_split_method")
     )
     if text_split_method:
@@ -129,7 +135,15 @@ def _provider_tts_test_profile_checks(
         "promptText": bool(str(voice_profile.get("promptText") or "").strip()),
     }
 
-def _safe_provider_tts_profile_id(value: Any) -> str:
+def _safe_provider_token(value: Any) -> str:
+    """Sanitise a short opaque provider parameter (lang tag, media type, method).
+
+    This is not a voice profile ID rule: it rejects values that look like a
+    path or a credential. A profile ID that was stored through the voice
+    profile configuration entry point is validated by that contract instead,
+    so a legal saved profile must never be filtered here.
+    """
+
     text = str(value or "").strip()
     if not text or len(text) > 120:
         return ""
@@ -147,36 +161,6 @@ def _safe_provider_tts_profile_id(value: Any) -> str:
     ):
         return ""
     return text
-
-def _safe_optional_bool(value: Any) -> bool | None:
-    if value in (None, ""):
-        return None
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "on", "enabled"}:
-        return True
-    if text in {"0", "false", "no", "off", "disabled"}:
-        return False
-    return None
-
-def _safe_optional_int(value: Any, *, minimum: int, maximum: int) -> int | None:
-    if value in (None, ""):
-        return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None
-    return max(minimum, min(maximum, number))
-
-def _safe_optional_float(value: Any, *, minimum: float, maximum: float) -> float | None:
-    if value in (None, ""):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return max(minimum, min(maximum, number))
 
 def _safe_provider_prompt_text(value: Any) -> str:
     text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")

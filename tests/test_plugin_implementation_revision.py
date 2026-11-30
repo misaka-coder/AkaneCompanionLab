@@ -6,7 +6,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.plugin_implementation_revision import distribution_revision
+from companion_v01.plugins.installation.revision import distribution_revision
 
 
 class PluginImplementationRevisionTests(unittest.TestCase):

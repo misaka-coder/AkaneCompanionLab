@@ -5,11 +5,11 @@ metadata:
   required_tools:
     - manage_project_workspace
     - project_inspect
-    - workspace_write
-    - workspace_patch
-    - exec_run
-    - exec_status
-    - exec_cancel
+    - write_file
+    - apply_patch
+    - run_command
+    - read_task_output
+    - cancel_task
     - manage_extension
 ---
 
@@ -27,7 +27,7 @@ Akane's managed artifact lifecycle. This Skill adds no tools or permissions.
   the example closest to the requested behavior. `alias:akane-sdk` is the
   read-only reference for the running release; never write into it, and do not
   rely on remembered method names.
-- Every new plugin imports only `akane_plugin`. Its `pyproject.toml` declares the
+- For host integration, import only public `akane_plugin` APIs. `pyproject.toml` declares the
   `akane.plugins.v1` entry point and a `akane-plugin>=0.14,<0.15` dependency. Do not
   import `companion_v01`, Engine, MemCore, the QQ gateway or private host paths.
 - Common shapes:
@@ -105,7 +105,8 @@ support range. Registration and queue admission do not prove recipient delivery.
    `capability_invoke(capability_id=..., arguments={...})`.
    Installation does not require a restart or a new conversation. A new tool
    can execute through this fixed entry immediately; loading does not add a
-   native declaration. Selecting resident takes effect in the next model request.
+   native declaration. For resident exposure, follow the publication boundary in
+   the selection receipt; an existing frozen generation may retain its prior schema.
    Compatible updates remain callable; correct arguments only when the tool
    reports a real input error. Version references are managed by the host.
 7. For a published update, stage the new version and install the new stage; the

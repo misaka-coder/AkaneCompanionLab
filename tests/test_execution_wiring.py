@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -8,38 +9,42 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from capcore import PermissionDecision
 
-from companion_v01.capability_registry import CapabilitySelection, ExecutorBroker
-from companion_v01.engine import AkaneMemoryEngine, FINAL_PROMPT_CACHE_LAYOUT_VERSION
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import (
+from companion_v01.tools.exposure.models import CapabilitySelection
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.engine import AkaneMemoryEngine, PROMPT_CACHE_LAYOUT_VERSION
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import (
     ExecutionAvailability,
     ExecutionRunOwner,
     ExecRunStart,
-    execute_exec_run,
-    make_cursor,
-    new_run_id,
 )
-from companion_v01.execution_specs import EXEC_STATUS_RUNNING
-from companion_v01.capcore_runtime import manual_permission_request, resolve_permission_for_profile
-from companion_v01.local_capability_config import (
+from companion_v01.execution.runs.commands import execute_exec_run
+from companion_v01.execution.runs.output import make_cursor, new_run_id
+from companion_v01.execution.contracts import EXEC_STATUS_RUNNING
+from companion_v01.capabilities.authorization.permissions import (
+    manual_permission_request,
+    resolve_permission_for_profile,
+)
+from companion_v01.capabilities.configuration.approval import (
     get_approval_policy_config,
-    load_capability_config,
     save_capability_approval_mode,
     save_capability_approval_modes,
 )
-from companion_v01.tool_handlers.catalog import build_builtin_tool_handlers
-from companion_v01.tool_handlers.execution import (
+from companion_v01.capabilities.configuration.storage import load_capability_config
+from companion_v01.tools.assembly import build_builtin_tool_handlers
+from companion_v01.tools.handlers.execution import (
     ExecCancelToolHandler,
     ExecRunToolHandler,
     ExecStatusToolHandler,
 )
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_orchestration_engine import build_native_tool_decision_plan, execute_tool_invocation
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.protocol.native import build_native_tool_decision_plan
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 def _context(
@@ -108,7 +113,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
 
     def test_exec_run_asks_by_default(self) -> None:
         handler = self._handler()
-        result = handler.execute(call={"type": "exec_run", "command": "echo hi"}, context=_context())
+        result = handler.execute(call={"type": "run_command", "command": "echo hi"}, context=_context())
         self.assertEqual(result.stream_events[0]["type"], "capability_approval_required")
         self.assertIn("[approval required", result.followup_context)
         self.assertEqual(result.state_updates["capability_execution"]["status"], "approval_required")
@@ -116,7 +121,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
     def test_group_member_approval_explains_actor_scoped_host_permission(self) -> None:
         handler = self._handler()
         result = handler.execute(
-            call={"type": "exec_run", "command": "Get-ChildItem -Recurse"},
+            call={"type": "run_command", "command": "Get-ChildItem -Recurse"},
             context=_context(
                 profile_user_id="qq_group_shared_20001",
                 session_id="qq_group_shared_20001",
@@ -142,22 +147,22 @@ class ExecHandlerPermissionTests(unittest.TestCase):
             reason="capability_disabled_by_policy",
         )
         with patch.object(handler, "_permission_decision", return_value=denied):
-            result = handler.execute(call={"type": "exec_run", "command": "echo hi"}, context=_context())
+            result = handler.execute(call={"type": "run_command", "command": "echo hi"}, context=_context())
         self.assertEqual(result.stream_events[0]["type"], "capability_execution_result")
         self.assertEqual(result.stream_events[0]["status"], "blocked")
-        self.assertIn("已被当前能力策略阻止", result.followup_context)
+        self.assertIn("被当前能力策略阻止", result.followup_context)
 
     def test_exec_run_executes_under_trusted_auto_allow(self) -> None:
         self._set_policy("trusted_auto_allow")
         handler = self._handler()
         result = handler.execute(
-            call={"type": "exec_run", "command": "echo hi", "initial_wait_seconds": 3},
+            call={"type": "run_command", "command": "echo hi", "initial_wait_seconds": 3},
             context=_context(),
         )
         self.assertEqual(result.stream_events[0]["type"], "capability_execution_result")
         self.assertEqual(result.stream_events[0]["status"], "completed")
         self.assertIn("hi", result.followup_context)
-        self.assertIn("[exit code: 0", result.followup_context)
+        self.assertIn('"exit_code":0', result.followup_context)
         self.assertIsNotNone(result.followup_envelope)
         self.assertTrue(result.followup_envelope.producer_bounded)
         self.assertTrue(result.state_updates["capability_execution"]["run_id"].startswith("execrun_"))
@@ -173,6 +178,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         observed = {}
 
         class JobRuntime:
+            store = None
             @staticmethod
             def accepts(_context):
                 return True
@@ -190,7 +196,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         handler = self._handler()
         handler.bind_job_runtime(JobRuntime())
         result = handler.execute(
-            call={"type": "exec_run", "command": "echo hi", "initial_wait_seconds": 3},
+            call={"type": "run_command", "command": "echo hi", "initial_wait_seconds": 3},
             context=_context(),
         )
 
@@ -203,7 +209,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         self._set_policy("trusted_auto_allow")
         handler = self._handler()
         command = "echo " + ("x" * 9000)
-        normalized = handler.normalize_call({"type": "exec_run", "command": command})
+        normalized = handler.normalize_call({"type": "run_command", "command": command})
 
         self.assertIsNotNone(normalized)
         self.assertEqual(normalized["command"], command)
@@ -233,19 +239,20 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         self.assertEqual(captured["command"], command)
 
     def test_exec_prompt_is_compact_and_defers_exact_versions_to_real_probes(self) -> None:
-        instruction = self._handler().build_prompt_instruction()
+        spec = self._handler().tool_spec()
 
-        self.assertIn("上方宿主事实", instruction)
-        self.assertIn("Start-Process", instruction)
-        self.assertIn("验证端口或进程", instruction)
-        self.assertNotIn("toolchain=", instruction)
-        self.assertNotIn("unavailable", instruction)
-        self.assertNotIn(str(self.base_dir), instruction)
-        self.assertLess(len(instruction), 600)
+        schema_text = json.dumps(spec.input_schema, ensure_ascii=False)
+        self.assertIn("command", spec.input_schema["properties"])
+        self.assertNotIn("toolchain=", schema_text)
+        self.assertNotIn("toolchain=", spec.description)
+        self.assertNotIn("unavailable", schema_text)
+        self.assertNotIn(str(self.base_dir), schema_text)
+        self.assertLess(len(schema_text), 4000)
 
-    def test_native_and_legacy_tool_context_share_one_execution_host_block(self) -> None:
+    def test_tool_context_keeps_one_execution_host_block(self) -> None:
         provider = SimpleNamespace(
-            model_environment=lambda: {
+            resolve_workdir=lambda _cwd: self.workspace,
+            prompt_environment=lambda: {
                 "platform": "linux",
                 "command_shell": "/bin/sh",
                 "preferred_script_shell": "/bin/bash",
@@ -260,43 +267,44 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         handler = ExecRunToolHandler(execution_provider=provider, config_base_dir=self.base_dir)
         selection = CapabilitySelection(
             light_hints=(),
-            tool_names=("exec_run",),
+            tool_names=("run_command",),
             module_names=(),
-            resolved_handlers={"exec_run": handler},
+            resolved_handlers={"run_command": handler},
         )
         fake_engine = SimpleNamespace(
-            _resolve_tool_handlers=lambda **_kwargs: {"exec_run": handler},
+            _resolve_tool_handlers=lambda **_kwargs: {"run_command": handler},
             _build_execution_host_context=AkaneMemoryEngine._build_execution_host_context,
-            _build_loadable_capability_catalog=lambda **_kwargs: ("", []),
+            _build_loadable_capability_catalog_projection=lambda **_kwargs: ("", [], {}),
+        )
+        fake_engine._build_tool_prompt_context_sections = AkaneMemoryEngine._build_tool_prompt_context_sections.__get__(
+            fake_engine
         )
 
-        native = AkaneMemoryEngine._build_tool_prompt_context(
+        prompt = AkaneMemoryEngine._build_tool_prompt_context(
             fake_engine,
             allow_tool_call=True,
-            exclude_tool_types={"exec_run"},
-            capability_selection=selection,
-            include_capability_status=False,
-        )
-        legacy = AkaneMemoryEngine._build_tool_prompt_context(
-            fake_engine,
-            allow_tool_call=True,
+            profile_user_id="alice",
+            session_id="session-a",
             capability_selection=selection,
             include_capability_status=False,
         )
 
-        for value in (native, legacy):
+        for value in (prompt,):
             self.assertEqual(value.count("Execution environment:"), 1)
-            self.assertEqual(value.count("working_directory:"), 1)
+            self.assertEqual(value.count("默认工作目录（未指定 cwd 时使用）："), 1)
             self.assertIn("platform: linux", value)
             self.assertIn("shell: /bin/sh", value)
-            self.assertIn("不依赖桌宠窗口在线", value)
-            self.assertIn("停止自己启动的命令用 exec_cancel(run_id)", value)
-            self.assertIn("不要把桌面设备的 PID 直接用于宿主命令", value)
             self.assertNotIn("effective_cwd", value)
             self.assertNotIn("toolchain=", value)
             self.assertNotIn("node=unavailable", value)
-        self.assertNotIn("- exec_run：", native)
-        self.assertIn("- exec_run：", legacy)
+            self.assertIn("Desktop tools operate on the bound device.", value)
+            self.assertIn("Use configured credentials without exposing their values.", value)
+            for removed in ("module maps", "AGENTS.md", "lockfiles", "GPU/WebGL",
+                            "hardware acceleration", "preview processes", "cancel_task(task_ref)"):
+                self.assertNotIn(removed, value)
+            # Per-tool JSON instructions are gone; native schemas are the only
+            # channel that describes a tool contract.
+            self.assertNotIn("- run_command：", value)
 
     def test_execution_host_context_ignores_volatile_diagnostics_and_cache_layout_is_unchanged(self) -> None:
         stable = {
@@ -330,7 +338,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
             AkaneMemoryEngine._build_execution_host_context(second),
         )
         self.assertNotIn("22.1.0", AkaneMemoryEngine._build_execution_host_context(first))
-        self.assertEqual(FINAL_PROMPT_CACHE_LAYOUT_VERSION, "responses-unified-timeline-v3")
+        self.assertEqual(PROMPT_CACHE_LAYOUT_VERSION, "responses-unified-timeline-v3")
 
     def test_execution_host_context_discloses_only_configured_credential_references(self) -> None:
         handler = SimpleNamespace(
@@ -356,7 +364,6 @@ class ExecHandlerPermissionTests(unittest.TestCase):
 
         self.assertIn("GITHUB_TOKEN=configured", context)
         self.assertIn("OPTIONAL_TOKEN=missing", context)
-        self.assertIn("真实值由执行器注入并从输出中遮蔽", context)
         self.assertNotIn("secret-value", context)
 
     def test_execution_host_context_appends_prompt_safe_current_working_directory(self) -> None:
@@ -366,7 +373,8 @@ class ExecHandlerPermissionTests(unittest.TestCase):
                     "platform": "linux",
                     "command_shell": "/bin/sh",
                     "preferred_script_shell": "/bin/bash",
-                    "host_access": {"filesystem": "host_user_permissions"},
+                    "host_access": {"filesystem": "host_user_permissions", "absolute_cwd": "supported"},
+                    "dependency_storage": {"runtime": "host_path"},
                 }
             ),
             working_directory_context=lambda **_kwargs: {
@@ -376,6 +384,12 @@ class ExecHandlerPermissionTests(unittest.TestCase):
             },
         )
 
+        sections = AkaneMemoryEngine._build_execution_host_context_sections(
+            handler,
+            profile_user_id="alice",
+            session_id="session-a",
+            client_mode="qq_text",
+        )
         context = AkaneMemoryEngine._build_execution_host_context(
             handler,
             profile_user_id="alice",
@@ -383,16 +397,81 @@ class ExecHandlerPermissionTests(unittest.TestCase):
             client_mode="qq_text",
         )
 
-        self.assertIn("working_directory: \"/workspace/compiler-lab\"", context)
-        self.assertIn('project: "Compiler Lab"', context)
-        self.assertIn("workspace_id: proj_", context)
+        self.assertEqual(sections["working_directory_prefix"], '默认工作目录（未指定 cwd 时使用）："/workspace/compiler-lab"')
+        self.assertEqual(sections["execution_context"], "")
+        self.assertIn('默认工作目录（未指定 cwd 时使用）："/workspace/compiler-lab"', context)
+        self.assertNotIn("workspace_id:", context)
         self.assertNotIn("/var/lib", context)
+
+    def test_execution_coordinates_without_project_service_use_the_real_provider_root(self) -> None:
+        context = AkaneMemoryEngine._build_execution_host_context(
+            self._handler(), profile_user_id="alice", session_id="session-a", client_mode="qq_text",
+        )
+
+        self.assertIn(f"默认工作目录（未指定 cwd 时使用）：{json.dumps(str(self.workspace))}", context)
+        self.assertNotIn('project: "none"', context)
+        self.assertNotIn("execution_root", context)
+
+    def test_failed_project_lookup_does_not_advertise_a_different_working_directory(self) -> None:
+        from companion_v01.project_workspaces.contracts import ProjectWorkspaceError
+
+        class UnavailableProjectService:
+            def scope_for(self, **_kwargs):
+                raise ProjectWorkspaceError("group_actor_required")
+
+        handler = ExecRunToolHandler(
+            execution_provider=self.provider, project_workspace_service=UnavailableProjectService(),
+        )
+        with self.assertLogs("akane.engine", level="WARNING") as logs:
+            context = AkaneMemoryEngine._build_execution_host_context(
+                handler, profile_user_id="qq_group_shared_100", session_id="qq_group_shared_100",
+                client_mode="qq_text",
+            )
+
+        self.assertIn("execution_coordinates: unavailable", context)
+        self.assertIn("group_actor_required", logs.output[0])
+        self.assertNotIn("working_directory:", context)
+        self.assertNotIn('project: "none"', context)
+
+    def test_failed_root_resolution_does_not_invent_execution_coordinates(self) -> None:
+        with patch.object(self.provider, "resolve_workdir", side_effect=OSError("private-path-detail")):
+            with self.assertLogs("akane.engine", level="WARNING") as logs:
+                context = AkaneMemoryEngine._build_execution_host_context(
+                    self._handler(), profile_user_id="alice", session_id="session-a",
+                )
+
+        self.assertIn("execution_coordinates: unavailable", context)
+        self.assertNotIn("execution_root", context)
+        self.assertNotIn("private-path-detail", context + "\n".join(logs.output))
+
+    def test_internal_project_contract_bug_is_not_silently_rendered_as_no_project(self) -> None:
+        class BrokenProjectService:
+            def scope_for(self, **_kwargs):
+                raise TypeError("incorrect_internal_call")
+
+        handler = ExecRunToolHandler(
+            execution_provider=self.provider, project_workspace_service=BrokenProjectService(),
+        )
+        with self.assertRaisesRegex(TypeError, "incorrect_internal_call"):
+            AkaneMemoryEngine._build_execution_host_context(
+                handler, profile_user_id="alice", session_id="session-a",
+            )
+
+    def test_execution_prompt_never_uses_the_diagnostic_environment_fallback(self) -> None:
+        diagnostic = Mock(side_effect=AssertionError("slow version probes"))
+        handler = self._handler(provider=SimpleNamespace(model_environment=diagnostic))
+
+        with self.assertRaises(AttributeError):
+            AkaneMemoryEngine._build_execution_host_context(handler)
+
+        diagnostic.assert_not_called()
+        self.assertEqual(AkaneMemoryEngine._build_execution_host_context(None), "")
 
     def test_exec_run_capability_override_does_not_unlock_other_high_risk_tools(self) -> None:
         saved = save_capability_approval_mode(
             base_dir=self.base_dir,
             profile_user_id="alice",
-            capability_id="tool.exec_run",
+            capability_id="tool.run_command",
             mode="trusted_auto_allow",
         )
         self.assertTrue(saved.get("ok"), saved)
@@ -401,7 +480,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         self.assertNotIn("capabilityModes", policy)
 
         exec_result = self._handler().execute(
-            call={"type": "exec_run", "command": "echo hi", "initial_wait_seconds": 3},
+            call={"type": "run_command", "command": "echo hi", "initial_wait_seconds": 3},
             context=_context(),
         )
         self.assertEqual(exec_result.stream_events[0]["status"], "completed")
@@ -428,7 +507,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         save_capability_approval_mode(
             base_dir=self.base_dir,
             profile_user_id="alice",
-            capability_id="exec_run",
+            capability_id="run_command",
             mode="disabled",
         )
         saved = save_capability_approval_modes(
@@ -438,72 +517,66 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         )
         self.assertTrue(saved.get("ok"), saved)
         stored = load_capability_config(base_dir=self.base_dir, profile_user_id="alice")["approvalPolicy"]
-        self.assertEqual(stored["capabilityModes"]["exec_run"], "disabled")
+        self.assertEqual(stored["capabilityModes"]["run_command"], "disabled")
 
     def test_exec_run_unconfigured_provider_is_unavailable(self) -> None:
         handler = ExecRunToolHandler(execution_provider=None, config_base_dir=self.base_dir)
-        result = handler.execute(call={"type": "exec_run", "command": "echo hi"}, context=_context())
+        result = handler.execute(call={"type": "run_command", "command": "echo hi"}, context=_context())
         self.assertEqual(result.stream_events[0]["status"], "unavailable")
         self.assertIn("capability_unavailable", result.followup_context)
 
     def test_exec_run_normalize_call(self) -> None:
         handler = self._handler()
-        self.assertIsNotNone(handler.normalize_call({"type": "exec_run", "command": "echo hi"}))
+        self.assertIsNotNone(handler.normalize_call({"type": "run_command", "command": "echo hi"}))
         self.assertEqual(
-            handler.normalize_call({"type": "exec_run", "cmd": "echo hi"}),
-            {"type": "exec_run", "command": "echo hi", "cwd": ""},
+            handler.normalize_call({"type": "run_command", "cmd": "echo hi"}),
+            {"type": "run_command", "command": "echo hi", "cwd": ""},
         )
         self.assertIsNone(
-            handler.normalize_call({"type": "exec_run", "command": "echo safe", "cmd": "echo different"})
+            handler.normalize_call({"type": "run_command", "command": "echo safe", "cmd": "echo different"})
         )
-        self.assertIsNone(handler.normalize_call({"type": "exec_run"}))
+        self.assertIsNone(handler.normalize_call({"type": "run_command"}))
         self.assertIsNone(handler.normalize_call({"type": "other", "command": "echo hi"}))
         normalized = handler.normalize_call(
-            {"type": "exec_run", "command": "echo hi", "cwd": "sub", "timeout_seconds": 30, "initial_wait_seconds": 3}
+            {"type": "run_command", "command": "echo hi", "cwd": "sub", "timeout_seconds": 30, "initial_wait_seconds": 3}
         )
         self.assertEqual(normalized["timeout_seconds"], 30)
         self.assertEqual(normalized["initial_wait_seconds"], 3)
         for timeout in (0, 7200):
-            normalized = handler.normalize_call({"type": "exec_run", "command": "echo hi", "timeout_seconds": timeout})
+            normalized = handler.normalize_call({"type": "run_command", "command": "echo hi", "timeout_seconds": timeout})
             self.assertEqual(normalized["timeout_seconds"], timeout)
         for timeout in (-1, -0.5, True, "invalid", float("inf")):
-            self.assertIsNone(handler.normalize_call({"type": "exec_run", "command": "echo hi", "timeout_seconds": timeout}))
+            self.assertIsNone(handler.normalize_call({"type": "run_command", "command": "echo hi", "timeout_seconds": timeout}))
 
     def test_exec_prompt_does_not_confuse_cwd_contract_with_shell_file_access(self) -> None:
-        instruction = self._handler().build_prompt_instruction()
+        spec = self._handler().tool_spec()
+        schema_text = json.dumps(spec.input_schema, ensure_ascii=False)
 
-        self.assertIn("不是 Shell 沙箱", instruction)
-        self.assertIn("真实宿主绝对目录", instruction)
-        self.assertIn("真实输出发现路径", instruction)
-        self.assertIn("input_resources", instruction)
-        self.assertIn("不能与 cwd 同用", instruction)
-        self.assertIn("output_globs", instruction)
-        self.assertIn("alias:project", instruction)
-        self.assertIn("上方宿主事实", instruction)
-        self.assertIn("改变大量文件前先只读核对目标", instruction)
-        self.assertNotIn("manage_project_workspace(open)", instruction)
-        self.assertNotIn("TMPDIR", instruction)
-        self.assertNotIn("send_file", instruction)
+        self.assertIn("真实宿主绝对目录", schema_text)
+        self.assertIn("input_resources", schema_text)
+        self.assertIn("output_globs", schema_text)
+        self.assertIn("alias:project", schema_text)
+        self.assertNotIn("TMPDIR", schema_text)
 
     def test_exec_status_and_cancel_are_owner_scoped_without_ask(self) -> None:
         status_handler = ExecStatusToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir)
         cancel_handler = ExecCancelToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir)
         unknown_run = "execrun_" + "0" * 32
         status_result = status_handler.execute(
-            call={"type": "exec_status", "run_id": unknown_run},
+            call={"type": "read_task_output", "run_id": unknown_run},
             context=_context(),
         )
         self.assertEqual(status_result.stream_events[0]["status"], "unknown")
         cancel_result = cancel_handler.execute(
-            call={"type": "exec_cancel", "run_id": unknown_run},
+            call={"type": "cancel_task", "run_id": unknown_run},
             context=_context(),
         )
         self.assertEqual(cancel_result.stream_events[0]["status"], "unknown")
 
     def test_group_exec_run_is_scoped_to_the_member_who_started_it(self) -> None:
-        from companion_v01.execution_run import ExecutionRunOwner
+        from companion_v01.execution.runs.models import ExecutionRunOwner
 
-        group_session = "qq_group_shared_872732158"
+        group_session = "qq_group_shared_900010001"
         alice_owner = ExecutionRunOwner(
             profile_user_id="alice",
             session_id=f"{group_session}\x1fqq:10001",
@@ -518,11 +591,11 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         status_handler = ExecStatusToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir)
 
         other_member = status_handler.execute(
-            call={"type": "exec_status", "run_id": start.run_id},
+            call={"type": "read_task_output", "run_id": start.run_id},
             context=_context(session_id=group_session, actor_stable_id="qq:10002"),
         )
         same_member = status_handler.execute(
-            call={"type": "exec_status", "run_id": start.run_id},
+            call={"type": "read_task_output", "run_id": start.run_id},
             context=_context(session_id=group_session, actor_stable_id="qq:10001"),
         )
 
@@ -534,27 +607,27 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         self.assertEqual(
             handler.normalize_call(
                 {
-                    "type": "exec_status",
+                    "type": "read_task_output",
                     "run_id": "execrun_" + "0" * 32,
                     "cursor": "cursor",
                     "wait_seconds": 30,
                 }
             ),
             {
-                "type": "exec_status",
-                "run_id": "execrun_" + "0" * 32,
+                "type": "read_task_output",
+                "task_ref": "execrun_" + "0" * 32,
                 "cursor": "cursor",
                 "wait_seconds": 30,
             },
         )
         self.assertIsNone(
             handler.normalize_call(
-                {"type": "exec_status", "run_id": "execrun_" + "0" * 32, "wait_seconds": "later"}
+                {"type": "read_task_output", "run_id": "execrun_" + "0" * 32, "wait_seconds": "later"}
             )
         )
 
     def test_exec_status_continuation_reads_rest(self) -> None:
-        from companion_v01.execution_run import ExecutionRunOwner
+        from companion_v01.execution.runs.models import ExecutionRunOwner
 
         start = self.provider.run(
             owner=ExecutionRunOwner(profile_user_id="alice", session_id="s1", provider_id="local"),
@@ -565,7 +638,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
         self.assertIsNotNone(start.next_cursor)
         handler = ExecStatusToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir)
         result = handler.execute(
-            call={"type": "exec_status", "run_id": start.run_id, "cursor": start.next_cursor},
+            call={"type": "read_task_output", "run_id": start.run_id, "cursor": start.next_cursor},
             context=_context(),
         )
         self.assertEqual(result.stream_events[0]["status"], "completed")
@@ -575,7 +648,7 @@ class ExecHandlerPermissionTests(unittest.TestCase):
 
 class ExecCatalogRegistrationTests(unittest.TestCase):
     def test_catalog_registers_complete_project_tool_surface_with_shared_service(self) -> None:
-        from companion_v01.project_workspace import ProjectWorkspaceService
+        from companion_v01.project_workspaces.service import ProjectWorkspaceService
         from companion_v01.store import MemoryStore
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -605,12 +678,12 @@ class ExecCatalogRegistrationTests(unittest.TestCase):
             )
 
             self.assertEqual(
-                [name for name in handlers if name in {"manage_project_workspace", "project_inspect", "workspace_write", "workspace_patch"}],
-                ["manage_project_workspace", "project_inspect", "workspace_write", "workspace_patch"],
+                [name for name in handlers if name in {"manage_project_workspace", "project_inspect", "write_file", "apply_patch"}],
+                ["manage_project_workspace", "project_inspect", "write_file", "apply_patch"],
             )
             self.assertTrue(handlers["project_inspect"].tool_metadata().is_read_only)
             self.assertIs(handlers["project_inspect"].service, service)
-            self.assertIs(handlers["workspace_patch"].service, service)
+            self.assertIs(handlers["apply_patch"].service, service)
 
     def test_catalog_registers_exec_handlers_when_provider_supplied(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -633,22 +706,22 @@ class ExecCatalogRegistrationTests(unittest.TestCase):
                 retrieve_fn=None,
                 execution_provider=provider,
             )
-            self.assertIn("exec_run", handlers)
-            self.assertIn("exec_status", handlers)
-            self.assertIn("exec_cancel", handlers)
-            self.assertIn("exec_input", handlers)
-            self.assertFalse(handlers["exec_input"].tool_metadata().is_read_only)
-            self.assertEqual(handlers["exec_input"].tool_spec().capability_id, "exec_input")
-            self.assertEqual(handlers["exec_run"].capability_status()["status"], "ready")
+            self.assertIn("run_command", handlers)
+            self.assertIn("read_task_output", handlers)
+            self.assertIn("cancel_task", handlers)
+            self.assertIn("write_command_input", handlers)
+            self.assertFalse(handlers["write_command_input"].tool_metadata().is_read_only)
+            self.assertEqual(handlers["write_command_input"].tool_spec().capability_id, "write_command_input")
+            self.assertEqual(handlers["run_command"].capability_status()["status"], "ready")
             self.assertEqual(handlers["open_browser"].capability_status()["status"], "unavailable")
-            self.assertEqual(handlers["exec_run"].tool_metadata().family, "execution")
-            self.assertEqual(handlers["exec_run"].tool_metadata().risk, "high")
-            self.assertTrue(handlers["exec_run"].tool_metadata().requires_confirmation)
-            self.assertTrue(handlers["exec_status"].tool_metadata().is_read_only)
-            self.assertFalse(handlers["exec_cancel"].tool_metadata().is_read_only)
-            self.assertTrue(handlers["exec_run"].policy_accepted_native_tool)
-            self.assertTrue(handlers["exec_status"].policy_accepted_native_tool)
-            self.assertTrue(handlers["exec_cancel"].policy_accepted_native_tool)
+            self.assertEqual(handlers["run_command"].tool_metadata().family, "execution")
+            self.assertEqual(handlers["run_command"].tool_metadata().risk, "high")
+            self.assertTrue(handlers["run_command"].tool_metadata().requires_confirmation)
+            self.assertTrue(handlers["read_task_output"].tool_metadata().is_read_only)
+            self.assertFalse(handlers["cancel_task"].tool_metadata().is_read_only)
+            self.assertTrue(handlers["run_command"].policy_accepted_native_tool)
+            self.assertTrue(handlers["read_task_output"].policy_accepted_native_tool)
+            self.assertTrue(handlers["cancel_task"].policy_accepted_native_tool)
             self.assertEqual(handlers["browser_page"].config_base_dir, capability_config_base_dir)
 
     def test_catalog_omits_exec_handlers_without_provider(self) -> None:
@@ -666,18 +739,18 @@ class ExecCatalogRegistrationTests(unittest.TestCase):
             generated_file_service=None,
             retrieve_fn=None,
         )
-        self.assertNotIn("exec_run", handlers)
-        self.assertNotIn("exec_status", handlers)
-        self.assertNotIn("exec_cancel", handlers)
-        self.assertNotIn("exec_input", handlers)
+        self.assertNotIn("run_command", handlers)
+        self.assertNotIn("read_task_output", handlers)
+        self.assertNotIn("cancel_task", handlers)
+        self.assertNotIn("write_command_input", handlers)
 
     def test_exec_handlers_are_advertised_through_the_native_schema(self) -> None:
         handlers = {
-            "exec_run": ExecRunToolHandler(execution_provider=object()),
-            "exec_status": ExecStatusToolHandler(execution_provider=object()),
-            "exec_cancel": ExecCancelToolHandler(execution_provider=object()),
+            "run_command": ExecRunToolHandler(execution_provider=object()),
+            "read_task_output": ExecStatusToolHandler(execution_provider=object()),
+            "cancel_task": ExecCancelToolHandler(execution_provider=object()),
         }
-        with patch("companion_v01.tool_orchestration_engine.config.ENABLE_NATIVE_TOOL_DECISION", True):
+        with patch('config.ENABLE_NATIVE_TOOL_DECISION', True):
             plan = build_native_tool_decision_plan(
                 handlers,
                 allow_tool_call=True,
@@ -688,8 +761,8 @@ class ExecCatalogRegistrationTests(unittest.TestCase):
         self.assertEqual(plan.status, "enabled")
         schemas = {item["function"]["name"]: item["function"] for item in plan.tools}
         self.assertEqual(set(schemas), set(handlers))
-        self.assertEqual(schemas["exec_run"]["parameters"]["required"], ["command"])
-        self.assertIn("不是 cmd", schemas["exec_run"]["parameters"]["properties"]["command"]["description"])
+        self.assertEqual(schemas["run_command"]["parameters"]["required"], ["command"])
+        self.assertIn("不是 cmd", schemas["run_command"]["parameters"]["properties"]["command"]["description"])
 
 
 class ExecDispatchEnvelopeTests(unittest.TestCase):
@@ -713,9 +786,9 @@ class ExecDispatchEnvelopeTests(unittest.TestCase):
             modes={"ops": "trusted_auto_allow", "extensions": "trusted_auto_allow"},
         )
         self.handlers = {
-            "exec_run": ExecRunToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir),
-            "exec_status": ExecStatusToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir),
-            "exec_cancel": ExecCancelToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir),
+            "run_command": ExecRunToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir),
+            "read_task_output": ExecStatusToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir),
+            "cancel_task": ExecCancelToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir),
         }
         self.engine = SimpleNamespace(
             _resolve_tool_handlers=lambda **kw: self.handlers,
@@ -723,9 +796,9 @@ class ExecDispatchEnvelopeTests(unittest.TestCase):
         )
         self.selection = CapabilitySelection(
             light_hints=(),
-            tool_names=("exec_run", "exec_status", "exec_cancel"),
+            tool_names=("run_command", "read_task_output", "cancel_task"),
             module_names=("exec",),
-            schema_tool_names=("exec_run", "exec_status", "exec_cancel"),
+            schema_tool_names=("run_command", "read_task_output", "cancel_task"),
         )
 
     def _invocation(self, name: str, arguments: dict) -> ToolInvocation:
@@ -749,23 +822,24 @@ class ExecDispatchEnvelopeTests(unittest.TestCase):
         )
 
     def test_envelope_ok_for_completed_command(self) -> None:
-        result, envelope = self._dispatch(self._invocation("exec_run", {"command": "echo hi", "initial_wait_seconds": 3}))
+        result, envelope = self._dispatch(self._invocation("run_command", {"command": "echo hi", "initial_wait_seconds": 3}))
         self.assertEqual(envelope.status, "ok")
         self.assertEqual(result.stream_events[0]["status"], "completed")
         self.assertIn("run_id", envelope.data["state_updates"]["capability_execution"])
 
     def test_exec_input_uses_normal_dispatch_and_owner_scope(self) -> None:
         from dataclasses import replace
-        from companion_v01.execution_run import ExecutionRunOwner, execute_exec_status
-        from companion_v01.tool_handlers.execution import ExecInputToolHandler
-        self.handlers["exec_input"] = ExecInputToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir)
-        self.selection = replace(self.selection, tool_names=(*self.selection.tool_names, "exec_input"),
-                                 schema_tool_names=(*self.selection.schema_tool_names, "exec_input"))
+        from companion_v01.execution.runs.models import ExecutionRunOwner
+        from companion_v01.execution.runs.commands import execute_exec_status
+        from companion_v01.tools.handlers.execution import ExecInputToolHandler
+        self.handlers["write_command_input"] = ExecInputToolHandler(execution_provider=self.provider, config_base_dir=self.base_dir)
+        self.selection = replace(self.selection, tool_names=(*self.selection.tool_names, "write_command_input"),
+                                 schema_tool_names=(*self.selection.schema_tool_names, "write_command_input"))
         owner = ExecutionRunOwner("alice", "s1", "local")
         started = self.provider.run(owner=owner, command=_python_command("print(input(),flush=True)"), interactive=True,
                                     initial_wait_seconds=3, timeout_seconds=15)
         try:
-            result, envelope = self._dispatch(self._invocation("exec_input", {"run_id":started.run_id, "action":"write",
+            result, envelope = self._dispatch(self._invocation("write_command_input", {"run_id":started.run_id, "action":"write",
                 "sequence":1, "text":"through-dispatch\n", "close":True}))
             self.assertEqual(envelope.status, "ok", envelope.model_feedback)
             status = execute_exec_status(self.provider, owner=owner, run_id=started.run_id, wait_seconds=5)
@@ -777,7 +851,7 @@ class ExecDispatchEnvelopeTests(unittest.TestCase):
     def test_envelope_preserves_bounded_output_continuation(self) -> None:
         result, envelope = self._dispatch(
             self._invocation(
-                "exec_run",
+                "run_command",
                 {
                     "command": _python_command("import sys; sys.stdout.write('x' * 60000)"),
                     "initial_wait_seconds": 3,
@@ -789,10 +863,10 @@ class ExecDispatchEnvelopeTests(unittest.TestCase):
         followup = envelope.data["followup"]
         self.assertTrue(followup["producer_bounded"])
         self.assertFalse(followup["complete"])
-        self.assertEqual(followup["continuation"]["type"], "exec_status")
+        self.assertEqual(followup["continuation"]["type"], "read_task_output")
         self.assertTrue(followup["continuation"]["cursor"])
 
-    def test_running_continuation_requests_one_bounded_wait(self) -> None:
+    def test_running_continuation_does_not_force_polling_wait(self) -> None:
         class RunningProvider:
             provider_id = "local"
 
@@ -808,20 +882,24 @@ class ExecDispatchEnvelopeTests(unittest.TestCase):
                     next_cursor=make_cursor(run_id, 0),
                 )
 
-        self.handlers["exec_run"] = ExecRunToolHandler(
+        self.handlers["run_command"] = ExecRunToolHandler(
             execution_provider=RunningProvider(),
             config_base_dir=self.base_dir,
         )
         result, envelope = self._dispatch(
-            self._invocation("exec_run", {"command": "long task", "initial_wait_seconds": 1})
+            self._invocation("run_command", {"command": "long task", "initial_wait_seconds": 1})
         )
         self.assertEqual(result.stream_events[0]["status"], "running")
         continuation = envelope.data["followup"]["continuation"]
-        self.assertEqual(continuation["type"], "exec_status")
-        self.assertEqual(continuation["wait_seconds"], 60)
+        self.assertEqual(continuation["type"], "read_task_output")
+        self.assertTrue(continuation["task_ref"])
+        self.assertTrue(continuation["cursor"])
+        # Completion is pushed automatically; explicit waiting is the caller's
+        # choice, not a hidden 60-second instruction in a running receipt.
+        self.assertNotIn("wait_seconds", continuation)
 
     def test_envelope_error_for_failed_command(self) -> None:
-        result, envelope = self._dispatch(self._invocation("exec_run", {"command": "exit 2", "initial_wait_seconds": 3}))
+        result, envelope = self._dispatch(self._invocation("run_command", {"command": "exit 2", "initial_wait_seconds": 3}))
         self.assertEqual(envelope.status, "error")
         self.assertEqual(result.stream_events[0]["status"], "failed")
 
@@ -831,13 +909,13 @@ class ExecDispatchEnvelopeTests(unittest.TestCase):
             profile_user_id="alice",
             modes={"ops": "ask_each_time", "extensions": "ask_each_time"},
         )
-        result, envelope = self._dispatch(self._invocation("exec_run", {"command": "echo hi", "initial_wait_seconds": 1}))
+        result, envelope = self._dispatch(self._invocation("run_command", {"command": "echo hi", "initial_wait_seconds": 1}))
         self.assertEqual(envelope.status, "ask")
         self.assertEqual(result.stream_events[0]["type"], "capability_approval_required")
 
     def test_envelope_error_for_unknown_status_query(self) -> None:
         result, envelope = self._dispatch(
-            self._invocation("exec_status", {"run_id": "execrun_" + "0" * 32})
+            self._invocation("read_task_output", {"run_id": "execrun_" + "0" * 32})
         )
         self.assertEqual(envelope.status, "error")
         self.assertEqual(result.stream_events[0]["status"], "unknown")
@@ -859,13 +937,13 @@ class ExecTraceStatusTests(unittest.TestCase):
             stream_events=[{"type": "capability_execution_result", "status": "running"}],
         )
         self.assertFalse(engine._tool_result_is_error(running))
-        self.assertEqual(engine._tool_result_trace_status(running), "success")
+        self.assertEqual(engine._tool_result_trace_status(running), "accepted")
 
     def test_confirmed_cancel_is_not_overwritten_to_error(self) -> None:
-        from companion_v01.tool_orchestration_engine import _final_exec_envelope
+        from companion_v01.tools.results.envelopes import _final_exec_envelope
 
         result = SimpleNamespace(
-            tool_type="exec_cancel",
+            tool_type="cancel_task",
             capability_result=None,
             followup_context="执行器已确认命令停止。",
             followup_envelope=None,
@@ -873,14 +951,14 @@ class ExecTraceStatusTests(unittest.TestCase):
             stream_events=[
                 {
                     "type": "capability_execution_result",
-                    "tool_type": "exec_cancel",
+                    "tool_type": "cancel_task",
                     "status": "cancelled",
                 }
             ],
         )
         envelope = _final_exec_envelope(
             invocation=ToolInvocation(
-                name="exec_cancel",
+                name="cancel_task",
                 arguments={"run_id": "execrun_" + "0" * 32},
                 source="native_openai",
                 id="cancel_1",

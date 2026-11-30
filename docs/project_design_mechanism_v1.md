@@ -1,5 +1,7 @@
 # Project Design Mechanism v1 — 环境字典 + 动态提示词编排
 
+> 现行角色实现见 [角色开发地图](../companion_v01/characters/README.md)：基础配置、人格卡与宿主声明解释归 characters；通用角色包、资料库与资源清单直接使用 charpack_core。下文保留当时的路径与设计记录，当前可达入口以开发地图为准。
+
 Updated: 2026-06-16
 Status: Design draft（未实施 v1 整合层）
 Companions: `docs/capability_adapter_v1.md`（能力扩展抽象）+ project_philosophy（产品哲学）

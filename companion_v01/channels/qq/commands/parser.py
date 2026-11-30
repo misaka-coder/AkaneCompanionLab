@@ -25,6 +25,9 @@ COMMANDS = (
         "模型", "模型", "/模型 [列表|名称|默认]", "查看当前模型，或切换当前会话的模型。", "selector", owner_only=True
     ),
     QQCommandDefinition(
+        "预设", "模型", "/预设 [列表|名称|序号]", "查看或切换当前 Bot 的模型服务预设。", "model_preset", owner_only=True
+    ),
+    QQCommandDefinition(
         "思考", "模型", "/思考 [开|关]", "查看或设置思考开关，需模型支持。", "thinking", owner_only=True
     ),
     QQCommandDefinition("缓存", "模型", "/缓存 [昨天|日期]", "查看当前会话当天的缓存命中图。", "cache", owner_only=True),
@@ -71,6 +74,13 @@ COMMANDS = (
     ),
     QQCommandDefinition("停止", "材料", "/停止", "停止当前任务，仅任务发起者或主人可用。", "simple"),
     QQCommandDefinition(
+        "子代理",
+        "代理",
+        "/子代理 [列表|新建 <名称> [正文]|<名称或ID> <正文>|切换 <名称或ID>|当前|退出|状态|查看|项目|停止|删除]",
+        "与共享子代理对话，或切换后持续交谈；答复在完成后单独发送。",
+        "subagents",
+    ),
+    QQCommandDefinition(
         "权限", "权限", "/权限 [本机|扩展|全部] [开|询问|关]", "查看或设置访问权限。", "access", owner_only=True
     ),
     QQCommandDefinition("审批", "权限", "/审批", "查看待审批请求。", "simple", owner_only=True),
@@ -82,7 +92,7 @@ COMMANDS = (
     ),
 )
 _BY_NAME = {command.name: command for command in COMMANDS}
-_CATEGORIES = ("模型", "角色", "回复", "群聊", "养成", "材料", "权限", "插件")
+_CATEGORIES = ("模型", "角色", "回复", "群聊", "养成", "材料", "代理", "权限", "插件")
 _COMMAND_TOKEN = re.compile(r"[\w.-]+", re.UNICODE)
 _MFACE_MEDIA_PLACEHOLDER = re.compile(r"\[(?:图片|表情|文件|语音|QQ系统表情[^\]]*|QQ商城表情[^\]]*)\]")
 
@@ -156,6 +166,13 @@ def resolve_qq_command(message: str) -> QQCommandResolution | None:
         else:
             field = {"模型": "model", "角色": "pack_id", "服装": "outfit_id"}[name]
             payload = {"action": "switch", field: args}
+    elif kind == "model_preset":
+        if not args:
+            payload = {"action": "current"}
+        elif args == "列表":
+            payload = {"action": "list"}
+        else:
+            payload = {"action": "switch", "preset": args}
     elif kind == "reply":
         modes = {"文字": "text", "语音": "voice", "双发": "both"}
         if not args or args == "默认":
@@ -236,6 +253,10 @@ def resolve_qq_command(message: str) -> QQCommandResolution | None:
                     "kind": "any",
                     "delete_storage": operation == "删除原文件",
                 }
+    elif kind == "subagents":
+        from companion_v01.channels.qq.commands.subagents import parse_subagent_command_args
+
+        payload = parse_subagent_command_args(args)
     elif kind == "access":
         words = args.split()
         scopes = {"本机": "ops", "扩展": "extensions", "全部": "all"}
@@ -319,12 +340,13 @@ def build_qq_help(
         footer.append("修改群设置：群主、管理员或主人；私人记忆仅主人。")
     if not request.category:
         summaries = {
-            "模型": "模型切换 · 思考设置",
+            "模型": "模型切换 · 服务预设 · 思考设置",
             "角色": "角色 · 服装 · 表情包",
             "回复": "文字 · 语音 · 双发",
             "群聊": "搭话 · 识图 · 表情 · 私人记忆",
             "养成": "签到 · 商店 · 背包 · 投喂",
             "材料": "工作台 · 任务控制",
+            "代理": "子代理对话 · 任务查看 · 交付",
             "权限": "访问权限 · 能力审批",
             "插件": "已启用的插件指令",
         }

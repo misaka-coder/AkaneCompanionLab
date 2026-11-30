@@ -1,4 +1,5 @@
 """Slow desktop requests stay observable and do not silently multiply timeouts."""
+from companion_v01.prompts.contracts import ContextRequest
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -13,10 +14,12 @@ from fastapi import Request
 from fastapi.responses import StreamingResponse
 
 from companion_v01.engine import _ContextBoundGenerator
-from companion_v01.model_request_control import ModelRequestCancelled, dispatch_model_request
+from companion_v01.model_runtime.contracts import ChatJSONResult
+from companion_v01.model_runtime.failures import ModelFailure
+from companion_v01.model_runtime.requests.cancellation import ModelRequestCancelled, dispatch_model_request
 from companion_v01.routes.think import build_think_router
 from companion_v01.routes.think_stream import iterate_turn_events
-from companion_v01.turn_coordination import current_cancellation_check
+from companion_v01.agent.controls.cancellation import current_cancellation_check
 from tests.test_backend_route_modules import FakeGuard, FakeRuntimeMetrics
 from tests import test_stream_final_nonstream_fallback as fallback_helpers
 
@@ -25,7 +28,7 @@ class DesktopChatTimeoutTests(unittest.TestCase):
     def test_stream_timeout_stops_before_nonstream_or_uncached_replay(self):
         for error in ("Request timed out.", "ReadTimeout", "APITimeoutError: request timeout"):
             with self.subTest(error=error):
-                llm = fallback_helpers._FakeLLM(stream_error=error)
+                llm = fallback_helpers._FakeLLM(stream_error=error, stream_failure=ModelFailure("timeout"))
                 harness = fallback_helpers.StreamFinalNonstreamFallbackTests()
                 events, frame = harness._run(harness._build_engine(llm))
                 self.assertEqual(len(llm.stream_calls), 1)
@@ -40,7 +43,7 @@ class DesktopChatTimeoutTests(unittest.TestCase):
 
         def timed_out(**kwargs):
             llm.nonstream_calls.append(kwargs)
-            return SimpleNamespace(parsed={}, raw_text="", error="Request timed out.")
+            return ChatJSONResult(parsed={}, raw_text="", error="Request timed out.", failure=ModelFailure("timeout"), fallback_used=True)
 
         llm.call_chat_json_result = timed_out
         harness = fallback_helpers.StreamFinalNonstreamFallbackTests()
@@ -57,15 +60,15 @@ class DesktopChatTimeoutTests(unittest.TestCase):
         )
         harness = fallback_helpers.StreamFinalNonstreamFallbackTests()
         engine = harness._build_engine(llm)
-        stream = engine._stream_final_response(
-            session_id="s",
-            profile_user_id="u",
-            user_message="hello",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=0,
+        stream = engine._stream_model_response(
+            inputs=ContextRequest(
+                session_id="s",
+                profile_user_id="u",
+                user_message="hello",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=0,
+            ),
         )
         self.assertEqual(next(stream)["type"], "turn_start")
         self.assertEqual(next(stream)["phase"], "retrying_model")

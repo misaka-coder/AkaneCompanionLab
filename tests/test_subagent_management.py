@@ -6,16 +6,17 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from companion_v01.host_jobs import HostJobStore, HostJobOwner
-from companion_v01.host_subagent_jobs import HostSubagentJobRuntime
-from companion_v01.subagent_runtime import SubagentRunResult
-from companion_v01.memory_read_policy import MemoryReadPolicy
-from companion_v01.memcore_integration.timeline import MemcoreTimelineToolService
-from companion_v01.tool_handlers.core import ToolExecutionContext, TaskExecutionScope
-from companion_v01.tool_handlers.memory import OpenMemoryToolHandler
-from companion_v01.tool_handlers.subagent import ManageSubagentsToolHandler
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.agent.subagents.jobs import HostSubagentJobRuntime
+from companion_v01.agent.subagents.contracts import SubagentRunResult
+from companion_v01.memcore_integration.retrieval.access import MemoryReadPolicy
+from companion_v01.memcore_integration.retrieval.navigation import MemcoreTimelineToolService
+from companion_v01.tools.contracts import ToolExecutionContext, TaskExecutionScope
+from companion_v01.tools.handlers.memory import OpenMemoryToolHandler
+from companion_v01.tools.handlers.subagent import ManageSubagentsToolHandler
 from companion_v01.store import MemoryStore
-from companion_v01.tool_invocation import NATIVE_OPENAI, NATIVE_TOOL_CALL_FIELD, TOOL_SOURCE_FIELD, TOOL_INVOCATION_ID_FIELD
+from companion_v01.tools.protocol.invocation import NATIVE_OPENAI, NATIVE_TOOL_CALL_FIELD, TOOL_SOURCE_FIELD, TOOL_INVOCATION_ID_FIELD
 from tests import test_subagent_engine as fixtures
 from tests import test_host_subagent_jobs as job_fixtures
 
@@ -42,7 +43,7 @@ class SubagentManagementTests(unittest.TestCase):
         return admitted
 
     def scope(self):
-        return dict(owner=self.owner, character_pack_id="char", channel="qq_text", actor_id="qq:alice")
+        return dict(owner=self.owner, character_pack_id="char", channel="qq_text")
 
     def consume(self, admitted):
         job = self.jobs.get(admitted["job_id"], owner=self.owner)
@@ -59,13 +60,15 @@ class SubagentManagementTests(unittest.TestCase):
         self.assertEqual(first["agent_id"], second["agent_id"])
         self.assertNotEqual(first["job_id"], second["job_id"])
         third = self.completed("third")
-        self.completed("other-actor", execution_context={"actor_stable_id": "qq:bob"})
+        other_actor = self.completed("other-actor", execution_context={"actor_stable_id": "qq:bob"})
         page = self.jobs.list_subagents(limit=1, **self.scope())
-        self.assertEqual(page["agents"][0]["agent_id"], third["agent_id"])
+        self.assertEqual(page["agents"][0]["agent_id"], other_actor["agent_id"])
         next_page = self.jobs.list_subagents(cursor=page["next_cursor"], limit=1, **self.scope())
+        self.assertEqual(next_page["agents"][0]["agent_id"], third["agent_id"])
+        next_page = self.jobs.list_subagents(cursor=next_page["next_cursor"], limit=1, **self.scope())
         self.assertEqual(next_page["agents"][0]["job_id"], second["job_id"])
         self.assertIsNone(next_page["next_cursor"])
-        self.assertFalse(self.submit("unauthorized", agent_id=first["agent_id"], execution_context={"actor_stable_id": "qq:bob"})["ok"])
+        self.assertTrue(self.submit("shared", agent_id=first["agent_id"], execution_context={"actor_stable_id": "qq:bob"})["ok"])
         self.assertFalse(self.submit("other-character", agent_id=first["agent_id"], character_pack_id="other")["ok"])
 
     def test_running_child_steers_once_and_sealed_execution_does_not_accept_lost_input(self):
@@ -77,8 +80,10 @@ class SubagentManagementTests(unittest.TestCase):
         self.assertEqual(len(self.jobs.subagent_inputs(first["job_id"], owner=self.owner)), 1)
         self.jobs.acknowledge_subagent_inputs(first["job_id"], owner=self.owner, source_ids=["steer"])
         self.assertTrue(self.jobs.seal_subagent_inputs(first["job_id"], owner=self.owner))
-        denied = self.submit("late", agent_id=first["agent_id"], task="Too late to join.")
-        self.assertEqual(denied["reason"], "subagent_execution_finishing")
+        later = self.submit("late", agent_id=first["agent_id"], task="Start after this run finishes.")
+        self.assertTrue(later["ok"], later)
+        self.assertNotEqual(later["job_id"], first["job_id"])
+        self.assertEqual(self.jobs.subagent_inputs(first["job_id"], owner=self.owner), [])
         self.assertEqual(len(self.runtime.background_tasks.calls), 1)
 
     def test_running_workspace_stays_fixed_but_a_new_run_can_select_another_project(self):
@@ -113,9 +118,9 @@ class SubagentManagementTests(unittest.TestCase):
 
     def test_deletion_requires_stop_and_report_consumption_and_preserves_files_and_jobs(self):
         first = self.submit()
-        self.assertEqual(self.runtime.delete(first["agent_id"], **self.scope())["reason"], "subagent_stop_before_delete")
+        self.assertEqual(self.runtime.delete(first["agent_id"], actor_id="qq:alice", **self.scope())["reason"], "subagent_stop_before_delete")
         self.runtime._run(first["job_id"])
-        self.assertEqual(self.runtime.delete(first["agent_id"], **self.scope())["reason"], "subagent_report_not_consumed")
+        self.assertEqual(self.runtime.delete(first["agent_id"], actor_id="qq:alice", **self.scope())["reason"], "subagent_report_not_consumed")
         agent = first["agent_id"]
         manager = self.engine.memcore_manager
         manager.append_standalone_event({"event_type": "audit", "source": "host", "fields": {"result": "task evidence"}},
@@ -126,7 +131,7 @@ class SubagentManagementTests(unittest.TestCase):
         artifact.write_text("Verified report.", encoding="utf-8")
         self.consume(first)
         self.wait_memory()
-        deleted = self.runtime.delete(agent, **self.scope())
+        deleted = self.runtime.delete(agent, actor_id="qq:alice", **self.scope())
         self.assertTrue(deleted["ok"], deleted)
         self.assertEqual(self.jobs.get(first["job_id"], owner=self.owner).result_summary, "Verified report.")
         self.assertTrue(artifact.exists())
@@ -135,10 +140,19 @@ class SubagentManagementTests(unittest.TestCase):
         parent = manager.open_memory(profile_user_id="alice", session_id="parent", character_pack_id="char",
                                      arguments={"memory_id": "parent-evidence", "view": "content"})
         self.assertTrue(parent["ok"], parent)
-        self.assertTrue(self.runtime.delete(agent, **self.scope())["ok"])
+        self.assertTrue(self.runtime.delete(agent, actor_id="qq:alice", **self.scope())["ok"])
         # A recreated Host Job store reads the same tombstone.
         reopened = HostJobStore(self.root / "jobs.db")
         self.assertTrue(reopened.subagent_record(agent, **self.scope())["deleted"])
+
+    def test_unused_registration_deletes_through_real_memcore_without_initial_history(self):
+        created = self.runtime.register(**self.scope(), label="小白", actor_id="qq:alice",
+            idempotency_key="name-only", conversation_ref="ref")
+        self.assertTrue(created["ok"], created)
+        deleted = self.runtime.delete(created["agent_id"], actor_id="qq:alice", **self.scope())
+        self.assertTrue(deleted["ok"], deleted)
+        self.assertEqual(deleted["deleted_count"], 0)
+        self.assertEqual(self.runtime.background_tasks.calls, [])
 
     def test_partial_index_deletion_keeps_retry_ids_until_success(self):
         admitted = self.completed()
@@ -149,12 +163,12 @@ class SubagentManagementTests(unittest.TestCase):
             profile_user_id=agent, session_id=agent, character_pack_id="", source_id="index-evidence")
         self.wait_memory()
         with patch.object(manager._index, "delete", side_effect=RuntimeError("fixture failure")):
-            failed = self.runtime.delete(agent, **self.scope())
+            failed = self.runtime.delete(agent, actor_id="qq:alice", **self.scope())
         self.assertEqual(failed["status"], "partial")
         self.assertNotIn("retry_source_ids", failed)
         self.assertIn("index-evidence", self.jobs.subagent_delete_ids(agent, owner=self.owner))
         with patch.object(manager._index, "delete", wraps=manager._index.delete) as deleted:
-            success = self.runtime.delete(agent, **self.scope())
+            success = self.runtime.delete(agent, actor_id="qq:alice", **self.scope())
         self.assertTrue(success["ok"], success)
         self.assertIn("index-evidence", deleted.call_args_list[0].args[0])
         self.assertEqual(self.jobs.subagent_delete_ids(agent, owner=self.owner), [])
@@ -179,7 +193,7 @@ class SubagentManagementTests(unittest.TestCase):
         manager.compact_due_background(profile_user_id=agent, session_id=agent, provider_profile="openai_chat")
         self.assertTrue(entered.wait(2))
         start = time.perf_counter()
-        pending = self.runtime.delete(agent, **self.scope())
+        pending = self.runtime.delete(agent, actor_id="qq:alice", **self.scope())
         self.assertEqual(pending["status"], "deleting")
         self.assertLess(time.perf_counter() - start, .2)
         # A slow summary in the child does not hold the shared DB/manager lock.
@@ -190,12 +204,12 @@ class SubagentManagementTests(unittest.TestCase):
         self.assertLess(time.perf_counter() - start, .3)
         release.set()
         self.wait_memory()
-        self.assertTrue(self.runtime.delete(agent, **self.scope())["ok"])
+        self.assertTrue(self.runtime.delete(agent, actor_id="qq:alice", **self.scope())["ok"])
 
     def test_management_handler_reports_mixed_batch_without_deleting_unread_child(self):
         first, second = self.completed(), self.completed("second")
         self.consume(first)
-        handler = ManageSubagentsToolHandler(runtime=self.runtime)
+        handler = ManageSubagentsToolHandler(runtime=self.runtime, engine=self.engine)
         self.wait_memory()
         context = ToolExecutionContext("alice", "parent", 1, {}, character_pack_id="char", client_mode="qq_text",
                                        request_context={"actor_stable_id": "qq:alice"})
@@ -235,8 +249,9 @@ class SubagentManagementTests(unittest.TestCase):
         now = [100.]
         store = HostJobStore(self.root / "leases.db", clock=lambda: now[0])
         created = store.create(owner=self.owner, capability_source="subagent", capability_id="spawn_subagent",
-            payload={}, idempotency_key="once", argument_fingerprint="hash")
+            payload={"child_session_id":"subagent_" + "c" * 32}, idempotency_key="once", argument_fingerprint="hash")
         claimed = store.claim(created["job_id"], worker_id="test", lease_seconds=300)
+        self.assertTrue(claimed["ok"], claimed)
         now[0] = 350
         self.assertTrue(store.renew_claim(created["job_id"], claim_token=claimed["claim_token"], lease_seconds=300))
         now[0] = 450

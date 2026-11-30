@@ -2,16 +2,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm, { petRuntimeSource, petFunctionSource, petFunctions } from "./pet-production-functions.mjs";
 import { normalizeScreenObservationSettings } from "../src/screen-observation.js";
-import { CONTROL_CENTER_ACTIONS } from "../src/control-center/action-router.js";
-import { createControlCenterViewModel } from "../src/control-center-v2/view-model.js";
-import { renderPerception } from "../src/control-center-v2/components/perception.js";
+import { OPACITY_MIN, OPACITY_MAX } from "../src/pet/constants.js";
+import { waitWithSignal } from "../src/request-cancellation.js";
 
 const source = petRuntimeSource();
 const production = petFunctionSource;
 
 // Real state migration and save payload: old preferences cannot return on restart.
 const context = {
-  DEFAULT_STATE: { scale: 1, opacity: 1, voiceVolume: 0.8 }, SCALE_MIN: 0.5, SCALE_MAX: 2,
+  DEFAULT_STATE: { scale: 1, opacity: 1, voiceVolume: 0.8 }, SCALE_MIN: 0.5, SCALE_MAX: 2, OPACITY_MIN, OPACITY_MAX,
   LOCAL_DEFAULT_INSTANCE_ID: "test-host", PROFILE_USER_ID: "test-user",
   clamp: (n, min, max) => Math.max(min, Math.min(max, n)), isLegacyWindowSize: () => false,
   normalizeBackendUrl: v => v, normalizeCharacterPackId: v => v,
@@ -45,20 +44,18 @@ assert.equal(saved[0].screenVisionWindowSec, 120);
 assert.equal(context.normalizeState(saved[0]).screenVisionPacking, "frames");
 
 // Stale settings windows get an explicit unsupported acknowledgement, not success.
-Object.assign(context, { lastSettingsCommandResult: null, scheduleSettingsSnapshot() {}, setRuntimeStatus() {} });
+Object.assign(context, { scheduleSettingsSnapshot() {}, setRuntimeStatus() {} });
 vm.runInContext(production("handleSettingsCommand"), context);
 for (const command of ["setDesktopContextEnabled", "setClipboardContextEnabled"]) {
-  await context.handleSettingsCommand({ command, value: true, operationId: command });
-  assert.equal(context.lastSettingsCommandResult.ok, false);
-  assert.equal(context.lastSettingsCommandResult.status, "not-supported");
+  const result = await context.handleSettingsCommand({ command, value: true, operationId: command });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "not-supported");
 }
-assert.ok(!Object.values(CONTROL_CENTER_ACTIONS).includes("perception.clipboardContext.setEnabled"));
-
 // Execute the actual request builder. Any hidden OS read fails this test.
 const requests = [];
 const frames = [{ captured_at: 123, data_url: "data:image/jpeg;base64,synthetic" }];
 Object.assign(context, {
-  AbortController, window: { setTimeout: () => 1, clearTimeout() {} }, THINK_TIMEOUT_MS: 1000,
+  AbortController, waitWithSignal, window: { setTimeout: () => 1, clearTimeout() {} }, THINK_IDLE_TIMEOUT_MS: 1000,
   thinkController: null, markTurnLatency() {}, hydrateSystemMediaLyricsForTurn: async () => ({}),
   refreshSystemMediaSnapshot: async () => ({}),
   shouldWaitForSystemMediaLyricsForTurn: () => false, isTurnActive: () => true,
@@ -92,10 +89,5 @@ context.isTurnActive = () => false;
 for await (const _ of context.sendThinkStream("cancelled", 2)) assert.fail("cancelled turn yielded");
 assert.equal(requests.length, 3);
 
-const html = renderPerception({ viewModel: createControlCenterViewModel({}), actionStates: {} });
-assert.match(html, /不会自动读取剪贴板或附带窗口标题/);
-assert.match(html, /独立于屏幕共享/);
-assert.match(html, /手动粘贴文字、图片和文件/);
-assert.doesNotMatch(html, /perception\.clipboardContext|perception\.desktopContext/);
 assert.doesNotMatch(source, /navigator\.clipboard\.readText|collectDesktopContextForTurn|lastDesktopForeground/);
 console.log("desktop perception retirement: migrated state/save, retired commands, actual turn requests, screen toggle, cancellation and rendered boundary passed");

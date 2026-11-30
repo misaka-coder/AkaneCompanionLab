@@ -9,12 +9,16 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from companion_v01.capability_exposure import apply_published_contracts, published_contracts, route_invocation
-from companion_v01.capability_exposure_config import save_preferences
-from companion_v01.engine_services.tool_rounds import resolve_capability_selection
-from companion_v01.local_capability_config import get_mcp_server_runtime_config, save_capability_approval_mode
-from companion_v01.mcp_host_manager import McpHostManager, McpManagementService
-from companion_v01.tool_orchestration_engine import normalize_tool_invocation, execute_tool_invocation
+from companion_v01.tools.exposure.projection import apply_exposure_modes, apply_published_contracts, published_contracts, route_invocation
+from companion_v01.tools.exposure.session_preferences import update_session_preferences
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.exposure.resolution import resolve_capability_selection
+from companion_v01.capabilities.configuration.mcp import get_mcp_server_runtime_config
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.mcp.runtime import McpHostManager
+from companion_v01.mcp.management import McpManagementService
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
 from tests.test_capability_exposure import CountingTool
 
 SERVER = r"""
@@ -69,7 +73,7 @@ class ToolExposureMcpTests(unittest.TestCase):
                 def execute(arguments):
                     call, chosen = route_invocation({"type":"capability_invoke", "capability_id":"mcp.demo.resident",
                         "arguments":arguments}, selection)
-                    invocation = normalize_tool_invocation(engine, call, profile_user_id="alice", session_id="s", capability_selection=chosen)
+                    invocation = normalize_tool_invocation(engine, ToolInvocation(name=call["type"], arguments={k:v for k,v in call.items() if k != "type"}, capability_selection=chosen), profile_user_id="alice", session_id="s", capability_selection=chosen)
                     return execute_tool_invocation(engine, invocation=invocation, profile_user_id="alice", session_id="s", visual_payload={}, now_ts=1)[0]
                 first = execute({"amount":10})
                 self.assertFalse(first.capability_result.is_error, first.followup_context)
@@ -119,22 +123,26 @@ class ToolExposureMcpTests(unittest.TestCase):
                 engine = SimpleNamespace(tool_handlers={host.tool_type: host}, capability_config_base_dir=root, mcp_host_manager=manager)
                 engine._resolve_tool_handlers = lambda capability_selection=None, **_: dict(capability_selection.resolved_handlers)
                 def select():
-                    return resolve_capability_selection(engine, profile_user_id="alice", session_id="mcp-session")
+                    return apply_exposure_modes(resolve_capability_selection(engine, profile_user_id="alice", session_id="mcp-session"), {"mcp.demo.resident":"resident", "demo.host":"resident"})
                 def execute(chosen, call):
                     if call["type"] == "capability_invoke":
                         call, chosen = route_invocation(call, chosen)
-                    invocation = normalize_tool_invocation(engine, call, capability_selection=chosen,
+                    invocation = normalize_tool_invocation(engine, ToolInvocation(name=call["type"], arguments={k:v for k,v in call.items() if k != "type"}, capability_selection=chosen), capability_selection=chosen,
                         profile_user_id="alice", session_id="mcp-session")
                     return execute_tool_invocation(engine, invocation=invocation, profile_user_id="alice",
                         session_id="mcp-session", character_pack_id="", visual_payload={}, now_ts=1)[0]
                 def calls():
                     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+                update_session_preferences(base_dir=root, profile_user_id="alice", memory_coordinates={"profile_user_id":"alice", "session_id":"mcp-session", "character_pack_id":""}, action="set", capability_ids=["mcp.demo.resident"], mode="resident")
+                update_session_preferences(base_dir=root, profile_user_id="alice", memory_coordinates={"profile_user_id":"alice", "session_id":"mcp-session", "character_pack_id":""}, action="set", capability_ids=["demo.host"], mode="resident")
                 first = select()
                 with patch.object(manager, "discover", wraps=manager.discover) as discovery:
                     result = execute(first, {"type": "demo.host", "text": "local"})
                     self.assertEqual(result.followup_context, "local")
                     loaded_host = execute(first, {"type": "capability_load", "capability_ids": ["demo.host"]})
-                    host_contract = json.loads(loaded_host.followup_context.split("\n", 1)[1])["capabilities"][0]
+                    host_bundle = loaded_host.tool_instruction_documents[0]
+                    self.assertEqual(host_bundle["kind"], "capability_bundle")
+                    self.assertEqual(host_bundle["members"][0]["id"], "demo.host")
                     execute(first, {"type": "capability_invoke", "capability_id": "demo.host",
                         "arguments": {"text": "invoked"}})
                     self.assertEqual(len(host.calls), 2)
@@ -144,7 +152,8 @@ class ToolExposureMcpTests(unittest.TestCase):
                 direct = execute(first, {"type":"mcp.demo.resident", "arguments":{"amount":10}})
                 self.assertFalse(direct.capability_result.is_error, direct)
                 loaded = execute(first, {"type":"capability_load", "capability_ids":["mcp.demo.deferred"]})
-                contract = json.loads(loaded.followup_context.split("\n",1)[1])["capabilities"][0]
+                deferred_bundle = loaded.tool_instruction_documents[0]
+                self.assertEqual(deferred_bundle["members"][0]["id"], "mcp.demo.deferred")
                 result = execute(first, {"type":"capability_invoke", "capability_id":"mcp.demo.deferred",
                     "arguments":{"amount":10}})
                 self.assertFalse(result.capability_result.is_error, result)
@@ -158,8 +167,9 @@ class ToolExposureMcpTests(unittest.TestCase):
                 self.assertEqual(calls()[-1]["unit"], "cent")
                 self.assertEqual(len(calls()), 3)
                 loaded = execute(frozen, {"type":"capability_load", "capability_ids":["mcp.demo.resident"]})
-                current = json.loads(loaded.followup_context.split("\n",1)[1])["capabilities"][0]
-                self.assertEqual(current["input_schema"], contract["input_schema"])
+                current_member = loaded.tool_instruction_documents[0]["members"][0]
+                self.assertEqual(current_member["id"], "mcp.demo.resident")
+                self.assertIn("amount: number", current_member["content"])
                 call = {"type":"capability_invoke", "capability_id":"mcp.demo.resident",
                         "arguments":{"amount":10}}
                 recovered = execute(frozen, call)
@@ -172,8 +182,9 @@ class ToolExposureMcpTests(unittest.TestCase):
                 self.assertIn("quantity",execute(frozen,call).followup_context)
                 self.assertEqual(len(calls()),4)
                 loaded = execute(frozen,{"type":"capability_load","capability_ids":["mcp.demo.resident"]})
-                current = json.loads(loaded.followup_context.split("\n",1)[1])["capabilities"][0]
-                self.assertEqual(current["input_schema"]["required"],["quantity"])
+                current_member = loaded.tool_instruction_documents[0]["members"][0]
+                self.assertIn("quantity: number", current_member["content"])
+                self.assertNotIn("amount: number", current_member["content"])
                 call = {"type":"capability_invoke","capability_id":"mcp.demo.resident",
                         "arguments":{"quantity":10}}
                 updated = execute(frozen,call)
@@ -198,8 +209,8 @@ class ToolExposureMcpTests(unittest.TestCase):
                 self.assertEqual(calls()[-1]["unit"], "dollar")
                 self.assertEqual(len(calls()), 7)
                 loaded = execute(frozen, {"type":"capability_load", "capability_ids":["mcp.demo.resident"]})
-                current = json.loads(loaded.followup_context.split("\n",1)[1])["capabilities"][0]
-                self.assertNotIn("contract_ref", current)
+                current = loaded.tool_instruction_documents[0]
+                self.assertNotIn("contract_ref", json.dumps(current))
                 self.assertFalse(execute(frozen, call).capability_result.is_error)
                 self.assertEqual(calls()[-1]["unit"], "dollar")
                 self.assertEqual(len(calls()), 8)

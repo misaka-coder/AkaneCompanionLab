@@ -9,13 +9,13 @@ from unittest.mock import patch
 import httpx
 from fastapi import FastAPI
 from akane_plugin import EventBinding, Plugin, PluginInvocationContext, ToolContext
-from companion_v01.plugin_api import (
+from akane_plugin import (
     DIRECT_CONVERSATION_EVENT,
     GROUP_CONVERSATION_EVENT,
     POKE_CONVERSATION_EVENT,
 )
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.deployment_security import QQChannelRuntimeConfig
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.routes.think import build_think_router
 from companion_v01.routes.qq import build_qq_router
@@ -44,7 +44,7 @@ class ChannelEventTests(unittest.IsolatedAsyncioTestCase):
             return result
 
         await self.start(plugin)
-        self.refs = PluginConversationReferenceAuthority(self.root / "refs.key", instance_id="test")
+        self.refs = ConversationReferenceAuthority(self.root / "refs.key", instance_id="test")
 
     async def bind(self, context):
         result = await self.host.invoke("example.channel-observer.bind", {}, context=context)

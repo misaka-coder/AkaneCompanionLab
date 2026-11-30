@@ -6,14 +6,15 @@ import asyncio
 import threading
 import unittest
 from unittest.mock import patch
+from capcore import validate_tool_spec_args
 
-from companion_v01.browser_page_runtime import (
-    BrowserPageResult,
-    ManagedBrowserPageRunner,
-    ManagedBrowserSessionManager,
-)
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.web_browser import BrowserPageToolHandler
+from companion_v01.tools.definitions.browser import BROWSER_PAGE_TOOL_SPEC
+
+from companion_v01.browser.managed.models import BrowserPageResult
+from companion_v01.browser.managed.runner import ManagedBrowserPageRunner
+from companion_v01.browser.managed.sessions import ManagedBrowserSessionManager
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.web_browser import BrowserPageToolHandler
 
 
 def _context(profile_user_id: str = "p1", session_id: str = "s1") -> ToolExecutionContext:
@@ -28,7 +29,7 @@ def _context(profile_user_id: str = "p1", session_id: str = "s1") -> ToolExecuti
 
 class SnapshotCacheTests(unittest.TestCase):
     def test_default_handler_honors_explicit_headless_host_config(self) -> None:
-        with patch("companion_v01.tool_handlers.web_browser.config.BROWSER_PAGE_HEADLESS", True, create=True):
+        with patch('companion_v01.tools.handlers.web_browser.config.BROWSER_PAGE_HEADLESS', True, create=True):
             handler = BrowserPageToolHandler()
 
         runner = handler.browser_runner.runner_for_session("p1", "s1")
@@ -261,12 +262,20 @@ class BrowserPagePagedTests(unittest.TestCase):
         self.assertFalse(envelope.complete)
         self.assertEqual(runner.run_calls[-1]["action"], "snapshot")
         joined = self._page_body(first.followup_context)
-        cursor = envelope.continuation["cursor"]
-        while cursor:
-            continuation = handler.execute(call={"type": "browser_page", "cursor": cursor}, context=_context())
+        next_call = envelope.continuation
+        while next_call:
+            self.assertEqual(next_call["action"], "snapshot")
+            schema = validate_tool_spec_args(BROWSER_PAGE_TOOL_SPEC,
+                {key: value for key, value in next_call.items() if key != "type"})
+            self.assertTrue(schema.ok, schema.errors)
+            normalized = handler.normalize_call(next_call)
+            self.assertIsNotNone(normalized)
+            continuation = handler.execute(call=normalized, context=_context())
             joined += self._page_body(continuation.followup_context)
-            next_cont = continuation.followup_envelope.continuation
-            cursor = next_cont["cursor"] if next_cont else None
+            next_call = continuation.followup_envelope.continuation
+            if next_call:
+                self.assertIn('browser_page(action="snapshot", cursor="', continuation.followup_context)
+        self.assertIn('browser_page(action="snapshot", cursor="', first.followup_context)
         self.assertEqual(joined, text)
         self.assertEqual(len(runner.run_calls), 1)
         self.assertGreater(len(runner.read_calls), 0)
@@ -337,6 +346,14 @@ class BrowserPagePagedTests(unittest.TestCase):
         envelope = first.followup_envelope
         self.assertIsNotNone(envelope)
         self.assertIn("元素摘要：", first.followup_context)
+        self.assertEqual(envelope.continuation["action"], "snapshot")
+        schema = validate_tool_spec_args(BROWSER_PAGE_TOOL_SPEC,
+            {key: value for key, value in envelope.continuation.items() if key != "type"})
+        self.assertTrue(schema.ok, schema.errors)
+        continued = handler.execute(call=handler.normalize_call(envelope.continuation), context=_context())
+        self.assertIn("元素摘要：", continued.followup_context)
+        self.assertEqual(len(runner.run_calls), 1)
+        self.assertEqual(len(runner.read_calls), 1)
 
     def test_short_snapshot_is_complete_without_cursor(self) -> None:
         runner = FakePagedRunner("短页面")

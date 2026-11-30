@@ -4,23 +4,27 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.store import MemoryStore
-from companion_v01.vision_observation_router import VisionObservationRouter
-from companion_v01.vision_service import VisionTarget
-
-
-class FakeGiftService:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    def apply_image_observation_metadata(self, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(dict(kwargs))
-        return {"ok": True}
+from companion_v01.engine_services.vision import VisionObservationRouter
+from companion_v01.vision.contracts import VisionTarget
 
 
 class VisionObservationRouterTests(unittest.TestCase):
+    def test_non_material_observation_does_not_mutate_domain_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = MemoryStore(Path(temp_dir))
+            router = VisionObservationRouter(store=store)
+            with patch.object(store, "_connect", side_effect=AssertionError("unexpected domain write")):
+                for kind in ("scene", "outfit", "gift", "unknown"):
+                    router.handle(
+                        self._target(observation_type=kind, target_id="old-image",
+                                     owner_profile_user_id="owner", owner_session_id="desktop"),
+                        {"status": "ready", "observation": {"summary": "旧观察"}},
+                    )
+
     def test_attachment_image_ready_updates_inbox(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = MemoryStore(Path(temp_dir))
@@ -34,7 +38,7 @@ class VisionObservationRouterTests(unittest.TestCase):
                 detail={"qq_sender_label": "休比"},
                 timestamp=100,
             )
-            router = VisionObservationRouter(store=store, gift_service=FakeGiftService())
+            router = VisionObservationRouter(store=store)
             router.handle(
                 self._target(
                     observation_type="attachment_image",
@@ -75,7 +79,7 @@ class VisionObservationRouterTests(unittest.TestCase):
                 origin_name="pic.png",
                 timestamp=100,
             )
-            router = VisionObservationRouter(store=store, gift_service=FakeGiftService())
+            router = VisionObservationRouter(store=store)
             router.handle(
                 self._target(
                     observation_type="attachment_image",
@@ -94,28 +98,6 @@ class VisionObservationRouterTests(unittest.TestCase):
             assert updated is not None
             self.assertEqual(updated["status"], "failed")
             self.assertIn("bad image", updated["error_message"])
-
-    def test_gift_ready_delegates_to_gift_service(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            store = MemoryStore(Path(temp_dir))
-            gift_service = FakeGiftService()
-            router = VisionObservationRouter(store=store, gift_service=gift_service)
-            router.handle(
-                self._target(
-                    observation_type="gift",
-                    target_id="gift_001",
-                    owner_profile_user_id="user",
-                    owner_session_id="session",
-                ),
-                {
-                    "status": "ready",
-                    "observation": {"summary": "一张温暖的照片。"},
-                },
-            )
-
-            self.assertEqual(len(gift_service.calls), 1)
-            self.assertEqual(gift_service.calls[0]["profile_user_id"], "user")
-            self.assertEqual(gift_service.calls[0]["asset_id"], "gift_001")
 
     def _target(
         self,

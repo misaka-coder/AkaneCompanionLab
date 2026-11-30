@@ -1,5 +1,6 @@
 """Versioned, model-facing desktop contract. No device state lives in the schema."""
 from capcore import CapabilityToolSpec
+from .result_contract import COMPUTER_USE_OUTPUT_SCHEMA
 from .workflow_contract import STEP, steps_error
 from .validation import schema_error, shape_error, shape_description, text_error, error, TEXT_DESCRIPTION
 
@@ -98,7 +99,7 @@ TARGET_DESCRIPTION = "click/scroll 目标必须且只能是 " + " 或 ".join(
     "+".join(sorted(fields)) for fields in TARGET_SHAPES
 ) + "；不得混用。"
 MOVE_DESCRIPTION = "manage_window 的 desktop_x/desktop_y 仅在 window_action=move 时同时必填，其余动作不传。"
-INPUT_SCHEMA["properties"]["action"]["description"] = "按动作使用字段；所有动作均允许 mode。\n" + "\n".join(
+INPUT_SCHEMA["properties"]["action"]["description"] = "按动作使用字段；除 read_element 外均允许 mode。\n" + "\n".join(
     f"{action}: {shape_description(required - {'action'}, allowed - {'action', 'mode'})}"
     for action, (required, allowed) in ACTION_FIELDS.items()
 ) + "\n" + TARGET_DESCRIPTION + "\n" + MOVE_DESCRIPTION
@@ -173,13 +174,10 @@ action_state=executed 只表示输入发出，截图失败不抹掉它；unknown
 
 COMPUTER_USE_TOOL_SPEC = CapabilityToolSpec(
     capability_id="computer_use", display_name="Observe and control a desktop window",
-    description="观察和操作主人绑定电脑的窗口。支持截图连续动作、窗口恢复/整理、有预期条件的流程、进度恢复和停止；先枚举并选择真实窗口。",
+    description="观察和操作主人绑定电脑上的真实桌面 GUI 窗口。支持窗口枚举与整理、截图/UIA 观察、视觉连续动作、带预期条件的步骤流及恢复/停止；先枚举并选择真实窗口（常规网页 DOM 操作优先用 browser_page，详细流程见随附 pc-use 手册）。",
     input_schema=INPUT_SCHEMA,
-    spec_version="1.4.0", schema_version=5,
-    output_schema={"type": "object", "properties": {
-        "ok": {"type": "boolean"}, "action_state": {"type": "string"},
-        "observation_state": {"type": "string"}, "reason": {"type": "string"},
-    }, "required": ["ok", "action_state", "observation_state"], "additionalProperties": True},
+    spec_version="1.5.0", schema_version=6,
+    output_schema=COMPUTER_USE_OUTPUT_SCHEMA,
     risk="medium", confirm="never", effects=("read_desktop_window", "control_desktop_window"),
     visible_in=("desktop", "qq"), idempotency="effectful", max_result_bytes=12 * 1024 * 1024,
 )

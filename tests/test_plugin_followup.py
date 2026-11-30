@@ -11,14 +11,14 @@ from types import SimpleNamespace
 
 from capcore import InvocationContext
 from akane_plugin import Plugin, Result, ToolCallError, Tools, ToolContext
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider, ScopedPluginCapabilityPort
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_codec import capability_result_from_wire, capability_result_to_wire
-from companion_v01.plugin_resources import ResourceInvocation, current_resource_invocation
-from companion_v01.plugin_result_projection import project_capability_result
-from companion_v01.tool_continuation import can_finish_tool_batch
-from companion_v01.tool_handlers.core import ToolExecutionContext, TaskExecutionScope
-from companion_v01.tool_invocation import NATIVE_TOOL_CALLS_FIELD
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider, ScopedPluginCapabilityPort
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.process.codec import capability_result_from_wire, capability_result_to_wire
+from companion_v01.plugins.host_services.resources import ResourceInvocation, current_resource_invocation
+from companion_v01.plugins.results.projection import project_capability_result
+from companion_v01.tools.results.continuation import can_finish_tool_batch
+from companion_v01.tools.contracts import ToolExecutionContext, TaskExecutionScope
+from companion_v01.tools.protocol.invocation import NATIVE_TOOL_CALLS_FIELD
 from tests import test_plugin_sdk as _sdk
 from tests.test_turn_mainline_contract import _Harness, _tool_round_output, _speech_output
 from tests import test_plugin_turn_requests as turn_helpers
@@ -31,7 +31,7 @@ class IndependentTurnFollowupTests(unittest.IsolatedAsyncioTestCase):
     settled = turn_helpers.TurnRequestTests.settled
 
     async def test_none_result_keeps_explicit_request_and_queued_silence_has_no_frame(self):
-        from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+        from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 
         plugin = turn_helpers.board_plugin()
         requests = []
@@ -70,14 +70,14 @@ class PluginFollowupTests(unittest.IsolatedAsyncioTestCase):
         import json
         import subprocess
         from akane_plugin import CapabilityIOSlot, ManagedArtifactDraft, ManagedArtifactPayload, MANAGED_ARTIFACT_WRITE_PERMISSION
-        from companion_v01.plugin_host import PluginHost
-        from companion_v01.instance_profile import PluginSelection
-        from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-        from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-        from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+        from companion_v01.plugins.host.runtime import PluginHost
+        from companion_v01.instances.profiles import PluginSelection
+        from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+        from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+        from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
         from companion_v01.routes.think import _desktop_tool_completion_frame
-        from tests.test_plugin_host import FakeEntryPoint
-        from tests.test_plugin_resources import services
+        from tests.support.plugin_host import FakeEntryPoint
+        from tests.support.plugin_resources import services
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -251,7 +251,7 @@ class PluginFollowupTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(process.start)
                 result = await process.invoke("example.followup.check", {}, context=InvocationContext("owner", "session"))
                 self.assertEqual((result.value, result.followup), ({"changed": False}, "none"))
-                from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
+                from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
                 adapter = SimpleNamespace(invoke=lambda capability_id, arguments, context: process.invoke(capability_id, arguments, context=context))
                 handler = PluginCapabilityToolHandler(capability_id="example.followup.check", adapter=adapter,
                     descriptor=process.capability_descriptors["example.followup.check"], config_base_dir=root)

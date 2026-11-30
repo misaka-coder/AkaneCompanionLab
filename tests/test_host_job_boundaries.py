@@ -9,7 +9,8 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
 
 
 class HostJobBoundaryTests(unittest.TestCase):
@@ -239,8 +240,8 @@ class HostJobBoundaryTests(unittest.TestCase):
     def test_connection_setup_failure_closes_the_opened_database_handle(self):
         connection = Mock()
         connection.execute.side_effect = sqlite3.OperationalError("setup_failed")
-        # The compatibility entry keeps the same sqlite3 module object.
-        with patch("companion_v01.host_jobs.sqlite3.connect", return_value=connection):
+        # Inject failure at the actual Store connection owner.
+        with patch("companion_v01.jobs.store.service.sqlite3.connect", return_value=connection):
             with self.assertRaises(sqlite3.OperationalError):
                 with self.store._connect():
                     self.fail("setup failure must not expose a usable connection")

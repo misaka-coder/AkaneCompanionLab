@@ -10,11 +10,12 @@ from unittest.mock import Mock
 
 from capcore import InvocationContext
 
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +76,7 @@ class PluginInstallationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             bridge = PluginCapabilityToolBridge(runtime, config_base_dir=root)
             context = InvocationContext("owner", "session", "qq_text")
             plugin_source = (package / "__init__.py").read_text(encoding="utf-8")
-            async def install(version):
+            async def install(version, expected="active"):
                 (source / "pyproject.toml").write_text(manifest.replace("VERSION", version), encoding="utf-8")
                 (package / "__init__.py").write_text(plugin_source.replace("PLUGIN_VERSION", version), encoding="utf-8")
                 (package / "version.py").write_text(f"VERSION = {version!r}\n", encoding="utf-8")
@@ -83,20 +84,20 @@ class PluginInstallationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(staged["ok"], staged)
                 result = await asyncio.wait_for(service.install_stage(stage_id=staged["stage_id"],
                     approved_permissions=staged["permissions"]), 10)
-                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["status"], expected, result)
+                return result
             await runtime.start()
             pending = None
             try:
-                # This is the same scope as a model installing its first plugin.
-                with bridge.turn_scope():
-                    await install("0.1.0")
-                    old_site = artifacts.resolve_generation_source("example.freeze-install").site_dir
-                    handler = bridge.build_tool_handlers()["example.freeze-install.read"]
-                    await install("0.2.0")
-                    self.assertEqual(runtime.status_snapshot()["cleanup_status"], "draining")
-                    self.assertTrue((old_site / "freeze_install" / "version.py").exists())
-                    value = await handler.adapter.invoke(handler.tool_type, {}, context)
-                    self.assertEqual(value.value, "0.1.0", value)
+                # Captured handlers no longer pin installation files between calls.
+                await install("0.1.0")
+                old_site = artifacts.resolve_generation_source("example.freeze-install").site_dir
+                handler = bridge.build_tool_handlers()["example.freeze-install.read"]
+                await install("0.2.0")
+                self.assertEqual(runtime.status_snapshot()["cleanup_status"], "completed")
+                self.assertFalse(old_site.exists())
+                value = await handler.adapter.invoke(handler.tool_type, {}, context)
+                self.assertEqual(value.value, "0.2.0", value)
                 await asyncio.wait_for(runtime._active.drain_retired(), 5)
                 service.reconcile_runtime(runtime.status_snapshot())
                 self.assertFalse(old_site.exists())
@@ -106,6 +107,16 @@ class PluginInstallationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     while not (root / "entered").exists():
                         self.assertFalse(pending.done(), pending.result() if pending.done() else "")
                         await asyncio.sleep(0.01)
+                before = selections.load()
+                busy = await install("0.3.0", expected="busy")
+                self.assertFalse(busy["ok"])
+                self.assertFalse(busy["published"])
+                self.assertTrue(busy["stage_consumed"])
+                self.assertEqual(busy["retry_action"], "stage_again_then_install")
+                self.assertEqual(selections.load(), before)
+                self.assertEqual(artifacts.resolve_generation_source("example.freeze-install").site_dir, current_site)
+                still_old = await runtime.invoke("example.freeze-install.read", {}, context=context)
+                self.assertEqual(still_old.value, "0.2.0")
                 removed = await asyncio.wait_for(service.uninstall(plugin_id="example.freeze-install"), 5)
                 self.assertTrue(removed["ok"], removed)
                 self.assertEqual(removed["status"], "removed_cleanup_pending")

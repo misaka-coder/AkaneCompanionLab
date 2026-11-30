@@ -1,5 +1,7 @@
 # Petdesk Startup Gate M46
 
+历史阶段记录（2026-07-08，M46）；2026-11-08第107组全文核验，因真实测试直接读取本路径而原位完整留存，不作为现行启动总契约。此稿只有实施说明与Validation Plan，不把预期命令算作当时已运行。M47后来分出无turn的startup-only，M48才改普通启动默认预检；资源GET链不证明真实首帧渲染或人工看见。当前owner见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)，历程见[同组入口](archive/README.md#petdesk-启动门禁与release-阶段记录)；旧命令不是本轮执行授权。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

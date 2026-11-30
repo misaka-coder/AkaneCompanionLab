@@ -14,8 +14,9 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.tool_runtime import SendFileToolHandler, ToolExecutionContext
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.tools.handlers.generated_media import SendFileToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 from tests.test_document_writer_plugin import DocumentHarness
 
 
@@ -66,8 +67,8 @@ class SdkCompositionTests(unittest.IsolatedAsyncioTestCase):
                 handler = harness.handlers()["example.report.create"]
                 self.assertNotIn("ctx", handler.tool_spec().input_schema["properties"])
                 self.assertNotIn("send_to_user", harness.handlers()["example.catalog.fetch"].tool_spec().input_schema["properties"])
-                from companion_v01.plugin_tool_bridge import project_model_result
-                with patch("companion_v01.plugin_tool_bridge.project_model_result", wraps=project_model_result) as projection:
+                from companion_v01.tools.handlers.plugins import project_model_result
+                with patch('companion_v01.tools.handlers.plugins.project_model_result', wraps=project_model_result) as projection:
                     result = await asyncio.to_thread(handler.execute,
                         call=handler.normalize_call({"type": "example.report.create", "arguments": {"url": url + "/catalog"}}),
                         context=ToolExecutionContext("owner", "session", 1, {}, client_mode="desktop_pet"))

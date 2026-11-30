@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.memcore_integration.runtime import MemcoreManager
 
 
 class _FakeLLM:
@@ -227,7 +227,7 @@ class RecordToolBatchOversizedAnchorTests(unittest.TestCase):
                 manager.close()
 
     def test_task_event_text_keeps_operation_paths_and_redacts_secrets(self) -> None:
-        from companion_v01.memcore_integration.manager import MemcoreManager
+        from companion_v01.memcore_integration.runtime import MemcoreManager
 
         text = MemcoreManager._safe_task_event_text(
             "处理 C:\\Users\\TestUser\\Desktop\\a.txt，api_key=supersecret123，token=xyz",

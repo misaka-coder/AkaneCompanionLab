@@ -1,5 +1,7 @@
 # Productization Release Gate V1
 
+发布规则参考与2026-06-16阶段快照；2026-11-08第109组独立全文核验，因公开审计脚本要求本路径存在而原位保全文。下文Current Status/Ready、P0、AstrBot观察及Immediate Decision均保当时语境，不是当前候选发布认证、全面缺陷清单或新的发布禁令/授权；通用“配置、诊断、失败、依赖、验收后才宣传”的门槛继续可用，实际推广仍需当前制品证据。当前[Next](../desktop_pet_next/README.md)为唯一桌宠主线，旧Web客户端已退役；[MCP](../companion_v01/mcp/README.md)、[TTS](../companion_v01/voice/README.md)、[QQ](../companion_v01/channels/qq/README.md)、[音乐](../companion_v01/music/README.md)各有真实管理/执行链，不能沿旧状态表断言仍未实现或已经Ready。`audit_public_release.ps1`只要求本文件存在，并不逐项认证本表；[public_export测试](../tests/test_public_export.py)在临时合成仓库替换audit为空，只证有限选择/排除，不证明真实候选通过审计、合法再分发资源、真机或生产端到端。代码许可也不自动覆盖角色、模型与美术资源许可。
+
 Updated: 2026-06-16
 
 This document is the product gate before AkaneCompanionLab is published as a

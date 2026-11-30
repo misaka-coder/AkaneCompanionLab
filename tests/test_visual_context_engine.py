@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.resource_manifest import ResourceManifest
-from companion_v01.visual_context_engine import build_current_visual_context
+from charpack_core.resource_manifest import ResourceManifest
+from companion_v01.prompts.context.visual import build_current_visual_context
 
 
 class CurrentVisualContextTests(unittest.TestCase):
@@ -44,11 +44,9 @@ class CurrentVisualContextTests(unittest.TestCase):
     def render(self, visual, **kwargs):
         return build_current_visual_context(
             self.engine,
-            profile_user_id="user",
             session_id="session",
             current_visual_payload=visual,
             visual_payload=visual,
-            runtime_projection={"extra_character_outfits": []},
             **kwargs,
         )
 

@@ -17,9 +17,9 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 The exporter:
 
-- copies the selected commit when `-SourceRef` is supplied; uncommitted changes
-  and untracked files stay local
-- without `-SourceRef`, copies tracked files from the working tree only
+- exports only the selected commit (default `HEAD`); staged, unstaged and
+  untracked working files never enter the snapshot. Record the resolved commit
+  printed on success in the private release log.
 - does not copy `.git` history
 - excludes `.env`, databases, logs, caches, local research, and build output
 - excludes audio, Live2D runtime/sample files, and unverified media
@@ -29,6 +29,16 @@ The exporter:
 - normalizes private absolute Markdown links in the exported copy
 - runs the public-release audit
 - optionally initializes an empty `main` Git repository without committing
+
+`scripts/public_release_policy.ps1` is shared by copying and inspection. Unknown
+root files, internal plans, research/evaluation trees, operational probes and
+personal launchers are not release material. A tracked file is not automatically
+public. Only the named starter portraits and two licensed living-room scenes
+carry original raster art. The character-specific mesh experiment opens a notice
+instead of loading its private source or imagery; the workbench wallpaper and
+shop raster fallbacks are generated neutral images. See `ASSETS_LICENSE.md`.
+Audit the pristine candidate **before** building in a separate copy. Do not
+publish an output directory left behind by a failed export or audit.
 
 It never deletes or rewrites the private development repository.
 
@@ -60,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 python -m unittest discover tests
 npm --prefix desktop_pet_next ci
-npm --prefix desktop_pet_next run verify:control-center
+npm --prefix desktop_pet_next run verify:workbench
 cargo check --manifest-path desktop_pet_next/src-tauri/Cargo.toml
 git diff --check
 ```

@@ -3,9 +3,9 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 from typing import Any
-from ...host_workflow_jobs import HostWorkflowJobRuntime
-from ...local_capability_config import validate_workflow_runtime_binding
-from ...local_workflow_execution import WorkflowExecutionAsset, normalize_workflow_asset
+from companion_v01.jobs.workflows.runtime import HostWorkflowJobRuntime
+from companion_v01.capabilities.configuration.workflows import validate_workflow_runtime_binding
+from capcore_adapter_comfyui.execution import WorkflowExecutionAsset, normalize_workflow_asset
 from .definitions import WORKFLOW_JOB_ID_RE
 from .context import CapabilityRouteContext
 

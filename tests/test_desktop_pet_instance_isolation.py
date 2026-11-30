@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from tests.desktop_pet_source import read_workshop_source, read_control_center_bridge_source
+from tests.desktop_pet_source import read_workshop_source, read_workbench_transport_source
 from tests.tauri_source import read_tauri_source
 
 
@@ -48,7 +48,7 @@ class DesktopPetInstanceIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("instance storage smoke: ok", result.stdout)
 
-    def test_launcher_decision_rejects_another_instance_and_reuses_matching_default(self) -> None:
+    def test_launcher_restarts_matching_default_and_rejects_another_instance(self) -> None:
         powershell = shutil.which("powershell") or shutil.which("pwsh")
         if not powershell:
             self.skipTest("PowerShell is unavailable")
@@ -59,11 +59,17 @@ class DesktopPetInstanceIsolationTests(unittest.TestCase):
             "$other = Get-AkaneBackendPortDecision -PortInUse $true -Health $health "
             "-ExpectedInstanceId 'instance-a' -ReuseBackend $true -ManagedProcess $true; "
             "$matchingHealth = [pscustomobject]@{ status='ok'; instance_id='instance-a'; root_binding='valid' }; "
-            "$reuse = Get-AkaneBackendPortDecision -PortInUse $true -Health $matchingHealth "
+            "$default = Get-AkaneBackendPortDecision -PortInUse $true -Health $matchingHealth "
             "-ExpectedInstanceId 'instance-a' -ReuseBackend $false -ManagedProcess $true; "
+            "$reuse = Get-AkaneBackendPortDecision -PortInUse $true -Health $matchingHealth "
+            "-ExpectedInstanceId 'instance-a' -ReuseBackend $true -ManagedProcess $true; "
             "$stop = Get-AkaneBackendPortDecision -PortInUse $true -Health $matchingHealth "
-            "-ExpectedInstanceId 'instance-a' -ReuseBackend $false -ManagedProcess $true -RestartBackend $true; "
-            "@{ other=$other; reuse=$reuse; stop=$stop } | ConvertTo-Json -Compress"
+            "-ExpectedInstanceId 'instance-a' -ReuseBackend $true -ManagedProcess $true -RestartBackend $true; "
+            "$unknown = Get-AkaneBackendPortDecision -PortInUse $true -Health $matchingHealth "
+            "-ExpectedInstanceId 'instance-a' -ReuseBackend $false -ManagedProcess $false; "
+            "$start = Get-AkaneBackendPortDecision -PortInUse $false -Health $null "
+            "-ExpectedInstanceId 'instance-a' -ReuseBackend $false -ManagedProcess $false; "
+            "@{ other=$other; default=$default; reuse=$reuse; stop=$stop; unknown=$unknown; start=$start } | ConvertTo-Json -Compress"
         )
         result = subprocess.run(
             [powershell, "-NoProfile", "-Command", command],
@@ -75,7 +81,7 @@ class DesktopPetInstanceIsolationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         payload = json.loads(result.stdout.strip().splitlines()[-1])
-        self.assertEqual(payload, {"other": "reject", "reuse": "reuse", "stop": "stop"})
+        self.assertEqual(payload, {"other": "reject", "default": "stop", "reuse": "reuse", "stop": "stop", "unknown": "reject", "start": "start"})
 
     def test_named_data_root_never_copies_local_default_legacy_state(self) -> None:
         powershell = shutil.which("powershell") or shutil.which("pwsh")
@@ -133,7 +139,7 @@ class DesktopPetInstanceIsolationTests(unittest.TestCase):
 
     def test_tauri_mutable_artifacts_and_admin_secret_stay_instance_bound(self) -> None:
         tauri_source = read_tauri_source()
-        control_center_source = read_control_center_bridge_source()
+        workbench_source = read_workbench_transport_source()
         workshop_source = read_workshop_source()
 
         self.assertNotIn("app_cache_dir()", tauri_source)
@@ -144,11 +150,11 @@ class DesktopPetInstanceIsolationTests(unittest.TestCase):
         self.assertIn('desktop_runtime_cache_dir("export_staging")', tauri_source)
         self.assertIn('const ADMIN_TOKEN_ENV: &str = "AKANE_ADMIN_TOKEN"', tauri_source)
         self.assertIn("backend_admin_request", tauri_source)
-        self.assertIn('invoke("backend_admin_request"', control_center_source)
+        self.assertIn('invoke<AdminResponse>("backend_admin_request"', workbench_source)
         self.assertIn('invoke("backend_admin_request"', workshop_source)
-        self.assertNotIn("AKANE_ADMIN_TOKEN", control_center_source)
+        self.assertNotIn("AKANE_ADMIN_TOKEN", workbench_source)
         self.assertNotIn("AKANE_ADMIN_TOKEN", workshop_source)
-        self.assertNotIn("adminToken", control_center_source)
+        self.assertNotIn("adminToken", workbench_source)
         self.assertNotIn("adminToken", workshop_source)
 
     def test_launch_chain_exposes_and_forwards_instance_parameters(self) -> None:

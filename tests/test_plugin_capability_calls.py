@@ -11,21 +11,26 @@ import unittest
 from unittest.mock import AsyncMock, Mock
 
 from capcore import InvocationContext
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider, ScopedPluginCapabilityPort
-from companion_v01.plugin_generation import PluginGenerationProcess, PluginGenerationError
-from companion_v01.plugin_generation_callbacks import GenerationHostCallbackRouter
-from companion_v01.plugin_generation_protocol import PLUGIN_GENERATION_PROTOCOL
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_resources import (
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.host_services.capabilities import (
+    EnginePluginCapabilityProvider,
+    ScopedPluginCapabilityPort,
+)
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.process.contracts import PluginGenerationError
+from companion_v01.plugins.callbacks.router import GenerationHostCallbackRouter
+from companion_v01.plugins.process.protocol import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.host_services.resources import (
     GeneratedFileResourceProvider,
     ResourceInvocation,
     current_resource_invocation,
 )
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_resources import services, add_attachment
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_resources import services, add_attachment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +47,7 @@ def write_composition_plugin(root, plugin_id, *, permission=True, confirm="never
         import asyncio
         from pathlib import Path
         from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus
-        from companion_v01.plugin_api import PluginManifest, ManagedArtifactPayload, ManagedArtifactDraft
+        from akane_plugin import PluginManifest, ManagedArtifactPayload, ManagedArtifactDraft
         PLUGIN_ID = PLUGIN_ID_VALUE
         class Adapter:
             provider_id = "provider." + PLUGIN_ID
@@ -142,8 +147,11 @@ class CapabilityPortTests(unittest.IsolatedAsyncioTestCase):
         backend.invoke.assert_not_called()
         engine = SimpleNamespace(_resolve_tool_handlers=Mock(side_effect=AssertionError("must not dispatch")))
         provider = EnginePluginCapabilityProvider(engine)
-        from companion_v01.execution_resource_policy import ExecutionResourcePolicy, ExecutionResourceBudget
-        from companion_v01.capability_registry import ExecutorBroker
+        from companion_v01.execution.policies.limits import (
+            ExecutionResourcePolicy,
+            ExecutionResourceBudget,
+        )
+        from companion_v01.execution.broker.service import ExecutorBroker
         policy = ExecutionResourcePolicy.from_config({"max_input_bytes": 16384, "max_dependency_depth": 4, "max_dependency_calls": 32})
         engine.executor_broker = ExecutorBroker(None, resource_policy=policy)
         exhausted = ExecutionResourceBudget(policy)
@@ -216,6 +224,8 @@ class IsolatedCompositionTests(unittest.IsolatedAsyncioTestCase):
         self.active = ActivePluginGeneration()
         self.addAsyncCleanup(self.active.stop)
         self.engine = EngineFacade(PluginCapabilityToolBridge(self.active, config_base_dir=root))
+        from companion_v01.execution.broker.service import ExecutorBroker
+        self.engine.executor_broker = ExecutorBroker(None)
         self.engine.store = self.store
         self.engine.capability_config_base_dir = root
         self.provider = EnginePluginCapabilityProvider(self.engine)
@@ -250,8 +260,77 @@ class IsolatedCompositionTests(unittest.IsolatedAsyncioTestCase):
             context=InvocationContext("owner", "session", "qq_text"),
         )
 
+    def program_caller(self):
+        from companion_v01.plugins.host_services.program import ProgramCapabilityCaller
+        from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+        return ProgramCapabilityCaller(
+            resolve_handlers=lambda **_: PluginCapabilityToolBridge(
+                self.active, config_base_dir=self.root).build_tool_handlers(),
+            resolve_selection=lambda **_: None,
+            broker=self.engine.executor_broker,
+        )
+
+    def program_context(self, **kwargs):
+        from companion_v01.tools.contracts import ToolExecutionContext
+        return ToolExecutionContext("owner", "session", None, {}, client_mode="qq_text",
+            result_consumer="program", **kwargs)
+
+    async def test_program_port_real_worker_artifact_scope_and_revocation(self):
+        from dataclasses import replace
+        peer = await self.create(B)
+        await self.publish((peer,))
+        caller = self.program_caller()
+        result = await asyncio.to_thread(caller.call, B + ".run", {"target": self.target},
+            context=self.program_context())
+        self.assertEqual(result.status, "succeeded", result)
+        canonical = result.result.capability_result
+        self.assertFalse(canonical.is_error, canonical)
+        ref, = canonical.content["managed_artifacts"]
+        output = self.files.resolve_input_resource(profile_user_id="owner", session_id="session",
+            target=ref["generated_handle"], timestamp=None)
+        self.assertEqual(Path(output["absolute_path"]).read_bytes(), b"original resource|test.compose-b")
+        self.assertEqual(len(self.store.list_generated_files(profile_user_id="owner", session_id="session", limit=10)), 1)
+        denied = await asyncio.to_thread(caller.call, B + ".run", {"target": self.target},
+            context=replace(self.program_context(), profile_user_id="other"))
+        self.assertEqual(denied.result.capability_result.reason, "resource_not_found")
+        await self.publish(())
+        self.assertFalse(caller.available(B + ".run", context=self.program_context()))
+        withdrawn = await asyncio.to_thread(caller.call, B + ".run", {"target": self.target},
+            context=self.program_context())
+        self.assertEqual(withdrawn.reason, "program_capability_unavailable")
+        self.assertFalse(list((self.root / "copies").glob("*")))
+
+    async def test_program_port_real_worker_approval_does_not_dispatch(self):
+        peer = await self.create(B, confirm="always")
+        await self.publish((peer,))
+        result = await asyncio.to_thread(self.program_caller().call, B + ".run", {"target": self.target},
+            context=self.program_context())
+        self.assertEqual(result.result.capability_result.status, "approval_required")
+        self.assertEqual(self.store.list_generated_files(profile_user_id="owner", session_id="session", limit=10), [])
+        self.assertFalse(list((self.root / "copies").glob("*")))
+
+    async def test_program_port_real_worker_cancel_drains_without_late_artifact(self):
+        from threading import Event
+        peer = await self.create(B)
+        await self.publish((peer,))
+        stopped = Event()
+        ready = self.root / "program-peer-ready"
+        pending = asyncio.create_task(asyncio.to_thread(self.program_caller().call, B + ".run",
+            {"target": self.target, "outcome": "cancel", "ready_path": str(ready)},
+            context=self.program_context(cancel_requested=stopped.is_set)))
+        for _ in range(1000):
+            if ready.exists() or pending.done():
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(ready.exists())
+        stopped.set()
+        result = await asyncio.wait_for(pending, 5)
+        self.assertEqual(result.result.capability_result.status, "cancelled", result)
+        self.assertEqual(self.store.list_generated_files(profile_user_id="owner", session_id="session", limit=10), [])
+        self.assertFalse(list((self.root / "copies").glob("*")))
+
     async def test_complete_result_forwarding_registers_once_and_rejects_tampering_and_replay(self):
-        from companion_v01.plugin_result_delivery import plugin_artifact_events
+        from companion_v01.plugins.results.artifact_events import plugin_artifact_events
 
         a, b = await self.create(A), await self.create(B)
         await self.publish((a, b))

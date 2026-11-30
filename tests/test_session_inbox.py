@@ -7,8 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.durable_session_queue import DurableSessionWorkQueue, RetryableSessionWorkError
-from companion_v01.session_inbox import SessionInboxStore
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.queues.contracts import RetryableSessionWorkError
+from companion_v01.conversation.inbox.service import SessionInboxStore
 from companion_v01.store import MemoryStore
 
 
@@ -27,6 +28,40 @@ class SessionInboxStoreTests(unittest.TestCase):
             with store._connect() as connection:
                 self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
                 self.assertEqual(connection.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+
+    def test_status_maintenance_uses_index_on_fresh_and_upgraded_inbox(self) -> None:
+        queries = (
+            "UPDATE session_inbox_items SET status = 'queued' "
+            "WHERE status = 'claimed' AND lease_until <= 100",
+            "SELECT item_id, payload_json FROM session_inbox_items "
+            "WHERE status = 'queued' AND source = 'qq' AND kind = 'turn' AND created_at <= 100",
+            "SELECT session_key, MIN(sequence) FROM session_inbox_items "
+            "WHERE status = 'queued' GROUP BY session_key ORDER BY MIN(sequence)",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "inbox.db"
+            store = SessionInboxStore(database_path)
+            first = self._enqueue(store, source_event_id="committed-history")
+            claim = store.claim_next("profile\0session", worker_id="worker")
+            store.commit(first["item_id"], claim_token=claim["claim_token"])
+            pending = self._enqueue(store, source_event_id="pending")
+
+            for upgraded in (False, True):
+                with self.subTest(upgraded=upgraded):
+                    if upgraded:
+                        with store._connect() as connection:
+                            connection.execute("DROP INDEX idx_session_inbox_status_lease")
+                        store = SessionInboxStore(database_path)
+                    with store._connect() as connection:
+                        for query in queries:
+                            plan = " ".join(
+                                str(row["detail"])
+                                for row in connection.execute("EXPLAIN QUERY PLAN " + query)
+                            )
+                            self.assertIn("SEARCH session_inbox_items", plan)
+                            self.assertNotIn("SCAN session_inbox_items", plan)
+                    self.assertEqual(store.get(first["item_id"]).status, "committed")
+                    self.assertEqual(store.get(pending["item_id"]).status, "queued")
 
     def _enqueue(
         self,

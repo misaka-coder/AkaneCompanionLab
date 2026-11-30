@@ -7,18 +7,19 @@ import re
 import time
 import uuid
 from typing import Any, Mapping
-from ..client_protocol import ClientProtocolContext
-from ..plugin_api import (
+from companion_v01.channels.protocol import ClientProtocolContext
+from akane_plugin import (
     AFTER_TOOL_CALL_HOOK,
     BEFORE_TOOL_CALL_HOOK,
     PluginHookEnvelope,
     PluginToolCallSnapshot,
     PluginToolResultSnapshot,
 )
-from ..tool_batch import cancelled_tool_result
-from ..tool_invocation import TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
-from ..tool_runtime import ToolExecutionResult
-from ..turn_coordination import cancellation_requested
+from ..tools.scheduling.batch import cancelled_tool_result
+from ..tools.protocol.invocation import TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
+from ..tools.contracts import ToolExecutionResult
+from ..agent.controls.cancellation import cancellation_requested
+from ..jobs.observations import current_observer, observe
 
 logger = logging.getLogger("akane.engine")
 
@@ -57,14 +58,18 @@ class ToolHooksMixin:
         capability = result.capability_result
         if capability is not None and capability.is_error:
             status = str(capability.status or "")
-            return ("cancelled" if capability.status == "cancelled" else "failed"), str(
+            hook_status = status if status in {"cancelled", "approval_required", "timed_out", "execution_unknown"} else "failed"
+            reason = str(
                 capability.reason or (status if status not in {"ok", "success", "succeeded", "completed"} else "")
                 or "adapter_business_error")
+            return hook_status, reason
         reason = ""
         for event in list(result.stream_events or []):
             if not isinstance(event, dict):
                 continue
             status = str(event.get("status") or "").strip().lower()
+            if event.get("type") == "capability_approval_required" or status == "approval_required":
+                return "approval_required", str(event.get("reason") or "approval_required")
             if event.get("is_error") is True:
                 reason = str(event.get("reason") or status or "adapter_business_error").strip()
                 return ("cancelled" if status == "cancelled" else "failed"), reason
@@ -72,8 +77,8 @@ class ToolHooksMixin:
                           "unavailable_before_dispatch", "execution_unknown", "timed_out"}:
                 reason = str(event.get("reason") or status).strip()
                 return status, reason
-        if "<tool_use_error>" in str(result.followup_context or ""):
-            return "failed", "tool_use_error"
+            if event.get("type") in {"tool_execution_failed", "background_job_rejected"}:
+                return "failed", str(event.get("reason") or status or "tool_execution_failed")
         return "succeeded", ""
 
     def _execute_tool_call_with_hooks(
@@ -104,7 +109,7 @@ class ToolHooksMixin:
             if not hook_trace_id:
                 hook_trace_id = f"tool_{uuid.uuid4().hex[:20]}"
         if observes_before:
-            tool_source = str(call.get(TOOL_SOURCE_FIELD) or "legacy_json").strip() or "legacy_json"
+            tool_source = str(call.get(TOOL_SOURCE_FIELD) or "").strip()
             arguments = {
                 str(key): value
                 for key, value in call.items()
@@ -129,6 +134,16 @@ class ToolHooksMixin:
                 )
             )
         started_at = time.monotonic()
+        observation_id = ""
+        if current_observer() is not None:
+            observation_id = str(call.get(TOOL_INVOCATION_ID_FIELD) or "") or "observation:" + uuid.uuid4().hex
+            arguments = {key: value for key, value in call.items() if key != "type" and not str(key).startswith("_")}
+            arguments_json = self._plugin_hook_arguments_json(arguments)
+            public_arguments = json.loads(arguments_json)
+            target = next((public_arguments[key] for key in ("description", "title", "command", "path", "file_path", "query", "url")
+                           if isinstance(public_arguments.get(key), str) and public_arguments[key]), "")
+            observe("tool_start", {"call_ref": observation_id, "tool_type": tool_type,
+                    "summary": re.sub(r"\s+", " ", target)[:160]}, arguments_json)
         try:
             result = cancelled_tool_result(tool_type) if cancellation_requested() else self._execute_tool_call(
                 profile_user_id=profile_user_id,
@@ -172,6 +187,8 @@ class ToolHooksMixin:
                 ],
                 followup_context="<tool_use_error>工具执行没有返回结果。</tool_use_error>",
             )
+        if observation_id:
+            self._observe_result(result, observation_id, tool_type, started_at)
         if observes_after:
             hook_status, hook_reason = self._tool_hook_result_status(result)
             self._dispatch_plugin_hook(
@@ -196,6 +213,28 @@ class ToolHooksMixin:
                 )
             )
         return result
+
+    def _observe_result(self, result, observation_id, tool_type, started_at):
+        try:
+            hook_status, hook_reason = self._tool_hook_result_status(result)
+            from companion_v01.jobs.results import _artifact_references
+            from companion_v01.plugins.results.projection import sanitize_capability_result
+            capability = result.capability_result
+            output = (json.dumps(sanitize_capability_result(capability).as_dict(), ensure_ascii=False, indent=2)
+                      if capability is not None else str(result.followup_envelope.content if result.followup_envelope
+                                                        else result.followup_context or ""))
+            execution = result.state_updates.get("capability_execution") or {}
+            facts = {key: execution[key] for key in ("job_id", "job_status", "status", "reason", "run_id", "exit_code") if key in execution}
+            observe("tool_result", {"call_ref": observation_id, "tool_type": tool_type,
+                "status": hook_status, "reason": hook_reason,
+                "duration_ms": round((time.monotonic() - started_at) * 1000, 3),
+                "timing": {key: result.execution_timing[key] for key in (
+                    "admission_ms", "business_execution_ms", "foreground_wait_ms") if key in result.execution_timing},
+                "execution": facts, "artifacts": _artifact_references(result),
+                "output_source": "capability_result" if capability is not None else "model_feedback",
+                "continuation": dict(result.followup_envelope.continuation or {}) if result.followup_envelope else None}, output)
+        except Exception:
+            logger.exception("tool observation projection failed")
 
     @staticmethod
     def _plugin_hook_arguments_json(arguments: Mapping[str, Any]) -> str:

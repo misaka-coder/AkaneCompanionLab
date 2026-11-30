@@ -1,4 +1,4 @@
-"""Assemble capability routes while keeping existing helper imports available."""
+"""Assemble capability route groups over the existing instance dependencies."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,70 +6,33 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, Request
 
-from ..capability_approval import CapabilityApprovalStore
-from ..capability_registry import ExecutorBroker
-from ..host_workflow_jobs import HostWorkflowJobRuntime
-from ..music_lyrics import LyricsSearchFunc, OnlineLyricsService
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.capabilities.configuration.common import resolve_provider_config_base_dir
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.jobs.workflows.runtime import HostWorkflowJobRuntime
+from companion_v01.music.lyrics.provider import LyricsSearchFunc, LyricsPluginCaller
+from companion_v01.music.lyrics.service import OnlineLyricsService
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
 
-# Keep the original helper imports available to existing callers of this facade.
 from .capabilities_runtime.approval import register_approval_routes
-from .capabilities_runtime.catalog import _build_skill_catalog_payload, register_catalog_routes
-from .capabilities_runtime.common import (
-    _read_json_object,
-    _safe_bool_query,
-    _safe_positive_int,
-    _maybe_thread,
-    _resolve_identity,
-    _resolve_character_voice_preference,
-    _resolve_identity_with_payload,
-    _resolve_provider_config_base_dir,
-    _observe_request,
-    _log_best_effort,
-)
+from .capabilities_runtime.catalog import register_catalog_routes
 from .capabilities_runtime.context import CapabilityRouteContext
 from .capabilities_runtime.definitions import (
     LogEvent,
     ProviderHealthChecker,
     ProviderTtsTestRunner,
     McpToolDiscoverer,
-    WORKFLOW_JOB_ID_RE,
-    GPT_SOVITS_PROVIDER_ID,
-    PROVIDER_TTS_TEST_DEFAULT_TEXT,
-    PROVIDER_TTS_TEST_TEXT_MAX_CHARS,
-    PROVIDER_TTS_TEST_AUDIO_MAX_BYTES,
 )
-from .capabilities_runtime.mcp import _discover_mcp_server_tools, register_mcp_routes
+from .capabilities_runtime.mcp import register_mcp_routes
 from .capabilities_runtime.music import register_music_routes
 from .capabilities_runtime.providers import register_providers_routes
-from .capabilities_runtime.tts_probe import _run_provider_tts_test
-from .capabilities_runtime.voice_payloads import (
-    _resolve_provider_tts_test_endpoint,
-    _safe_provider_tts_test_text,
-    _provider_tts_test_profile_payload,
-    _provider_tts_test_profile_checks,
-    _safe_provider_tts_profile_id,
-    _safe_optional_bool,
-    _safe_optional_int,
-    _safe_optional_float,
-    _safe_provider_prompt_text,
-    _safe_provider_private_path,
-    _coerce_provider_tts_test_audio,
-)
-from .capabilities_runtime.workflow_support import (
-    _with_bound_workflow_runner,
-    _extract_workflow_input_assets,
-    _mark_workflows_execution_ready,
-    _payload_workflow_entries,
-    _summarize_payload_entries,
-    _increment_summary_count,
-    _safe_workflow_job_id,
-)
 from .capabilities_runtime.workflows import register_workflows_routes
 
 
 _ROUTE_ORDER = {name: index for index, name in enumerate((
     "read_tool_exposure",
     "write_tool_exposure",
+    "read_capability_skills",
     "read_capabilities",
     "read_capability_approval_policy",
     "write_capability_approval_policy",
@@ -143,7 +106,7 @@ def build_capabilities_router(
             setattr(engine, "approval_store", approval_store)
         except Exception:
             pass
-    provider_config_base_dir = _resolve_provider_config_base_dir(
+    provider_config_base_dir = resolve_provider_config_base_dir(
         capability_config_base_dir=capability_config_base_dir,
         config_module=config_module,
     )
@@ -151,6 +114,10 @@ def build_capabilities_router(
         base_dir=provider_config_base_dir,
         config_module=config_module,
         search_func=lyrics_searcher,
+        provider=LyricsPluginCaller(
+            list_services=getattr(getattr(engine, "plugin_capability_source", None), "list_services", None),
+            call_service=EnginePluginCapabilityProvider(engine).call_service,
+        ),
     )
     context = CapabilityRouteContext(
         engine=engine,

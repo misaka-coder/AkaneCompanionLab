@@ -1,4 +1,4 @@
-"""JSON serialization helpers extracted from store/core.py."""
+"""Shared JSON parsing and string-list normalization for Store records."""
 
 from __future__ import annotations
 
@@ -27,3 +27,21 @@ def safe_json_loads(raw: Any, *, fallback: Any) -> Any:
         return json.loads(str(raw))
     except (TypeError, ValueError, json.JSONDecodeError):
         return fallback
+
+
+def normalize_string_list(values: Any) -> list[str]:
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes)):
+        raw_values = [values]
+    elif isinstance(values, (list, tuple, set)):
+        raw_values = list(values)
+    else:
+        return []
+
+    normalized: list[str] = []
+    for value in raw_values:
+        item = str(value or "").strip()
+        if item and item not in normalized:
+            normalized.append(item)
+    return normalized

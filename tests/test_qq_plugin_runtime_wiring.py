@@ -13,10 +13,11 @@ from fastapi import FastAPI
 
 from akane_plugin import Plugin, PluginInvocationContext, ToolContext
 from companion_v01.channels.qq import assembly as qq_assembly
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
+from companion_v01.configuration.models.service import ModelServiceConfiguration
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
 from companion_v01.routes import qq as qq_routes
-from companion_v01.session_inbox import SessionInboxStore
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 from tests import test_minecraft_plugin as minecraft
 from tests import test_plugin_agent_events as fixtures
 from tests import test_plugin_events_v2 as event_fixtures
@@ -43,12 +44,16 @@ class QQRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
                      qq_gateway=captured["qq_gateway"], runtime_metrics=captured["runtime_metrics"],
                      tts_client=None, settings=None, qq_followup_tasks=None, qq_channel_config=None,
                      admin_write_auth=None, plugin_command_broker=None, plugin_event_broker=None,
-                     plugin_conversation_refs=NS(issue_qq=lambda **kwargs: "ref-group"),
+                     conversation_refs=NS(issue_qq=lambda **kwargs: "ref-group"),
                      set_llm_thinking_mode=lambda value: value,
                      turn_coordinator=self.coordinator, session_work_queue=self.queue,
-                     plugin_agent_event_router=self.turns)
+                     # The production loop also builds the model-service surface;
+                     # the stub keeps the same attributes without a real file.
+                     model_service_config_store=NS(path=Path(self.temp.name) / "model_service.json"),
+                     reload_model_services=lambda settings: {},
+                     turn_requests=self.turns)
         self.app = FastAPI()
-        source = Path(__file__).resolve().parents[1] / "companion_v01/app.py"
+        source = Path(__file__).resolve().parents[1] / "companion_v01/host/application.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         bootstrap = next(node for node in tree.body if isinstance(node, ast.For)
                          and isinstance(node.target, ast.Name) and node.target.id == "qq_bot_runtime")
@@ -58,6 +63,9 @@ class QQRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
             "app": self.app, "bot_registry": NS(values=lambda: [runtime], default_bot_id="test"),
             "build_qq_router": build, "logger": captured["logger"],
             "_bot_log_event": lambda bot_id: captured["log_event"],
+            # The executed loop body is one fragment of the module; a name it
+            # reads from module scope must be supplied, not guessed by the test.
+            "ModelServiceConfiguration": ModelServiceConfiguration,
         })
         self.payloads = []
 
@@ -75,7 +83,7 @@ class QQRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
     async def request(self, data=None, coalesce_key=None):
         intent = fixtures.turn_intent(reference="ref-group", source="example.audit", requires_queue=True,
                              data=data or {"value": 1})
-        return await self.turns._admit(intent, self.turns._resolve("ref-group"),
+        return await self.turns.admit(intent, self.turns.resolve_reference("ref-group"),
                                        generation_id="g1", live=lambda: True, epoch=0,
                                        coalesce_key=coalesce_key)
 

@@ -26,6 +26,7 @@ export function createMusicTimelineController({
   function emptyMusicTimeline() {
     return {
       backendAttachment: null, timeline: null, timelineStatus: 'idle', timelineQuality: '',
+      timelineSource: '', onlineLyricsAttempted: false, lyricsRevision: 0,
       timelineError: '', timelineLyrics: [], timelineLyricLineCount: 0, timelineUpdatedAt: 0, timelineLoading: false
     };
   }
@@ -48,7 +49,7 @@ export function createMusicTimelineController({
     if (!task) return;
     task.controller.abort();
     task.track.timelineLoading = false;
-    if (['uploading', 'pending', 'processing'].includes(task.track.timelineStatus)) {
+    if (['uploading', 'pending', 'processing', 'searching'].includes(task.track.timelineStatus)) {
       task.track.timelineStatus = task.track.backendAttachment?.handle ? 'pending' : 'idle';
     }
   }
@@ -82,9 +83,60 @@ export function createMusicTimelineController({
       musicPlaybackPort.musicTrack === task.track && runtimeScope.isCurrent(task.scope);
   }
 
+  async function tryResolveLocalOnlineLyrics(track, task, { force = false } = {}) {
+    const title = String(track.displayName || track.fileName || '').trim();
+    const trackKey = String(track.sourceId || '').trim();
+    if (!title || !task.onlineLyricsUrl) return false;
+    try {
+      const response = await platformPort.backendFetch(task.onlineLyricsUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          user_id: task.identity.user_id,
+          session_id: task.identity.session_id,
+          real_user_id: task.identity.real_user_id,
+          trackKey,
+          title,
+          artist: String(track.artist || '').trim(),
+          album: String(track.album || '').trim(),
+          source: 'local_file',
+          ...(Number(track.durationSeconds) > 0 ? { durationSeconds: Number(track.durationSeconds) } : {}),
+          ...(force ? { forceRefresh: true } : {})
+        }),
+        connectTimeout: 15_000,
+        signal: task.controller.signal
+      });
+      if (!isCurrentMusicTimeline(task)) return false;
+      const payload = await readJsonResponse(response);
+      if (!isCurrentMusicTimeline(task)) return false;
+      track.onlineLyricsAttempted = true;
+      const returnedTrackKey = String(payload?.trackKey || payload?.track_key || '').trim();
+      if (returnedTrackKey && trackKey && returnedTrackKey !== trackKey) return false;
+      const status = String(payload?.status || '').trim().toLowerCase();
+      const confidence = String(payload?.confidence || '').trim().toLowerCase();
+      if (!response.ok || !payload?.ok || status !== 'ready' || confidence === 'low') return false;
+      const segments = normalizeTimelineLyricSegments(payload?.segments);
+      if (!segments.length) return false;
+      track.timeline = { status: 'ready', quality: 'online', source: String(payload.source || payload.provider || 'syncedlyrics') };
+      track.timelineStatus = 'ready';
+      track.timelineQuality = 'online';
+      track.timelineSource = String(payload.source || payload.provider || 'syncedlyrics').trim();
+      track.timelineUpdatedAt = Number(payload.updatedAt || Date.now() / 1000) || Date.now() / 1000;
+      track.timelineError = '';
+      track.timelineLyrics = segments;
+      track.timelineLyricLineCount = segments.length;
+      track.lyricsRevision = Number(track.lyricsRevision || 0) + 1;
+      return true;
+    } catch {
+      if (isCurrentMusicTimeline(task)) track.onlineLyricsAttempted = true;
+      return false;
+    }
+  }
+
   async function ensureBackendMusicTimeline(track, { force = false } = {}) {
     if (lifecycle.disposed || musicPlaybackPort.musicTrack !== track || !shouldUseBackendMusicTimeline(track)) return;
-    if (musicTimelineTask && isCurrentMusicTimeline(musicTimelineTask)) return;
+    if (!force && musicTimelineTask && isCurrentMusicTimeline(musicTimelineTask)) return;
     cancelMusicTimelineRequest();
     prepareMusicTimelineTrack(track);
     if (!force && track.timelineStatus === 'ready' && track.timelineLyrics?.length) return;
@@ -94,16 +146,35 @@ export function createMusicTimelineController({
     };
     const task = {
       track, identity, scope: runtimeScope.capture(), revision: musicTimelineRevision, controller: new AbortController(),
+      onlineLyricsUrl: backendPort.buildBackendEndpointUrl('music_lyrics', '/capabilities/music/lyrics', {
+        user_id: identity.user_id,
+        session_id: identity.session_id,
+        real_user_id: identity.real_user_id,
+        t: Date.now()
+      }),
       uploadUrl: backendPort.buildBackendEndpointUrl('desktop_audio_upload', '/desktop-pet/attachments/audio', { t: Date.now() }),
       prepareUrl: backendPort.buildBackendEndpointUrl('desktop_music_timeline_prepare', '/desktop-pet/music-timeline/prepare', { t: Date.now() })
     };
     musicTimelineTask = task;
     track.timelineLoading = true;
-    if (!track.timelineStatus || track.timelineStatus === 'idle') track.timelineStatus = 'uploading';
+    if (force || !track.timelineStatus || track.timelineStatus === 'idle') {
+      track.timelineStatus = !track.onlineLyricsAttempted || force ? 'searching' : 'uploading';
+    }
     track.timelineError = '';
     settingsPort.scheduleSettingsSnapshot();
     try {
+      if (force || !track.onlineLyricsAttempted) {
+        const onlineMatched = await tryResolveLocalOnlineLyrics(track, task, { force });
+        if (!isCurrentMusicTimeline(task)) return;
+        if (onlineMatched) {
+          statusPort.setRuntimeStatus(`在线歌词已就绪：${track.timelineLyricLineCount || 0} 行`, {
+            mode: musicPlaybackPort.musicPlaying ? 'music' : musicPlaybackPort.musicPaused ? 'music-paused' : null
+          });
+          return;
+        }
+      }
       if (!track.backendAttachment?.handle) {
+        track.timelineStatus = 'uploading';
         const attachment = await uploadMusicTrackForTimeline(track, task);
         if (!isCurrentMusicTimeline(task)) return;
         track.backendAttachment = attachment;
@@ -135,6 +206,22 @@ export function createMusicTimelineController({
       }
       if (current) settingsPort.scheduleSettingsSnapshot();
     }
+  }
+
+  async function refreshLocalTrackLyrics(track) {
+    if (!track) return { ok: false, status: 'empty', reason: 'no_local_track' };
+    if (hasLocalMusicLyrics(track)) {
+      return { ok: true, status: 'ready', source: 'local_lrc', lineCount: track.lyrics.length };
+    }
+    track.onlineLyricsAttempted = false;
+    await ensureBackendMusicTimeline(track, { force: true });
+    return {
+      ok: track.timelineStatus === 'ready' && Boolean(track.timelineLyrics?.length),
+      status: track.timelineStatus || 'unavailable',
+      source: track.timelineSource || track.timelineQuality || '',
+      lineCount: Number(track.timelineLyricLineCount || 0),
+      reason: track.timelineError || ''
+    };
   }
 
   async function uploadMusicTrackForTimeline(track, task) {
@@ -199,8 +286,15 @@ export function createMusicTimelineController({
     const lines = status === 'ready' ? normalizeTimelineLyricSegments(timeline.segments) : [];
     track.timelineLyrics = lines;
     track.timelineLyricLineCount = lines.length || Number(timeline.segment_count || 0) || 0;
+    track.lyricsRevision = Number(track.lyricsRevision || 0) + 1;
   }
 
   lifecycle.track(clearBackendMusicTimelineTimer);
-  return { prepareMusicTimelineTrack, readMusicTimelineTrack, clearBackendMusicTimelineTimer, scheduleBackendMusicTimeline };
+  return {
+    prepareMusicTimelineTrack,
+    readMusicTimelineTrack,
+    clearBackendMusicTimelineTimer,
+    scheduleBackendMusicTimeline,
+    refreshLocalTrackLyrics
+  };
 }

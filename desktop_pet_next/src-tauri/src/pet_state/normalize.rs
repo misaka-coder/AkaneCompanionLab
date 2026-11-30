@@ -41,6 +41,7 @@ pub(crate) fn normalize_pet_state(state: &mut PetState) -> Result<(), String> {
         state.current_emotion = DEFAULT_EMOTION.to_string();
     }
     state.voice_volume = clamp(state.voice_volume, 0.0, 1.0);
+    state.music_volume = clamp(state.music_volume, 0.0, 1.0);
     state.proactive_wake_interval_sec = state.proactive_wake_interval_sec.clamp(15, 600);
     state.screen_vision_frame_count = state.screen_vision_frame_count.clamp(1, 5);
     for runtime in state.characters.values_mut() {

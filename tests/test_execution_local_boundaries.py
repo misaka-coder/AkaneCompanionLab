@@ -7,8 +7,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import ExecutionRunOwner, ExecutionRunStore
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.execution.runs.store import ExecutionRunStore
 from tests.test_execution_local import _python_command, _shutdown_executor
 
 
@@ -89,6 +90,21 @@ class LocalExecutionBoundaryTests(unittest.TestCase):
         self.assertEqual(result.reason, 'execution_run_capacity_reached')
         self.assertFalse((executor.run_log_dir / f'{run_id}.log').exists())
         self.assertEqual(executor._logs, {})
+
+    def test_environment_failure_settles_record_and_frees_capacity(self):
+        store = ExecutionRunStore(max_runs=1)
+        executor = self.executor(store=store)
+        with patch.object(executor, '_build_env', side_effect=OSError('env_unreadable')), \
+                patch.object(executor, '_spawn') as spawn:
+            failed = executor.run(owner=self.owner, command='echo never')
+        spawn.assert_not_called()
+        self.assertEqual(failed.status, 'failed')
+        self.assertEqual(executor.status(owner=self.owner, run_id=failed.run_id).status, 'failed')
+        self.assertNotIn(failed.run_id, executor._logs)
+        self.assertNotIn(failed.run_id, executor._run_secret_values)
+        # The single slot is free again: a later run is admitted and completes.
+        later = executor.run(owner=self.owner, command=_python_command("print('after')"), initial_wait_seconds=5)
+        self.assertEqual(later.status, 'completed')
 
     def test_log_creation_and_registration_admit_one_competing_run(self):
         executor = self.executor()

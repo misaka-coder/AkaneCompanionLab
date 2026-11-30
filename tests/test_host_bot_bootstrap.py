@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from companion_v01.host_bot_bootstrap import HostBotBootstrapError, build_host_bot_registry
+from companion_v01.host.bootstrap import HostBotBootstrapError, build_host_bot_registry
 
 
 BOT_PROFILE = """\

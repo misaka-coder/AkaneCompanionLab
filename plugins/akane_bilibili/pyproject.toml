@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "akane-bilibili"
+version = "0.4.0"
+description = "Account-bound Bilibili reading and interaction tools for Akane"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["akane-plugin>=0.14.2,<0.15", "bilibili-api-python==17.4.2", "httpx>=0.27,<1", "qrcode>=7.4,<9"]
+
+[project.entry-points."akane.plugins.v1"]
+"akane.bilibili" = "akane_bilibili:create_plugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]

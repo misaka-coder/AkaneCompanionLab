@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from companion_v01.computer_use.contracts import argument_error, normalize_arguments, COMPUTER_USE_TOOL_SPEC
 from companion_v01.computer_use.presentation import model_result, feedback, dumps
-from companion_v01.capability_contracts import contract_snapshot, digest
-from companion_v01.tool_handlers.computer_use import ComputerUseToolHandler
+from companion_v01.tools.exposure.contracts import contract_snapshot, digest
+from companion_v01.tools.handlers.computer_use import ComputerUseToolHandler
 
 
 class ComputerUseRefinementTests(unittest.TestCase):
@@ -55,11 +55,11 @@ class ComputerUseRefinementTests(unittest.TestCase):
             self.assertNotIn('task_verified',model_result(value))
 
     def test_coordinate_context_still_requires_a_visual_model_before_dispatch(self):
-        from companion_v01.computer_use.dispatch import dispatch
-        from companion_v01.tool_invocation import ToolInvocation
+        from companion_v01.execution.desktop.dispatch import dispatch
+        from companion_v01.tools.protocol.invocation import ToolInvocation
         broker=SimpleNamespace(execute=lambda **_:self.fail('must not dispatch'))
         call=ToolInvocation(name='computer_use',arguments=dict(action='click',context_ref='ctx-test',x=1,y=2))
-        with patch('companion_v01.tool_orchestration.permissions._satellite_blocked_result',side_effect=lambda s,i,r:('blocked',r)):
+        with patch('companion_v01.tools.execution.permissions._satellite_blocked_result',side_effect=lambda s,i,r:('blocked',r)):
             result, stopped=dispatch(SimpleNamespace(),broker=broker,spec=COMPUTER_USE_TOOL_SPEC,invocation=call,
                 profile_user_id='p',session_id='s',client_context=None,request_context={})
         self.assertIsNone(result);self.assertEqual(stopped,('blocked','coordinate_requires_visual_model'))

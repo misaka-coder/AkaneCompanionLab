@@ -86,7 +86,7 @@ def renderer_fingerprint(theme: str) -> list[Any]:
 def layout_text_card(document: TextCardDocument, *, image_path: Path | None = None) -> TextCardLayout:
     from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-    from companion_v01.image_materials import verified_file_image_media_type
+    from companion_v01.materials.references.images import verified_file_image_media_type
 
     renderer_fingerprint(document.theme)
     regular, bold = _font_paths()

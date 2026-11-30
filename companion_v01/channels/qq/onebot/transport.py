@@ -7,7 +7,7 @@ import hashlib
 import ipaddress
 import math
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -17,8 +17,8 @@ import requests
 from channelcore_onebot import OutboundActionResult, action_failure, normalize_action_response
 
 from companion_v01.channels.qq.onebot.model_actions import MODEL_ONEBOT_ACTION_METHODS
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.turn_coordination import cancellation_requested
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.agent.controls.cancellation import cancellation_requested
 
 ONEBOT_ACTION_METHODS = {
     "get_login_info": "GET",
@@ -45,6 +45,8 @@ class StagedOneBotFile:
     code: str
     file_ref: str = field(default="", repr=False)
     public_reason: str = ""
+    status: str = "failed"
+    media_fallback_allowed: bool = False
 
 
 class OneBotActionTransport:
@@ -66,7 +68,9 @@ class OneBotActionTransport:
             return response
         body, http_status = response
         clean_action = str(action or "").strip().lstrip("/")
-        normalized = normalize_action_response(clean_action, body, http_status=http_status)
+        normalized = _normalize_response(
+            clean_action, body, http_status=http_status, media_write=_is_media_write(clean_action, payload)
+        )
         raw_data = body.get("data") if normalized.ok and isinstance(body, dict) else None
         if clean_action in MODEL_ONEBOT_ACTION_METHODS and isinstance(raw_data, list):
             # Several NapCat read APIs return a top-level array.  channelcore's
@@ -123,11 +127,11 @@ class OneBotActionTransport:
                 }
                 response = self._request_json("upload_file_stream", payload, timeout=60)
                 if isinstance(response, OutboundActionResult):
-                    return StagedOneBotFile(False, response.code, public_reason=response.public_reason)
+                    return _staging_failure(response)
                 body, http_status = response
-                normalized = normalize_action_response("upload_file_stream", body, http_status=http_status)
+                normalized = _normalize_response("upload_file_stream", body, http_status=http_status, media_write=True)
                 if not normalized.ok:
-                    return StagedOneBotFile(False, normalized.code, public_reason=normalized.public_reason)
+                    return _staging_failure(normalized)
 
         response = self._request_json(
             "upload_file_stream",
@@ -135,11 +139,11 @@ class OneBotActionTransport:
             timeout=60,
         )
         if isinstance(response, OutboundActionResult):
-            return StagedOneBotFile(False, response.code, public_reason=response.public_reason)
+            return _staging_failure(response)
         body, http_status = response
-        normalized = normalize_action_response("upload_file_stream", body, http_status=http_status)
+        normalized = _normalize_response("upload_file_stream", body, http_status=http_status, media_write=True)
         if not normalized.ok:
-            return StagedOneBotFile(False, normalized.code, public_reason=normalized.public_reason)
+            return _staging_failure(normalized)
         data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
         file_ref = str(data.get("file_path") or "").strip()
         if str(data.get("status") or "").strip() != "file_complete" or not file_ref:
@@ -147,8 +151,9 @@ class OneBotActionTransport:
                 False,
                 "stream_upload_incomplete",
                 public_reason="NapCat 文件接收未完成。",
+                status="unknown",
             )
-        return StagedOneBotFile(True, "ok", file_ref=file_ref)
+        return StagedOneBotFile(True, "ok", file_ref=file_ref, status="success")
 
     def _request_json(
         self,
@@ -174,24 +179,26 @@ class OneBotActionTransport:
                 timeout=timeout,
                 allow_redirects=False,
             )
+        except requests.ConnectTimeout:
+            return action_failure(clean_action, "timeout", "连接 OneBot 超时，请求尚未发送。")
         except requests.Timeout:
-            return action_failure(clean_action, "timeout", "OneBot 请求超时。")
+            return _unknown_failure(clean_action, "timeout", "OneBot 请求超时，执行结果未知；请勿盲目重发。")
         except requests.RequestException:
-            return action_failure(clean_action, "connection_error", "无法连接 OneBot 服务，请确认 NapCat 端口可用。")
+            return _unknown_failure(clean_action, "connection_error", "OneBot 连接异常，执行结果未知；请确认 NapCat 端口可用，请勿盲目重发。")
         except Exception:
-            return action_failure(clean_action, "transport_error", "OneBot 请求失败。")
+            return _unknown_failure(clean_action, "transport_error", "OneBot 请求异常，执行结果未知；请勿盲目重发。")
 
         http_status = int(getattr(response, "status_code", 200) or 0)
         if 300 <= http_status < 400:
-            return action_failure(clean_action, "redirect_rejected", "OneBot action 不允许重定向。", http_status)
+            return _unknown_failure(clean_action, "redirect_rejected", "OneBot action 不允许重定向，执行结果未知。", http_status)
         if http_status in {401, 403}:
             return action_failure(clean_action, "auth_failed", "OneBot 鉴权失败，请检查访问令牌。", http_status)
         if not 200 <= http_status < 300:
-            return action_failure(clean_action, "http_error", "OneBot 返回了异常 HTTP 状态。", http_status)
+            return _unknown_failure(clean_action, "http_error", "OneBot 返回了异常 HTTP 状态，执行结果未知。", http_status)
         try:
             body = response.json()
         except Exception:
-            return action_failure(clean_action, "invalid_json", "OneBot 返回格式无效。", http_status)
+            return _unknown_failure(clean_action, "invalid_json", "OneBot 返回格式无效，执行结果未知。", http_status)
         return body, http_status
 
     def _session_for_current_thread(self) -> requests.Session:
@@ -203,6 +210,60 @@ class OneBotActionTransport:
             session.trust_env = False
             self._thread_local.session = session
         return session
+
+
+def _unknown_failure(
+    action: str, code: str, public_reason: str, http_status: int | None = None
+) -> OutboundActionResult:
+    return replace(action_failure(action, code, public_reason, http_status), status="unknown")
+
+
+def _is_media_write(action: str, payload: dict[str, Any] | None) -> bool:
+    if action in {"upload_private_file", "upload_group_file", "upload_file_stream"}:
+        return True
+    if action not in {"send_private_msg", "send_group_msg"}:
+        return False
+    message = (payload or {}).get("message")
+    return isinstance(message, list) and any(
+        isinstance(segment, dict) and segment.get("type") in {"image", "record", "video", "file"}
+        for segment in message
+    )
+
+
+def _normalize_response(action: str, body: Any, *, http_status: int, media_write: bool) -> OutboundActionResult:
+    result = normalize_action_response(action, body, http_status=http_status)
+    if result.ok or not media_write:
+        return result
+    # Missing/malformed acknowledgement is not proof that the action failed.
+    retcode = body.get("retcode") if isinstance(body, dict) else None
+    nonzero_retcode = (type(retcode) is int and retcode != 0) or (
+        isinstance(retcode, str) and retcode.isascii() and retcode.isdecimal() and bool(retcode.strip("0"))
+    )
+    if not isinstance(body, dict) or body.get("status") != "failed" or not nonzero_retcode:
+        return replace(result, status="unknown")
+    # A generic OneBot failure (including retcode 1200) does not prove that a
+    # second send is safe. Only a known pre-send file-open rejection can change
+    # representation. Never project the raw diagnostic, which may contain paths.
+    prefixes = (
+        "ENOENT: no such file or directory, open ",
+        "ENOTDIR: not a directory, open ",
+    )
+    if any(
+        isinstance(body.get(key), str) and body[key].startswith(prefixes)
+        for key in ("message", "wording")
+    ):
+        return replace(result, data={"media_fallback_allowed": True})
+    return replace(result, status="unknown")
+
+
+def _staging_failure(result: OutboundActionResult) -> StagedOneBotFile:
+    return StagedOneBotFile(
+        False,
+        result.code,
+        public_reason=result.public_reason,
+        status=result.status,
+        media_fallback_allowed=result.data.get("media_fallback_allowed") is True,
+    )
 
 
 def _canonical_base_url(value: str) -> str:

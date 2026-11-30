@@ -1,5 +1,7 @@
 # Petdesk Startup-Only Smoke M47
 
+历史阶段记录（2026-07-08，M47）；2026-11-08第107组全文核验，真实测试直接读取本路径，原正文完整保留。此时只新增显式startup-only、不改默认；M48随后才设普通启动默认无turn预检。Validation Plan/Expected marker不是运行成绩；完整MVP会POST真实回合，可能调用模型/TTS，startup-only GET通过不证明开窗、听音或首帧像素。当前见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)及[同组历史](archive/README.md#petdesk-启动门禁与release-阶段记录)，不按旧命令复演。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

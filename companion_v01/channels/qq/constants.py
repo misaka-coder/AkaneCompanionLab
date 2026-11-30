@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from companion_v01.client_protocol import QQ_TEXT_DEFAULT_CAPABILITIES
+from companion_v01.channels.protocol import QQ_TEXT_DEFAULT_CAPABILITIES
 
 QQ_TEXT_CAPABILITIES = (*QQ_TEXT_DEFAULT_CAPABILITIES, "speech_units_v1")
 QQ_MUSIC_PLATFORM_TO_ONEBOT = {

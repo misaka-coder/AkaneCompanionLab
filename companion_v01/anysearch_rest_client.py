@@ -9,22 +9,21 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from .search_provider_contract import SearchRestError
+
 
 DEFAULT_ANYSEARCH_REST_ENDPOINT = "https://api.anysearch.com/v1/search"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
-
-class AnySearchRestError(RuntimeError):
-    """Structured failure that is safe to project into tool state."""
-
-    def __init__(self, reason: str, *, retryable: bool) -> None:
-        super().__init__(str(reason or "anysearch_rest_failed"))
-        self.reason = str(reason or "anysearch_rest_failed")[:120]
-        self.retryable = bool(retryable)
+# Historical provider-specific name; the runtime now classifies every REST
+# provider failure through the shared type.
+AnySearchRestError = SearchRestError
 
 
 class AnySearchRestClient:
     """Call AnySearch's public search endpoint without Node or an MCP proxy."""
+
+    label = "anysearch"
 
     def __init__(
         self,
@@ -38,6 +37,9 @@ class AnySearchRestClient:
         self.timeout_seconds = max(2.0, min(60.0, float(timeout_seconds)))
         self._api_key_provider = api_key_provider or (lambda: str(os.environ.get("ANYSEARCH_API_KEY") or ""))
         self._urlopen = urlopen or urllib.request.urlopen
+
+    def api_key(self) -> str:
+        return str(self._api_key_provider() or "").strip()
 
     def call(self, *, action: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         normalized_action = str(action or "search").strip().lower()

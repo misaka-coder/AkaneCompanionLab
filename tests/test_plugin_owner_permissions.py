@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import textwrap
 import unittest
@@ -11,23 +12,24 @@ from unittest.mock import patch
 
 from akane_plugin import Plugin, PluginInvocationContext
 from capcore import InvocationContext
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.capcore_runtime import tool_identity_rejection
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.local_capability_config import save_capability_approval_mode
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_generation_codec import (
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.capabilities.authorization.permissions import tool_identity_rejection
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.process.codec import (
     capability_descriptor_from_wire, capability_descriptor_to_wire, PluginGenerationCodecError,
 )
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_resources import ResourceInvocation
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_host import FakeEntryPoint
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.resources import ResourceInvocation
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.contracts import ToolExecutionContext
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_host import FakeEntryPoint
 
 
 PLUGIN = "test.owner-tools"
@@ -106,6 +108,44 @@ class OwnerPermissionTests(unittest.IsolatedAsyncioTestCase):
             result = await self.call("write", self.execution())
             self.assertEqual(result.capability_result.status, expected, result)
         self.assertEqual(self.calls, ["write"])
+
+    async def test_queued_private_wakes_keep_the_verified_actor_for_plugin_permissions(self):
+        from companion_v01.conversation.intents import HostJobTurnIntent
+        from companion_v01.conversation.inbox.service import SessionInboxStore
+        from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+        from tests.test_plugin_agent_events import QQTurnRouterTests
+
+        def defer(coroutine):
+            coroutine.close()
+            return SimpleNamespace(done=lambda: False)
+
+        for reference, profile, session in (("ref-master", "master", "master"),
+                                             ("ref-stranger", "qq_123", "qq_pri_123")):
+            for turn_kind in ("qq_initiative", "plugin_event"):
+                with self.subTest(reference=reference, turn_kind=turn_kind):
+                    with tempfile.TemporaryDirectory() as directory:
+                        store = SessionInboxStore(Path(directory) / "inbox.db")
+                        queue = DurableSessionWorkQueue(store, schedule_task=defer)
+                        router = QQTurnRouterTests()._build(session_work_queue=queue)
+                        intent = HostJobTurnIntent(message="到时间了，可以去看看 B 站。",
+                            data={"actor_profile_user_id": "master"}, source="host.initiative",
+                            event_type="host.initiative.fired", conversation_ref=reference,
+                            trace_id="permission-regression", idempotency_key="wake-once",
+                            requires_queue=True, memory_mode="current_turn", turn_kind=turn_kind,
+                            initiative_fire={"target": "bilibili_browse"})
+                        admitted = await router.submit(intent)
+                        self.assertTrue(admitted.ok, admitted)
+                        item = store.claim_next(profile + "\0" + session, worker_id="test")["item"]
+                        payload = item.payload["turn_payload"]
+                        self.assertEqual(payload.get("actor_profile_user_id"), profile)
+                        self.assertEqual(payload["qq_delivery_context"]["actor_profile_user_id"], profile)
+                        context = ToolExecutionContext(profile, session, 1, {}, client_mode="qq_text",
+                            character_pack_id="reimu", request_context=payload)
+                        result = await self.call("read", context)
+                        if profile == "master":
+                            self.assertFalse(result.capability_result.is_error, result)
+                        else:
+                            self.assertEqual(result.capability_result.reason, "tool_owner_required")
 
     async def test_desktop_uses_configured_owner_and_does_not_hardcode_master(self):
         with patch("config.WEB_OWNER_PROFILE_USER_ID", "my-owner"):

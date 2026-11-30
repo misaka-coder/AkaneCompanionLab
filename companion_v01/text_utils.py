@@ -96,7 +96,7 @@ def hashed_embedding(text: str, dim: int = 128) -> list[float]:
     dimension = max(1, int(dim))
     provider = _HASHED_EMBEDDING_PROVIDERS.get(dimension)
     if provider is None:
-        from .embedding_provider import HashedEmbeddingProvider
+        from companion_v01.embeddings.providers.hashed import HashedEmbeddingProvider
 
         provider = HashedEmbeddingProvider(dimension=dimension)
         _HASHED_EMBEDDING_PROVIDERS[dimension] = provider
@@ -447,7 +447,7 @@ def _parse_human_number(text: str) -> int | None:
 
 
 def resolve_speaker_name(role: str) -> str:
-    from .persona_config import PERSONA
+    from companion_v01.characters.profiles import PERSONA
     normalized = str(role or "").strip()
     lowered = normalized.lower()
     if lowered == "assistant":

@@ -5,11 +5,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.desktop_pet_character_resources import (
+from charpack_core.character_resources import (
     DesktopPetCharacterResourceService,
-    load_character_care_config,
     sanitize_character_pack_id,
 )
+from companion_v01.characters.pack_config import load_character_care_config
 
 
 def write_bytes(path: Path, content: bytes = b"stub") -> None:

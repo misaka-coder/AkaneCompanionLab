@@ -13,18 +13,18 @@ from typing import Any
 import config
 from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus, InvocationContext
 
-from companion_v01.capability_registry import CapabilityRegistry
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.generated_media import InspectGeneratedFileToolHandler
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
+from companion_v01.tools.handlers.generated_media import InspectGeneratedFileToolHandler
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services.tool_rounds import resolve_capability_selection, resolve_tool_handlers
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.native_tool_schema import NATIVE_TOOL_CAPABILITY_ID_FIELD, native_tool_model_name_map
-from companion_v01.plugin_api import (
+from companion_v01.tools.exposure.resolution import resolve_capability_selection, resolve_tool_handlers
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.tools.protocol.schema import NATIVE_TOOL_CAPABILITY_ID_FIELD, native_tool_model_name_map
+from akane_plugin import (
     AKANE_PLUGIN_API_VERSION,
     CAPABILITY_PROMPT_INVOKE_PERMISSION,
     NETWORK_READ_PERMISSION,
@@ -32,130 +32,31 @@ from companion_v01.plugin_api import (
     PluginResultExperience,
     PluginResultPayload,
 )
-from companion_v01.plugin_contribution_policy import TrustedReadNetworkContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge, PluginCapabilityToolHandler
-from companion_v01.tool_invocation import (
+from companion_v01.plugins.contributions.policy import TrustedReadNetworkContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge, PluginCapabilityToolHandler
+from companion_v01.tools.protocol.invocation import (
     TOOL_INVOCATION_ID_FIELD,
     TOOL_MODEL_NAME_FIELD,
     TOOL_SOURCE_FIELD,
     ToolInvocation,
 )
-from companion_v01.tool_orchestration_engine import tool_execution_result_to_envelope
-from companion_v01.tool_orchestration_engine import build_native_tool_schemas
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.results.envelopes import tool_execution_result_to_envelope
+from companion_v01.tools.protocol.native import build_native_tool_schemas
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
-PLUGIN_ID = "akane.test.read"
-CAPABILITY_ID = f"{PLUGIN_ID}.lookup.v1"
-
-
-class FakeDistribution:
-    version = "0.1.0"
-    metadata = {"Name": "akane-test-read-plugin"}
-
-    def read_text(self, filename: str) -> str | None:
-        del filename
-        return None
-
-
-class FakeEntryPoint:
-    name = PLUGIN_ID
-    dist = FakeDistribution()
-
-    def __init__(self, factory: Any) -> None:
-        self._factory = factory
-
-    def load(self) -> Any:
-        return self._factory
-
-
-class RecordingAdapter:
-    provider_id = "provider.akane.test.read"
-
-    def __init__(self) -> None:
-        self.contexts: list[InvocationContext] = []
-        self.close_count = 0
-        self.result: CapabilityResult | None = None
-
-    async def health(self) -> HealthStatus:
-        return HealthStatus(ok=True, status="ready")
-
-    async def list_capabilities(self) -> tuple[CapabilityDescriptor, ...]:
-        return (
-            CapabilityDescriptor(
-                id=CAPABILITY_ID,
-                display_name="Public Lookup",
-                short_hint="Read one public value from an installed plugin.",
-                visible_in=("base", "web", "desktop", "qq"),
-                prompt_exposed=True,
-                risk="low",
-                confirm="never",
-                effects=("network",),
-                trigger=None,
-                inputs=(
-                    CapabilityIOSlot(
-                        name="query",
-                        kind="string",
-                        required=True,
-                        max_bytes=80,
-                        raw={"description": "Public lookup query", "minLength": 1, "maxLength": 80},
-                    ),
-                ),
-                outputs=(),
-                raw={"contract": "test.read.v1"},
-            ),
-        )
-
-    async def invoke(
-        self,
-        capability_id: str,
-        args: dict[str, Any],
-        ctx: InvocationContext,
-    ) -> CapabilityResult:
-        self.contexts.append(ctx)
-        return self.result or CapabilityResult(
-            is_error=False,
-            status="ok",
-            content={"capability": capability_id, "query": args["query"], "source": "public"},
-        )
-
-    async def aclose(self) -> None:
-        self.close_count += 1
-
-
-class ReadPlugin:
-    manifest = PluginManifest(
-        plugin_id=PLUGIN_ID,
-        plugin_version="0.1.0",
-        plugin_api_version=AKANE_PLUGIN_API_VERSION,
-        permissions=(CAPABILITY_PROMPT_INVOKE_PERMISSION, NETWORK_READ_PERMISSION),
-    )
-
-    def __init__(self, adapter: RecordingAdapter) -> None:
-        self._adapter = adapter
-
-    def register(self, registrar: Any) -> None:
-        registrar.add_capability_adapter(self._adapter)
-
-
-class EngineFacade:
-    _build_execution_host_context = staticmethod(AkaneMemoryEngine._build_execution_host_context)
-    _build_loadable_capability_catalog = AkaneMemoryEngine._build_loadable_capability_catalog
-    _build_loadable_capability_catalog_projection = AkaneMemoryEngine._build_loadable_capability_catalog_projection
-
-    def __init__(self, source: PluginCapabilityToolBridge) -> None:
-        self.tool_handlers: dict[str, Any] = {}
-        self.plugin_capability_source = source
-        self.capability_registry = CapabilityRegistry()
-
-    def _resolve_tool_handlers(self, **kwargs: Any) -> dict[str, Any]:
-        return resolve_tool_handlers(self, **kwargs)
-
-    def _resolve_capability_selection(self, **kwargs: Any) -> Any:
-        return resolve_capability_selection(self, **kwargs)
+from tests.support.plugin_engine import (
+    PLUGIN_ID,
+    CAPABILITY_ID,
+    FakeDistribution,
+    FakeEntryPoint,
+    RecordingAdapter,
+    ReadPlugin,
+    EngineFacade,
+)
 
 
 class PluginEngineBridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -183,7 +84,7 @@ class PluginEngineBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.host.stop()
         self.temp_dir.cleanup()
 
-    async def test_business_reserved_fields_reach_plugin_through_native_and_legacy_calls(self):
+    async def test_business_reserved_fields_reach_plugin_through_native_calls(self):
         original = (await self.adapter.list_capabilities())[0]
         descriptor = replace(original, inputs=(), input_schema={
             "$defs": {"amount": {"anyOf": [{"type": "integer", "minimum": 2}, {"enum": [f"choice_{i}" for i in range(30)]}]}},
@@ -223,34 +124,17 @@ class PluginEngineBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(normalized["arguments"], payload)
             result = await asyncio.to_thread(handler.execute, call=normalized, context=ToolExecutionContext("owner", "session", 1, {}))
             self.assertEqual(json.loads(result.followup_context.split("：\n", 1)[1]), payload)
-        instruction = handler.build_prompt_instruction()
-        self.assertIn("tool_call.arguments", instruction)
-        from companion_v01.tool_scheduling import BACKGROUND_PARAMETER
-        advertised = json.loads(instruction.split("业务参数完整 JSON Schema：", 1)[1])
+        from companion_v01.tools.scheduling.parameters import BACKGROUND_PARAMETER, scheduled_tool_spec
+        advertised = json.loads(json.dumps(scheduled_tool_spec(handler.tool_spec()).input_schema))
         self.assertEqual(advertised["properties"].pop("background"), BACKGROUND_PARAMETER)
         self.assertEqual(advertised, descriptor.input_schema)
         prompt = AkaneMemoryEngine._build_tool_prompt_context(
             self.engine, allow_tool_call=True, profile_user_id="owner", session_id="session",
         )
-        self.assertIn(instruction, prompt)
-        self.assertEqual(prompt.count("业务参数完整 JSON Schema："), 5)
-        native_round_prompt = AkaneMemoryEngine._build_tool_prompt_context(
-            self.engine, allow_tool_call=True, profile_user_id="owner", session_id="session",
-            exclude_tool_types={CAPABILITY_ID, "capability_list", "capability_load", "capability_invoke", "capability_search"},
-        )
-        self.assertNotIn("业务参数完整 JSON Schema：", native_round_prompt)
-        parsed, legacy_wire = runtime._try_extract_stream_tool_call(json.dumps({
-            "speech": "", "tool_call": {"type": CAPABILITY_ID, "arguments": payload},
-        }, ensure_ascii=False))
-        self.assertEqual(parsed, "object")
-        legacy = AkaneMemoryEngine._normalize_tool_call(
-            self.engine, legacy_wire,
-            capability_selection=SimpleNamespace(tool_names=tuple(handlers), resolved_handlers=handlers),
-        )
-        self.assertEqual(legacy["arguments"], payload)
-        result = await asyncio.to_thread(handler.execute, call=legacy, context=ToolExecutionContext("owner", "session", 1, {}))
-        self.assertEqual(json.loads(result.followup_context.split("：\n", 1)[1]), payload)
-        self.assertEqual(len(self.adapter.contexts), 3)
+        # Per-tool contracts travel through native schemas only; the round
+        # prompt no longer repeats tool instructions for any tool.
+        self.assertNotIn("业务参数完整 JSON Schema：", prompt)
+        self.assertEqual(len(self.adapter.contexts), 2)
 
     async def test_invalid_plugin_arguments_return_all_actionable_errors_without_running(self):
         handler = self.bridge.build_tool_handlers()[CAPABILITY_ID]
@@ -298,13 +182,18 @@ class PluginEngineBridgeTests(unittest.IsolatedAsyncioTestCase):
         context = ToolExecutionContext("user-42", "session-7", 1, {})
         # Exercise artifact shaping through the new generic route as well as
         # the existing scoped material reader below.
-        from companion_v01.capability_exposure import route_invocation
-        from companion_v01.tool_orchestration_engine import normalize_tool_invocation, execute_tool_invocation
+        from companion_v01.tools.exposure.projection import route_invocation
+        from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+        from companion_v01.tools.execution.dispatch import execute_tool_invocation
         engine = EngineFacade(bridge)
         selected = engine._resolve_capability_selection(profile_user_id="user-42", session_id="session-7")
         contract = selected.capability_catalog.load([CAPABILITY_ID])["capabilities"][0]
-        call, selected = route_invocation({"type": "capability_invoke", "capability_id": CAPABILITY_ID,
-            "arguments": {"query": "large"}}, selected)
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[
+            SimpleNamespace(id="call_bridge_1", function=SimpleNamespace(name="capability_invoke",
+                arguments=json.dumps({"capability_id": CAPABILITY_ID, "arguments": {"query": "large"}}))),
+        ]))])
+        wire, = LLMRuntime()._extract_native_tool_calls(response)
+        call, selected = route_invocation(wire, selected)
         invocation = normalize_tool_invocation(engine, call, capability_selection=selected,
             profile_user_id="user-42", session_id="session-7")
         result, _ = await asyncio.to_thread(execute_tool_invocation, engine, invocation=invocation,
@@ -436,9 +325,11 @@ class PluginEngineBridgeTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(self.started["status"], "active")
-        self.assertEqual(set(handlers), {CAPABILITY_ID, "capability_list", "capability_search", "capability_load", "capability_invoke"})
-        self.assertEqual(prompt.count(f"- {CAPABILITY_ID}："), 1)
-        self.assertEqual(len(native_tools), 5)
+        self.assertEqual(
+            set(handlers),
+            {CAPABILITY_ID, "capability_list", "capability_search", "capability_load", "capability_invoke", "manage_tool_exposure"},
+        )
+        self.assertEqual(len(native_tools), 6)
         self.assertEqual(native_tools[0][NATIVE_TOOL_CAPABILITY_ID_FIELD], CAPABILITY_ID)
         self.assertEqual(
             native_tool_model_name_map(native_tools),

@@ -26,6 +26,8 @@ test('contain layout, portrait offset, scale and DPI map into native physical co
   assert.deepEqual(rect, { x: 20, y: 90, width: 200, height: 300 });
   const regions = alphaMaskHitRegions({ rects: [{ x: 0.25, y: 0, width: 0.5, height: 0.5 }] }, rect, 1.5);
   assert.deepEqual(regions[0].rect, { x: 105, y: 135, width: 150, height: 225 });
+  const padded = alphaMaskHitRegions({ rects: [{ x: 0.25, y: 0, width: 0.5, height: 0.5 }] }, rect, 1.5, 4);
+  assert.deepEqual(padded[0].rect, { x: 99, y: 129, width: 162, height: 237 });
 });
 
 test('image masks are read once, bounded and reused after scale changes', () => {

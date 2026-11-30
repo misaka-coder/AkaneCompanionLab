@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from akane_plugin import InvocationContext, ManagedArtifactDraft
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink, validate_managed_artifact_draft
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink, validate_managed_artifact_draft
 from tests.test_plugin_artifact_delivery import write_plugin, ROOT, PLUGIN, CAPABILITY
-from tests.test_plugin_resources import services
+from tests.support.plugin_resources import services
 
 
 class PluginFileExportTests(unittest.IsolatedAsyncioTestCase):

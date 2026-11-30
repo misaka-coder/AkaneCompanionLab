@@ -98,6 +98,19 @@ def _camel_window_name(window: str) -> str:
 
 def source_checks(root: Path, window: str) -> list[Check]:
     desktop = root / "desktop_pet_next"
+    feature_check = desktop / "scripts/desktop-features-check.mjs"
+    if feature_check.is_file():
+        try:
+            result = subprocess.run(
+                ["node", str(feature_check), "--json", "--window", window],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            payload = json.loads(result.stdout)
+            if payload["described"]:
+                return [Check("OK" if item["ok"] else "FAIL", item["name"], item["detail"])
+                        for item in payload["checks"]]
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            return [Check("FAIL", "构建功能描述", f"无法读取共享接线检查：{type(exc).__name__}")]
     page = f"{window}.html"
     checks = []
 

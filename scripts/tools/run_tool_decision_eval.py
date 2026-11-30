@@ -9,19 +9,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from companion_v01.tool_decision_eval import (  # noqa: E402
-    DEFAULT_MEMORY_EVAL_CASES,
-    DEFAULT_READ_TIER_EVAL_CASES,
-    DEFAULT_WEB_SEARCH_EVAL_CASES,
-    LiveLLMToolDecisionResponseProvider,
-    build_dry_run_eval_engine,
-    build_dry_run_memory_eval_engine,
-    build_dry_run_web_search_eval_engine,
-    run_tool_decision_eval,
-    scripted_tool_decision_response_provider,
-    summarize_tool_decision_eval_results,
-    tool_decision_results_as_dicts,
-)
+from companion_v01.tools.protocol.evaluation import DEFAULT_MEMORY_EVAL_CASES, DEFAULT_READ_TIER_EVAL_CASES, DEFAULT_WEB_SEARCH_EVAL_CASES, LiveLLMToolDecisionResponseProvider, build_dry_run_eval_engine, build_dry_run_memory_eval_engine, build_dry_run_web_search_eval_engine, run_tool_decision_eval, scripted_tool_decision_response_provider, summarize_tool_decision_eval_results, tool_decision_results_as_dicts
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -33,9 +21,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["legacy", "native", "both"],
-        default="both",
-        help="Which tool-call channel fixture to evaluate.",
+        choices=["native"],
+        default="native",
+        help="Evaluate native tool calling (the only supported channel).",
     )
     parser.add_argument(
         "--toolset",
@@ -83,7 +71,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_arg_parser().parse_args()
-    modes = ("legacy", "native") if args.mode == "both" else (args.mode,)
+    modes = (args.mode,)
 
     toolset = str(args.toolset or "web_search")
     if toolset == "memory":

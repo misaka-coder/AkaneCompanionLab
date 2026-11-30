@@ -8,9 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
 from companion_v01.channels.qq.turns.queue import QQSessionQueue
-from companion_v01.session_inbox import SessionInboxStore
+from companion_v01.conversation.inbox.service import SessionInboxStore
 
 
 class _Coordinator:

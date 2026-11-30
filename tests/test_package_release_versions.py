@@ -13,11 +13,12 @@ from scripts import package_release_versions as versions
 class PackageReleaseVersionTests(unittest.TestCase):
     def setUp(self):
         self.memcore_spec = next(spec for spec in builder.PACKAGES if spec.name == "memcore-kernel")
+        self.memcore_version = versions.expected_package_version("memcore-kernel")
 
     def test_every_build_package_has_one_exact_pin(self):
         for spec in builder.PACKAGES:
             self.assertTrue(versions.expected_package_version(spec.name))
-        self.assertEqual(versions.expected_package_version("memcore-kernel"), "0.1.7")
+        self.assertEqual(versions.expected_package_version("memcore-kernel"), "0.1.38")
         self.assertEqual(versions.expected_package_version("capcore"), "0.1.3")
 
     def test_runtime_download_resolves_internal_wheels_and_runtime_together(self):
@@ -47,7 +48,8 @@ class PackageReleaseVersionTests(unittest.TestCase):
             package.mkdir()
             manifest = package / "pyproject.toml"
             spec = self.memcore_spec
-            for version, accepted in [("0.1.1", False), ("0.1.6", False), ("0.1.7", True), ("0.1.7+unknown", False)]:
+            for version, accepted in [("0.1.1", False), ("0.1.6", False),
+                                      (self.memcore_version, True), (self.memcore_version + "+unknown", False)]:
                 with self.subTest(version=version):
                     manifest.write_text(f'[project]\nname = "memcore-kernel"\nversion = "{version}"\n', encoding="utf-8")
                     if accepted:
@@ -64,12 +66,12 @@ class PackageReleaseVersionTests(unittest.TestCase):
             old.touch()
             with self.assertRaisesRegex(RuntimeError, "expected_one_wheel"):
                 builder._wheel_for(spec, root)
-            current = root / "memcore_kernel-0.1.7-py3-none-any.whl"
+            current = root / f"memcore_kernel-{self.memcore_version}-py3-none-any.whl"
             for name, metadata_version, accepted in [
-                ("memcore", "0.1.7", False),
+                ("memcore", self.memcore_version, False),
                 ("memcore-kernel", "0.1.1", False),
                 ("memcore-kernel", "0.1.6", False),
-                ("memcore-kernel", "0.1.7", True),
+                ("memcore-kernel", self.memcore_version, True),
             ]:
                 with zipfile.ZipFile(current, "w") as archive:
                     archive.writestr("memcore_kernel.dist-info/METADATA", f"Name: {name}\nVersion: {metadata_version}\n")
@@ -101,7 +103,7 @@ class PackageReleaseVersionTests(unittest.TestCase):
             research.parent.mkdir(parents=True)
             research.write_text("sys.path.insert(0, 'development-only')", encoding="utf-8")
             (package / "pyproject.toml").write_text(
-                '[project]\nname="memcore-kernel"\nversion="0.1.7"\n', encoding="utf-8"
+                f'[project]\nname="memcore-kernel"\nversion="{self.memcore_version}"\n', encoding="utf-8"
             )
             spec = self.memcore_spec
             with self.assertRaisesRegex(RuntimeError, "example_injects_source_path"):
@@ -110,7 +112,7 @@ class PackageReleaseVersionTests(unittest.TestCase):
             self.assertIn("development-only", research.read_text(encoding="utf-8"))
             runtime = package / "memcore" / "bad.py"
             runtime.parent.mkdir()
-            runtime.write_text("ROOT = 'F:/Akane/private'", encoding="utf-8")
+            runtime.write_text("ROOT = 'X:/Cache/private'", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "source_contains_machine_path"):
                 builder._assert_source_manifest(spec, root, local_runtime=True)
 
@@ -120,10 +122,11 @@ class PackageReleaseVersionTests(unittest.TestCase):
             wheel = root / "test.whl"
             for member, content, reason in [
                 ("examples/research_pilot/run.py", "pass", "research_artifact"),
-                ("memcore/bad.py", "ROOT='F:/Akane/private'", "machine_path"),
+                ("memcore/bad.py", "ROOT='X:/Cache/private'", "machine_path"),
             ]:
                 with zipfile.ZipFile(wheel, "w") as archive:
-                    archive.writestr("memcore_kernel.dist-info/METADATA", "Name: memcore-kernel\nVersion: 0.1.7\n")
+                    archive.writestr("memcore_kernel.dist-info/METADATA",
+                                     f"Name: memcore-kernel\nVersion: {self.memcore_version}\n")
                     archive.writestr(member, content)
                 with self.assertRaisesRegex(RuntimeError, reason):
                     builder._assert_wheel_metadata(self.memcore_spec, wheel, root / "source")

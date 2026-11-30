@@ -1,22 +1,12 @@
+"""Session metadata, titles and row conversion."""
 from __future__ import annotations
 
-import json
-import logging
 import re
 import sqlite3
 import time
-import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from .contracts import normalize_character_pack_id
 
 
 class SessionStoreMixin:
@@ -39,8 +29,6 @@ class SessionStoreMixin:
         if count <= 0:
             return "新的对话"
         return f"新的对话 {count + 1}"
-
-
 
     def ensure_session(
         self,
@@ -160,8 +148,6 @@ class SessionStoreMixin:
             )
         return self._row_to_session(payload)
 
-
-
     def rename_session(
         self,
         *,
@@ -204,8 +190,6 @@ class SessionStoreMixin:
             )
         return self._row_to_session({**dict(row), "display_title": normalized_title, "updated_at": effective_ts})
 
-
-
     def get_session(self, profile_user_id: str, session_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -217,8 +201,6 @@ class SessionStoreMixin:
                 (str(profile_user_id), str(session_id)),
             ).fetchone()
         return self._row_to_session(dict(row)) if row else None
-
-
 
     def get_character_session(
         self,
@@ -239,79 +221,26 @@ class SessionStoreMixin:
             ).fetchone()
         return self._row_to_session(dict(row)) if row else None
 
+    def list_qq_group_session_candidates(self) -> list[str]:
+        """QQ group session ids from the one-row-per-session table.
 
-
-    def set_session_gift_focus(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        asset_id: str,
-        timestamp: int | None = None,
-    ) -> dict[str, Any]:
-        session = self.ensure_session(
-            profile_user_id=profile_user_id,
-            session_id=session_id,
-            timestamp=timestamp,
-        )
-        effective_ts = int(timestamp or time.time())
+        chat_sessions holds a few hundred rows, while chat_messages holds hundreds
+        of thousands, so this localises a group listing to a handful of rows. It is
+        only a prefilter: its character_pack_id may belong to an older character, so
+        callers must still confirm that messages exist for the pack they care about
+        (see list_trusted_qq_group_sessions with exact_session_id).
+        """
         with self._connect() as conn:
-            conn.execute(
+            rows = conn.execute(
                 """
-                UPDATE chat_sessions
-                SET current_gift_focus_asset_id = ?, current_gift_focus_updated_at = ?, updated_at = ?
-                WHERE session_id = ? AND profile_user_id = ?
-                """,
-                (
-                    str(asset_id or "").strip(),
-                    effective_ts,
-                    effective_ts,
-                    str(session_id),
-                    str(profile_user_id),
-                ),
-            )
-        return {
-            **session,
-            "current_gift_focus_asset_id": str(asset_id or "").strip(),
-            "current_gift_focus_updated_at": effective_ts,
-            "updated_at": effective_ts,
-        }
-
-
-
-    def clear_session_gift_focus(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        timestamp: int | None = None,
-    ) -> dict[str, Any] | None:
-        session = self.get_session(profile_user_id, session_id)
-        if session is None:
-            return None
-        effective_ts = int(timestamp or time.time())
-        with self._connect() as conn:
-            conn.execute(
+                SELECT session_id FROM chat_sessions
+                WHERE session_id GLOB 'qq_group_shared_[1-9]*'
+                  AND length(session_id) BETWEEN 17 AND 36
+                  AND substr(session_id, 17) NOT GLOB '*[^0-9]*'
+                ORDER BY session_id ASC
                 """
-                UPDATE chat_sessions
-                SET current_gift_focus_asset_id = '', current_gift_focus_updated_at = ?, updated_at = ?
-                WHERE session_id = ? AND profile_user_id = ?
-                """,
-                (
-                    effective_ts,
-                    effective_ts,
-                    str(session_id),
-                    str(profile_user_id),
-                ),
-            )
-        return {
-            **session,
-            "current_gift_focus_asset_id": "",
-            "current_gift_focus_updated_at": effective_ts,
-            "updated_at": effective_ts,
-        }
-
-
+            ).fetchall()
+        return [str(row["session_id"]) for row in rows]
 
     def _backfill_profile_sessions(
         self,
@@ -374,8 +303,6 @@ class SessionStoreMixin:
             )
             existing_ids.add(session_id)
             claimed_ids.add(session_id)
-
-
 
     def list_sessions(
         self,
@@ -479,8 +406,6 @@ class SessionStoreMixin:
                 (normalize_character_pack_id(character_pack_id), timestamp if role == "user" else 0,
                  timestamp if role == "assistant" else 0))
 
-
-
     def has_trusted_qq_group_session(self, session_id: str, *, character_pack_id: str = "") -> bool:
         """Accept an old group only when this Bot stored a QQ-origin message."""
 
@@ -491,8 +416,6 @@ class SessionStoreMixin:
             character_pack_id=character_pack_id, after_session_id="", limit=1,
             exact_session_id=normalized,
         ))
-
-
 
     def qq_group_directory_has_unverified_sessions(self, *, character_pack_id: str = "") -> bool:
         """Flag group messages in this character domain without QQ provenance."""
@@ -517,8 +440,6 @@ class SessionStoreMixin:
                 (pack,),
             ).fetchone()
         return row is not None
-
-
 
     def list_trusted_qq_group_sessions(
         self,
@@ -563,3 +484,13 @@ class SessionStoreMixin:
             ).fetchall()
         return [dict(row) for row in rows
                 if re.fullmatch(r"qq_group_shared_[1-9][0-9]{0,19}", str(row["session_id"]))]
+
+    def _row_to_session(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "session_id": str(row["session_id"]),
+            "profile_user_id": str(row["profile_user_id"]),
+            "character_pack_id": normalize_character_pack_id(row.get("character_pack_id", "")),
+            "display_title": str(row.get("display_title", "") or "").strip() or "新的对话",
+            "created_at": int(row.get("created_at", 0) or 0),
+            "updated_at": int(row.get("updated_at", row.get("created_at", 0)) or 0),
+        }

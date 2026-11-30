@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from companion_v01.mcp_host_manager import McpHostManager
+from companion_v01.mcp.runtime import McpHostManager
 
 
 class McpHostManagerStartupTests(unittest.TestCase):

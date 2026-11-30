@@ -1,10 +1,5 @@
-import { BUBBLE_STYLE_LABELS, DEFAULT_BUBBLE_STYLE } from "./constants.js";
 import { clampNumber } from "./shared.js";
-
-export function normalizeBubbleStyle(value) {
-  const style = String(value || "").trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(BUBBLE_STYLE_LABELS, style) ? style : DEFAULT_BUBBLE_STYLE;
-}
+export { normalizeBubbleStyle } from "../bubble-themes.js";
 
 export function readSliderUnit(input, fallback) {
   const raw = Number(input?.value);

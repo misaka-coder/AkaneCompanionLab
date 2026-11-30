@@ -1,0 +1,44 @@
+@import "katex/dist/katex.min.css";
+@import "./code-reading.css";
+
+/* V10 index imports markdown.css: .desk-md maps to .rich-text. Palette tokens
+   remain inherited from palettes-v10; only body reading rules belong here. */
+.rich-text { font-size: 14px; line-height: 1.85; overflow-wrap: anywhere; min-width: 0; color: var(--text); }
+/* V10 ordinary conversation paragraphs inherit 15px; the separate document
+   preview (.desk-md) is 14px. Do not shrink conversation text with the preview. */
+.assistant-step > .rich-text { font-size: 15px; }
+.assistant-step > .rich-text p { margin: 6px 0; }
+.rich-text > :first-child { margin-top: 0; }
+.rich-text > :last-child { margin-bottom: 0; }
+.rich-text h1 { font-size: 23px; line-height: 1.5; margin: 24px 0 12px; font-weight: 650; }
+.rich-text h2 { font-size: 18px; line-height: 1.6; margin: 22px 0 10px; font-weight: 650; }
+.rich-text h3 { font-size: 15px; margin: 18px 0 8px; }
+.rich-text p { margin: 10px 0; line-height: 1.85; }
+.rich-text strong { font-weight: 700; }
+.rich-text em { font-style: italic; }
+.rich-text ul, .rich-text ol { padding-left: 24px; margin: 10px 0; }
+.rich-text li { margin: 4px 0; }
+.rich-text a { color: var(--md-aside, #77506c); text-underline-offset: 3px; }
+.rich-text .md-aside { color: var(--md-aside, #77506c); }
+[data-theme="dark"] .rich-text .md-aside { color: var(--md-aside, #d6b3d0); }
+.rich-text mark { color: var(--md-highlight-text, #493217); background: var(--md-highlight, #f4dca5); padding: 1px 4px; border-radius: 4px; box-decoration-break: clone; }
+.rich-text blockquote { margin: 14px 0; padding: 2px 16px; border-left: 3px solid var(--accent); background: rgba(var(--panel-rgb), .44); border-radius: 0 8px 8px 0; color: var(--text); }
+.rich-text blockquote > :last-child { margin-bottom: 0; }
+.rich-text :not(pre) > code { font: .89em var(--mono, Consolas, monospace); background: color-mix(in srgb, var(--accent-soft) 48%, rgba(var(--panel-rgb), .52)); border: 1px solid color-mix(in srgb, var(--line) 70%, transparent); padding: 1px 5px; border-radius: 5px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.rich-text .md-table { max-width: 100%; overflow-x: auto; margin: 16px 0; border: 1px solid var(--line-strong, var(--line)); border-radius: 10px; background: var(--md-code-bg, var(--soft)); }
+.rich-text .md-table table { margin: 0; border-collapse: collapse; width: 100%; font-size: 13px; white-space: nowrap; }
+.rich-text .md-table th { font-weight: 600; background: var(--accent-soft); }
+.rich-text .md-table td, .rich-text .md-table th { padding: 9px 13px; border-bottom: 1px solid var(--line); text-align: left; overflow-wrap: normal; }
+.rich-text .md-table tr:last-child td { border-bottom: 0; }
+.rich-text .md-equation { margin: 16px 0; border: 1px solid var(--line); background: var(--md-code-bg, var(--soft)); border-radius: 10px; min-width: 0; overflow: hidden; }
+.rich-text .md-equation-body { overflow-x: auto; padding: 14px 18px; max-width: 100%; }
+.rich-text .katex-display { margin: 8px 0; }
+.rich-text .katex { font-size: 1.08em; }
+.rich-text .md-equation-tools { display: flex; justify-content: flex-end; padding: 0 8px 5px; }
+.rich-text .math-copy { font-size: 11px; }
+.rich-text .md-math-error { font-size: 12px; overflow-wrap: anywhere; color: var(--muted); }
+.rich-text div.md-math-error { margin: 14px 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.rich-text .md-math-error code { white-space: pre-wrap; }
+.rich-text .md-math-error .math-copy { display: block; margin-top: 8px; }
+.rich-text .md-table:focus-visible, .rich-text .md-equation-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (max-width: 680px) { .rich-text h1 { font-size: 20px; } .rich-text h2 { font-size: 17px; } }

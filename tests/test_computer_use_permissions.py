@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from companion_v01.computer_use.contracts import COMPUTER_USE_TOOL_SPEC
-from companion_v01.computer_use.dispatch import dispatch
-from companion_v01.computer_use.session import dispatch_control
-from companion_v01.local_capability_config import save_capability_approval_mode
-from companion_v01.tool_invocation import ToolInvocation
+from companion_v01.execution.desktop.dispatch import dispatch
+from companion_v01.execution.desktop.context import dispatch_control
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.tools.protocol.invocation import ToolInvocation
 
 
 class ComputerUsePermissionTests(unittest.TestCase):
@@ -42,9 +42,9 @@ class ComputerUsePermissionTests(unittest.TestCase):
             return SimpleNamespace(status="succeeded", data={"ok": True, "action_state": "executed"})
         invocation = ToolInvocation(id="fixture", name="computer_use", arguments={"action": action},
                                     execution_receipt={"instance_id": "fixture-device"})
-        with patch("companion_v01.tool_orchestration.permissions._create_satellite_approval_request", return_value="fixture-approval") as create, \
-             patch("companion_v01.tool_orchestration.permissions._satellite_ask_result", return_value=("ask", "envelope")) as ask, \
-             patch("companion_v01.tool_orchestration.permissions._satellite_blocked_result", side_effect=lambda spec, call, reason: ("blocked", reason)):
+        with patch('companion_v01.tools.execution.permissions._create_satellite_approval_request', return_value="fixture-approval") as create, \
+             patch('companion_v01.tools.execution.permissions._satellite_ask_result', return_value=("ask", "envelope")) as ask, \
+             patch('companion_v01.tools.execution.permissions._satellite_blocked_result', side_effect=lambda spec, call, reason: ("blocked", reason)):
             result, stopped = dispatch(self.engine, broker=SimpleNamespace(execute=execute), spec=COMPUTER_USE_TOOL_SPEC,
                 invocation=invocation, profile_user_id="qq_group_shared_fixture", session_id="s", client_context=None,
                 request_context={} if actor is None else {"actor_profile_user_id": actor})

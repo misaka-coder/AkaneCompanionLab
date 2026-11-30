@@ -7,11 +7,11 @@ import unittest
 from akane_plugin import Plugin
 from akane_plugin.events import Event
 from capcore import CapabilityResult, InvocationContext
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_resources import current_resource_invocation
-from tests.test_plugin_host import CAPABILITY_ID, PLUGIN_ID, FakeAdapter, FakeEntryPoint, FakePlugin, _entry_point_for, _host
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.resources import current_resource_invocation
+from tests.support.plugin_host import CAPABILITY_ID, PLUGIN_ID, FakeAdapter, FakeEntryPoint, FakePlugin, _entry_point_for, _host
 
 
 class ScopeProvider:

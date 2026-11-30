@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import unittest
 from tests.desktop_pet_source import read_pet_runtime_source, read_pet_module, read_workshop_source, read_realtime_voice_source
-from tests.desktop_pet_source import read_control_center_bridge_source, read_workspace_source
+from tests.desktop_pet_source import read_workspace_source
 from tests.tauri_character_source import read_tauri_character_source, read_tauri_function
 from pathlib import Path
 
@@ -14,48 +14,15 @@ ROOT = Path(__file__).resolve().parents[1]
 def _read(path: str) -> str:
     if path == "desktop_pet_next/src/workspace.js":
         return read_workspace_source()
-    if path == "desktop_pet_next/src/control-center-v2/bridge.js":
-        return read_control_center_bridge_source()
     if path == "desktop_pet_next/src/main.js":
         return read_pet_runtime_source()
     if path == "desktop_pet_next/src/realtime-voice-client.js":
         return read_realtime_voice_source()
-    if path == "desktop_pet_next/src/control-center/data-sources.js":
-        return _read_control_center_data_source()
-    if path == "desktop_pet_next/src/control-center-v2/view-model.js":
-        return _read_control_center_namespace(path, "desktop_pet_next/src/control-center-v2/view-model")
     if path == "desktop_pet_next/src/workshop.js":
         return read_workshop_source()
     if path == "desktop_pet_next/src-tauri/src/main.rs":
         return read_tauri_character_source()
     return (ROOT / path).read_text(encoding="utf-8")
-
-
-def _read_control_center_data_source() -> str:
-    return _read_control_center_namespace(
-        "desktop_pet_next/src/control-center/data-sources.js",
-        "desktop_pet_next/src/control-center/data-source",
-    )
-
-
-def _read_control_center_namespace(entry: str, directory: str) -> str:
-    """Keep source contracts attached to the facade's reachable implementation."""
-    namespace = (ROOT / directory).resolve()
-    command_contract = (ROOT / "desktop_pet_next/src/control-center/settings-command-contract.js").resolve()
-    pending = [ROOT / entry]
-    seen, sources = set(), []
-    while pending:
-        path = pending.pop().resolve()
-        if path in seen:
-            continue
-        seen.add(path)
-        source = path.read_text(encoding="utf-8")
-        sources.append(source)
-        for relative in re.findall(r'\bfrom\s+["\'](\.[^"\']+)["\']', source):
-            dependency = (path.parent / relative).resolve()
-            if dependency.is_relative_to(namespace) or dependency == command_contract:
-                pending.append(dependency)
-    return "\n".join(sources)
 
 
 class DesktopPetFrontendContractTests(unittest.TestCase):
@@ -66,7 +33,7 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         from inspect import getsource
         from companion_v01.engine import AkaneMemoryEngine
         backend = getsource(AkaneMemoryEngine._build_tool_working_stream_event)
-        tool_rounds = _read("companion_v01/engine_services/tool_rounds.py")
+        tool_rounds = _read("companion_v01/tools/results/events.py")
         self.assertIn("build_tool_working_stream_event", backend)
         self.assertIn('"type": "assistant_working"', tool_rounds)
 
@@ -85,30 +52,29 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn('type === "turn_queued"', source)
         self.assertIn("这条消息已排队，稍后会继续回复。", source)
 
-    def test_control_center_settings_have_explicit_v2_owners(self) -> None:
-        sources = _read("desktop_pet_next/src/control-center/data-sources.js")
-        bridge = _read("desktop_pet_next/src/control-center-v2/bridge.js")
-        model_page = _read("desktop_pet_next/src/control-center-v2/components/model.js")
-        abilities_page = _read("desktop_pet_next/src/control-center-v2/components/abilities.js")
-        system_page = _read("desktop_pet_next/src/control-center-v2/components/system.js")
+    def test_workbench_settings_own_model_capabilities_and_device_control(self) -> None:
+        model_ts = _read("desktop_pet_next/src/workbench/settings/model.ts")
+        model_page = _read("desktop_pet_next/src/workbench/settings/pages/ModelPage.vue")
+        capabilities_ts = _read("desktop_pet_next/src/workbench/settings/capabilities.ts")
+        capabilities_page = _read("desktop_pet_next/src/workbench/settings/pages/CapabilitiesPage.vue")
+        device_ts = _read("desktop_pet_next/src/workbench/settings/device-control.ts")
+        system_page = _read("desktop_pet_next/src/workbench/settings/pages/SystemPage.vue")
 
-        self.assertIn("readModelService", sources)
-        self.assertIn("runModelServiceAction", sources)
-        self.assertIn("runModelServiceBridgeAction", bridge)
+        self.assertIn("readModelService", model_ts)
+        self.assertIn("testModelConnection", model_ts)
         self.assertIn("hasApiKey", model_page)
         self.assertNotIn("apiKeyValue", model_page)
-        self.assertIn("abilities.approvalPolicy.save", abilities_page)
-        self.assertIn('data-capability-form="provider"', abilities_page)
-        self.assertIn('data-capability-form="mcp"', abilities_page)
-        self.assertIn('data-capability-form="workflow"', abilities_page)
-        self.assertIn("Skill 操作手册", abilities_page)
-        self.assertIn("abilities.skills.openFolder", abilities_page)
-        self.assertIn("abilities.approvalRequest.decide", _read("desktop_pet_next/src/control-center/action-router.js"))
-        self.assertIn("item.actionId", system_page)
+        self.assertIn("saveApprovalFamilyMode", capabilities_ts)
+        self.assertIn("decideApprovalRequest", capabilities_ts)
+        self.assertIn("saveProviderConfig", capabilities_ts)
+        self.assertIn("saveMcpServerConfig", capabilities_ts)
+        self.assertIn("saveWorkflowConfig", capabilities_ts)
+        self.assertIn("openSkillsDir", capabilities_page)
+        self.assertIn("createDeviceControlController", device_ts)
+        self.assertIn("电脑操作与个人 Chrome", system_page)
 
     def test_next_music_queue_has_visible_management_surfaces(self) -> None:
         main_source = _read("desktop_pet_next/src/main.js")
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/components/overview.js")
         workspace_source = _read("desktop_pet_next/src/workspace.js")
         workspace_html = _read("desktop_pet_next/workspace.html")
         tauri_source = _read("desktop_pet_next/src-tauri/src/main.rs")
@@ -155,11 +121,6 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn("async fn prepare_audio_asset", tauri_source)
         self.assertIn("spawn_blocking(move ||", tauri_source)
         self.assertIn("fn prepare_audio_asset_blocking", tauri_source)
-        self.assertIn("function renderMusic(state, vm)", control_center_source)
-        self.assertIn('class="music-card glass-panel"', control_center_source)
-        self.assertIn('renderActionButton(state, vm, "music.togglePlayback"', control_center_source)
-        self.assertNotIn("data-music-progress-track", control_center_source)
-        self.assertNotIn("data-music-volume-track", control_center_source)
         self.assertIn('id="workspace-music"', workspace_html)
         self.assertIn("renderMusicPanel", workspace_source)
         self.assertIn("buildMusicLyricText", workspace_source)
@@ -384,13 +345,13 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertNotIn("fs::remove_file(path)", writer_source)
 
     def test_character_pack_install_commands_remain_owned_by_tauri_and_workshop(self) -> None:
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/components/overview.js")
+        character_page = _read("desktop_pet_next/src/workbench/settings/pages/CharacterPage.vue")
         workshop_source = _read("desktop_pet_next/src/workshop.js")
         tauri_source = _read("desktop_pet_next/src-tauri/src/main.rs")
         main_source = _read("desktop_pet_next/src/main.js")
 
-        self.assertIn('"character.openWorkshop"', control_center_source)
-        self.assertNotIn("characterImportZip", control_center_source)
+        self.assertIn("openWorkshop", character_page)
+        self.assertNotIn("characterImportZip", character_page)
         self.assertIn('invoke("install_character_pack_zip_bytes"', workshop_source)
         self.assertIn('invoke("open_character_packs_folder"', workshop_source)
         self.assertIn("fn install_character_pack_zip", tauri_source)
@@ -425,81 +386,47 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn('folder.toLowerCase() === "_local"', validator_source)
 
     def test_next_settings_exposes_readonly_desktop_diagnostics(self) -> None:
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/components/system.js")
-        bridge = _read("desktop_pet_next/src/control-center-v2/bridge.js")
-        data_source = _read("desktop_pet_next/src/control-center/data-sources.js")
-        control_center_css = _read("desktop_pet_next/src/control-center-v2/styles.css")
+        system_ts = _read("desktop_pet_next/src/workbench/settings/system.ts")
+        system_page = _read("desktop_pet_next/src/workbench/settings/pages/SystemPage.vue")
+        host_ts = _read("desktop_pet_next/src/workbench/transport/host.ts")
 
-        self.assertIn("@tauri-apps/plugin-http", bridge)
-        self.assertIn("export function renderSystem", control_center_source)
-        self.assertIn("ccv2-system", control_center_source)
-        self.assertIn('buildBackendUrl(botBaseUrl, "/desktop-pet/diagnostics"', data_source)
-        self.assertIn("character_pack_id", data_source)
-        self.assertIn("real_user_id", data_source)
-        self.assertIn(".ccv2-system", control_center_css)
+        self.assertIn("@tauri-apps/plugin-http", host_ts)
+        self.assertIn("readSystem", system_ts)
+        self.assertIn("/control-center/snapshot", system_ts)
+        self.assertIn("system-page", system_page)
 
-    def test_control_center_abilities_reads_capability_catalog_as_dashboard(self) -> None:
-        data_source = _read("desktop_pet_next/src/control-center/data-sources.js")
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/components/abilities.js")
-        control_center_css = _read("desktop_pet_next/src/control-center-v2/styles.css")
-        runtime_probe = _read("desktop_pet_next/scripts/control-center-runtime-probe.mjs")
+    def test_workbench_abilities_reads_capability_routes_without_retired_control_center(self) -> None:
+        capabilities_ts = _read("desktop_pet_next/src/workbench/settings/capabilities.ts")
+        capabilities_page = _read("desktop_pet_next/src/workbench/settings/pages/CapabilitiesPage.vue")
 
-        self.assertIn('buildBackendUrl(baseUrl, "/capabilities"', data_source)
-        self.assertIn("approvalPolicyBackendActionIds", data_source)
-        self.assertIn("abilities.approvalPolicy.save", control_center_source)
-        self.assertIn("data-approval-mode", control_center_source)
-        self.assertIn("能力目录还没有同步", control_center_source)
-        self.assertIn(".ccv2-abilities", control_center_css)
-        self.assertIn("capabilityCatalog", runtime_probe)
-        self.assertFalse((ROOT / "desktop_pet_next/src/control-center/data-adapter.js").exists())
-        self.assertFalse((ROOT / "desktop_pet_next/src/control-center/mock-data.js").exists())
-        self.assertFalse((ROOT / "desktop_pet_next/src/control-center/snapshot-schema.js").exists())
-        self.assertFalse((ROOT / "desktop_pet_next/src/control-center/action-surface-contract.js").exists())
+        self.assertIn('skills: "/capabilities/skills"', capabilities_ts)
+        self.assertIn("saveApprovalFamilyMode", capabilities_ts)
+        self.assertIn("applyFamilyMode", capabilities_page)
+        self.assertIn(".capabilities-page", capabilities_page)
+        self.assertFalse((ROOT / "desktop_pet_next/control-center-lab.html").exists())
+        self.assertFalse((ROOT / "desktop_pet_next/control-center-v2.html").exists())
+        self.assertFalse((ROOT / "desktop_pet_next/settings.html").exists())
+        self.assertFalse((ROOT / "desktop_pet_next/src/control-center").exists())
+        self.assertFalse((ROOT / "desktop_pet_next/src/control-center-v2").exists())
 
-    def test_next_settings_uses_control_center_navigation_layout(self) -> None:
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/components/shell.js")
-        control_center_index = _read("desktop_pet_next/src/control-center-v2/index.js")
-        control_center_html = _read("desktop_pet_next/control-center-lab.html")
-        compatibility_html = _read("desktop_pet_next/settings.html")
-        v2_compatibility_html = _read("desktop_pet_next/control-center-v2.html")
-        control_center_css = _read("desktop_pet_next/src/control-center-v2/styles.css")
+    def test_next_settings_redirects_into_workbench_settings_shell(self) -> None:
+        workbench_html = _read("desktop_pet_next/workbench.html")
+        workbench_app = _read("desktop_pet_next/src/workbench/App.vue")
+        settings_nav = _read("desktop_pet_next/src/workbench/settings/SettingsNav.vue")
         tauri_source = _read("desktop_pet_next/src-tauri/src/main.rs")
         tauri_capabilities = _read("desktop_pet_next/src-tauri/capabilities/default.json")
 
-        self.assertIn('id="app"', control_center_html)
-        self.assertIn('src="/src/control-center-v2/index.js"', control_center_html)
-        self.assertFalse((ROOT / "desktop_pet_next/src/control-center-lab.js").exists())
-        self.assertIn("export function renderControlCenterShell", control_center_source)
-        self.assertIn("renderOverview", control_center_source)
-        self.assertIn("renderModelService", control_center_source)
-        self.assertIn("renderCharacterAppearance", control_center_source)
-        self.assertIn("renderSystem", control_center_source)
-        self.assertIn('class="ccv2-rail"', control_center_source)
-        self.assertIn('class="window-actions"', control_center_source)
-        self.assertIn('"window.minimize"', control_center_source)
-        self.assertIn('"window.maximize"', control_center_source)
-        self.assertIn('"window.close"', control_center_source)
-        self.assertIn("initialPageFromLocation", control_center_index)
-        self.assertIn(".ccv2-rail", control_center_css)
-        self.assertIn(".window-actions", control_center_css)
-        self.assertIn("./control-center-lab.html", compatibility_html)
-        self.assertIn("window.location.replace(target.href)", compatibility_html)
-        self.assertNotIn("/src/settings.js", compatibility_html)
-        self.assertIn("control-center-lab.html", v2_compatibility_html)
-        self.assertNotIn('id="app"', v2_compatibility_html)
-        self.assertIn(".inner_size(1080.0, 720.0)", tauri_source)
-        self.assertIn(".min_inner_size(760.0, 560.0)", tauri_source)
-        self.assertIn(".decorations(false)", tauri_source)
+        self.assertIn('id="workbench-app"', workbench_html)
+        self.assertIn("SettingsView", workbench_app)
+        self.assertIn("SettingsNav", workbench_app)
+        self.assertIn("设置导航", settings_nav)
+        self.assertIn("akane-workbench-open-settings", tauri_source)
         self.assertNotIn("AKANE_LEGACY_SETTINGS", tauri_source)
-        self.assertIn('"control-center-lab.html?page=model"', tauri_source)
-        self.assertIn('"control-center-lab.html"', tauri_source)
+        self.assertNotIn("control-center-lab.html", tauri_source)
         self.assertNotIn("AKANE_CONTROL_CENTER_ENTRY", tauri_source)
         self.assertIn("core:window:allow-close", tauri_capabilities)
         self.assertIn("core:window:allow-minimize", tauri_capabilities)
         self.assertIn("core:window:allow-toggle-maximize", tauri_capabilities)
-        self.assertFalse((ROOT / "desktop_pet_next/src/settings.js").exists())
-        self.assertFalse((ROOT / "desktop_pet_next/src/settings.css").exists())
-        self.assertFalse((ROOT / "desktop_pet_next/src/control-center-lab.css").exists())
 
     def test_next_character_workshop_repair_contracts(self) -> None:
         main_source = _read("desktop_pet_next/src/main.js")
@@ -556,7 +483,7 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn("slot_mapping_path_invalid", workshop_source)
         self.assertIn("ComfyUI 请求失败", workshop_source)
         self.assertIn("function renderPortraitCutoutStatus()", workshop_source)
-        self.assertIn('invoke("open_settings_window")', workshop_source)
+        self.assertIn('invoke("open_settings_window", { page: "capabilities" })', workshop_source)
         self.assertNotIn("/capabilities/workflows/run", workshop_source)
         self.assertNotIn("workshop.portrait.cutout/run", workshop_source)
         self.assertNotIn("executePortraitCutout", workshop_source)
@@ -726,8 +653,7 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
 
     def test_next_character_runtime_state_is_pack_scoped(self) -> None:
         main_source = _read("desktop_pet_next/src/main.js")
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/bridge.js")
-        data_sources = _read("desktop_pet_next/src/control-center/data-sources.js")
+        host_ts = _read("desktop_pet_next/src/workbench/transport/host.ts")
         tauri_source = _read("desktop_pet_next/src-tauri/src/main.rs")
 
         self.assertIn("characters: {}", main_source)
@@ -775,40 +701,8 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn('emitTo("workspace", SETTINGS_SNAPSHOT_EVENT, payload)', main_source)
         self.assertIn("settingsBridgeRegistered = true;\n  // Close the startup race", main_source)
         self.assertIn("await broadcastSettingsSnapshot();", main_source)
-        self.assertIn("emit: emitMainEvent", control_center_source)
-        self.assertIn('targetLabel: "main"', control_center_source)
-        self.assertIn("createTargetedEventEmitter", control_center_source)
-        self.assertEqual(
-            control_center_source.count(
-                'await host.requestSnapshot();'
-            ),
-            2,
-        )
-        self.assertNotIn('emitMainEvent({ command: "requestSnapshot" })', control_center_source)
-        self.assertIn('requestSnapshot: () => emitMainEvent(SETTINGS_COMMAND_EVENT, { command: "requestSnapshot" })', control_center_source)
-        self.assertIn(
-            "const [capabilitiesCatalog, voiceProfilesCatalog, approvalRequestsCatalog] = await Promise.all([",
-            data_sources,
-        )
-        self.assertIn("const [next, modelRuntime, botCatalog] = await Promise.all([", control_center_source)
-        self.assertIn("await refreshChatSession();", control_center_source)
-        self.assertIn("loadOlderChatMessages", control_center_source)
-        self.assertIn("mergeChatSessions", control_center_source)
-        self.assertIn('buildBackendUrl(botBaseUrl, "/sessions/messages"', data_sources)
-        self.assertIn('inferLatencyLabel(runtimeMetrics, ["tts", "asr"])', data_sources)
-        self.assertIn('inferLatencyLabel(runtimeMetrics, ["capabilities.catalog"])', data_sources)
-        self.assertNotIn('import * as mockData from "./mock-data.js";', data_sources)
-        self.assertIn('const kind = options.kind || CONTROL_CENTER_SOURCE_KIND.backend;', data_sources)
-        self.assertNotIn("if (kind === CONTROL_CENTER_SOURCE_KIND.mock)", data_sources)
-        self.assertNotIn("...mockData", data_sources)
-        self.assertNotIn('"预留"', data_sources)
-        self.assertNotIn("buildPerceptionRuntimePatch", data_sources)
-        self.assertNotIn("buildAdvancedAbilityOverview", data_sources)
-        self.assertNotIn("buildAbilityWorkflows", data_sources)
-        self.assertNotIn('"Live2D 预留状态"', data_sources)
-        self.assertIn("withLiveRuntime", control_center_source)
-        self.assertIn("buildCharacterRuntimePatchFromSettingsSnapshot", control_center_source)
-        self.assertIn("buildMusicRuntimePatch", control_center_source)
+        self.assertIn('emitTo("main", SETTINGS_COMMAND_EVENT, payload)', host_ts)
+        self.assertIn("setCharacterPack", host_ts)
         self.assertIn("characterRuntimeKey: getCharacterRuntimeKey(state.characterPackId)", main_source)
         self.assertIn("characters: buildCharacterRuntimeSnapshot()", main_source)
         self.assertIn("characters: HashMap<String, CharacterRuntimeState>", tauri_source)
@@ -827,14 +721,11 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn('const BOUND_BOT_ID_ENV: &str = "AKANE_BOUND_BOT_ID"', rust_source)
         self.assertIn("normalize_pet_binding_ids(", rust_source)
 
-    def test_control_center_selects_one_bound_bot_for_all_desktop_surfaces(self) -> None:
+    def test_desktop_surfaces_share_bound_bot_routing(self) -> None:
         main_source = _read("desktop_pet_next/src/main.js")
         panel_source = _read("desktop_pet_next/src/panel.js")
         workspace_source = _read("desktop_pet_next/src/workspace.js")
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/components/overview.js")
-        control_center_bridge = _read("desktop_pet_next/src/control-center-v2/bridge.js")
-        data_source = _read("desktop_pet_next/src/control-center/data-sources.js")
-        action_router = _read("desktop_pet_next/src/control-center/action-router.js")
+        workbench_data = _read("desktop_pet_next/src/workbench/settings/data.ts")
         bot_routing = _read("desktop_pet_next/src/bot-routing.js")
 
         self.assertIn('case "setBoundBot"', main_source)
@@ -842,13 +733,7 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn("scopeBackendEndpointToBoundBot", main_source)
         self.assertIn("botScopedPath(state.boundBotId", panel_source)
         self.assertIn("botScopedPath(state?.boundBotId", workspace_source)
-        self.assertIn("data-bound-bot-select", control_center_source)
-        self.assertIn('actionId === "settings.selectBot"', control_center_bridge)
-        self.assertIn("createDataSource = createControlCenterDataSource", control_center_bridge)
-        self.assertIn("createDataSource(sourceOptions)", control_center_bridge)
-        self.assertIn("readBotCatalog", data_source)
-        self.assertIn('settingsSelectBot: "settings.selectBot"', action_router)
-        self.assertIn('CONTROL_CENTER_ACTIONS.settingsSelectBot]: "setBoundBot"', data_source)
+        self.assertIn("/api/bots/${encodeURIComponent(state.boundBotId)}", workbench_data)
         self.assertIn("export function botScopedPath", bot_routing)
         self.assertIn('endpoint.startsWith("/api/qq/")', bot_routing)
 
@@ -946,9 +831,6 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
 
     def test_next_system_media_awareness_is_read_only_activity_context(self) -> None:
         main_source = _read("desktop_pet_next/src/main.js")
-        data_sources = _read("desktop_pet_next/src/control-center/data-sources.js")
-        control_center_source = _read("desktop_pet_next/src/control-center-v2/components/overview.js")
-        control_center_view_model = _read("desktop_pet_next/src/control-center-v2/view-model.js")
         tauri_source = _read("desktop_pet_next/src-tauri/src/main.rs")
         cargo_toml = _read("desktop_pet_next/src-tauri/Cargo.toml")
 
@@ -975,17 +857,6 @@ class DesktopPetFrontendContractTests(unittest.TestCase):
         self.assertIn("systemMedia: summarizeSystemMedia()", main_source)
         self.assertIn("systemLyrics: summarizeSystemMediaLyrics()", main_source)
         self.assertIn("lyric_status:", main_source)
-        self.assertIn('controlTarget === "system"', data_sources)
-        self.assertIn("legacySystemTrack", data_sources)
-        self.assertIn("!Boolean(musicSnapshot.paused)", data_sources)
-        self.assertIn("!Boolean(localDisplayName)", data_sources)
-        self.assertIn("!Number(musicSnapshot.queueCount)", data_sources)
-        self.assertIn("normalizeSystemMediaRuntime", data_sources)
-        self.assertIn("lyricsReasonLabel", data_sources)
-        self.assertIn("statusDetail", data_sources)
-        self.assertIn("陪伴播放", control_center_source)
-        self.assertIn("deriveMusic", control_center_view_model)
-        self.assertIn("musicRuntime.bottomStatus", control_center_view_model)
 
         self.assertIn("struct SystemMediaSnapshot", tauri_source)
         self.assertIn("fn read_current_system_media_windows", tauri_source)
@@ -1058,26 +929,6 @@ class ProjectWorkspacePickerContractTests(unittest.TestCase):
         self.assertIn("blocking_pick_folder", tauri_source)
         self.assertIn('"host_directory": directory.to_string_lossy()', tauri_source)
         self.assertIn("project_binding_requires_local_backend", tauri_source)
-
-
-class ListeningTogetherT6FrontendContractTests(unittest.TestCase):
-    """T6A: Verify mood phrase display wiring in the canonical V2 overview."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        base = Path(__file__).parent.parent / "desktop_pet_next" / "src"
-        cls.cc_src = (base / "control-center-v2" / "components" / "overview.js").read_text(encoding="utf-8")
-
-    def test_mood_phrase_from_emotion_function_exists(self) -> None:
-        self.assertIn("function moodPhraseFromEmotion(", self.cc_src)
-
-    def test_mood_line_class_in_render_template(self) -> None:
-        self.assertIn('class="mood-line"', self.cc_src)
-
-    def test_current_expression_referenced_in_render(self) -> None:
-        view_model = _read("desktop_pet_next/src/control-center-v2/view-model.js")
-        self.assertIn("currentExpression", view_model)
-        self.assertIn("vm.character.emotion", self.cc_src)
 
 
 class FloatingPanelHandoffContractTests(unittest.TestCase):

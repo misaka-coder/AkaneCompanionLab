@@ -1,4 +1,4 @@
-"""Intercept actual provider serialization over three steps with real MemCore."""
+"""Intercept pixel serialization and independently project the loaded manual with real MemCore."""
 import json
 import tempfile
 import time
@@ -6,21 +6,21 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.capability_discovery import build_capability_discovery_handlers
-from companion_v01.tool_handlers.computer_use import ComputerUseToolHandler
-from companion_v01.tool_handlers.core import ToolExecutionContext,ToolExecutionResult
-from companion_v01.tool_invocation import NATIVE_OPENAI,TOOL_SOURCE_FIELD
-from companion_v01.computer_use.media import extract_images
-from companion_v01.computer_use.contracts import GUIDE_VERSION
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.tools.exposure.discovery import build_capability_discovery_handlers
+from companion_v01.tools.handlers.computer_use import ComputerUseToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
+from companion_v01.tools.protocol.invocation import NATIVE_OPENAI, TOOL_SOURCE_FIELD
+from companion_v01.execution.desktop.media import extract_images
+from companion_v01.skills.registry import SkillRegistry
 from companion_v01.computer_use.presentation import feedback
 import tests.test_computer_use as image_fixture
-from tests.test_memcore_integration import _FakeLLM,_FakeEmbeddingProvider
+from tests.support.memcore import _FakeLLM,_FakeEmbeddingProvider
 
 
 class ComputerUseProjectionTests(unittest.TestCase):
-    def test_three_serialized_requests_have_latest_pixels_and_one_visible_guide(self):
+    def test_three_serialized_requests_have_latest_pixels_and_one_loaded_manual(self):
         with tempfile.TemporaryDirectory() as directory:
             manager=MemcoreManager(backend="memcore",storage_path=Path(directory)/"memory.db",visible_scope="conversation",
                 enable_flavor=True,shadow_compare=False,llm=_FakeLLM(),embedding_provider=_FakeEmbeddingProvider())
@@ -31,13 +31,20 @@ class ComputerUseProjectionTests(unittest.TestCase):
                 engine.llm=SimpleNamespace(supports_request_observer=True)
                 runtime=LLMRuntime.__new__(LLMRuntime);bundle=SimpleNamespace(client=SimpleNamespace(_akane_protocol="responses",protocol="responses"),model="test-no-network")
                 history=[];state={};wire=[];measurements=[]
-                handlers,_=build_capability_discovery_handlers({"computer_use":ComputerUseToolHandler()},profile_user_id="owner",session_id="s")
-                context=ToolExecutionContext(profile_user_id="owner",session_id="s",now_ts=100,visual_payload={})
+                registry=SkillRegistry(bundled_root=Path(__file__).parents[1]/"skills",
+                    managed_root=Path(directory)/"managed",execution_workspace_root=Path(directory))
+                handlers,_=build_capability_discovery_handlers({"computer_use":ComputerUseToolHandler()},profile_user_id="owner",session_id="s",skill_registry=registry)
+                context=ToolExecutionContext(profile_user_id="owner",session_id="s",now_ts=100,visual_payload={},client_mode="desktop_pet")
 
                 def append(name,result,index):
                     batch=manager.record_tool_batch(exchanges=[{"tool_name":name,"tool_call_id":f"call-{index}","tool_input":{"action":"observe"} if name=="computer_use" else {"capability_ids":["computer_use"]},
                         "result":result.followup_context,"source":name,"timestamp":101+index,"source_id_prefix":f"step-{index}","result_status":"success"}],turn_id=opened["turn_id"],**identity)
                     trace=[source for entry in batch["exchanges"] for source in (entry["tool_use_source_id"],entry["tool_result_source_id"])]
+                    if result.tool_instruction_documents:
+                        instructions=manager.append_tool_instructions(documents=result.tool_instruction_documents,
+                            anchor_source_id=trace[-1],client_mode=result.tool_instruction_client_mode,**identity)
+                        self.assertTrue(instructions["ok"],instructions)
+                        trace.extend(instructions.get("source_ids") or [])
                     media=engine._record_memcore_tool_media_input(model_image_inputs=result.model_image_inputs,related_source_ids=trace,now_ts=101+index,memcore_turn_id=opened["turn_id"],**identity)
                     projection=engine._append_tool_history_batch(tool_history_turns=history,items=[({"type":name,TOOL_SOURCE_FIELD:NATIVE_OPENAI},result,result.followup_context)],
                         trace_source_ids=trace,media_source_ids=media,model_image_inputs=result.model_image_inputs,provider_profile="responses",
@@ -73,10 +80,12 @@ class ComputerUseProjectionTests(unittest.TestCase):
                     for fact in (f"ctx-{step}",f"shot-{step}","columns-v1","synthetic_capture_incomplete","unknown","partial"):
                         self.assertIn(fact,serialized)
                     self.assertIsInstance(data["elements"],list)
-                    self.assertEqual(serialized.count(f"computer_use guide v{GUIDE_VERSION}"),1)
+                    visible=manager.build_context_projection(provider_profile="responses",tool_instruction_client_mode="desktop_pet",**identity)
+                    self.assertEqual(json.dumps(visible.get("payloads") or [],ensure_ascii=False).count("# PC Use"),1)
                     reloaded=handlers["capability_load"].execute(call={"type":"capability_load","capability_ids":["computer_use"]},
-                        context=SimpleNamespace(request_context={"_host_visible_tool_history":state["visible_tool_history"]}))
-                    self.assertIn('"already_visible":true',reloaded.followup_context)
+                        context=context)
+                    self.assertEqual(len(reloaded.tool_instruction_documents),1)
+                    append("capability_load",reloaded,step+10)
                     measurements.append({"step":step,"images":1,"characters":len(serialized),"elapsed_ms":round((time.monotonic()-start)*1000),"guides":1})
                 durable=manager.build_context_projection(provider_profile="responses",**identity)
                 self.assertNotIn("PIXELS_",json.dumps(durable))

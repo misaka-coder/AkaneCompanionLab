@@ -1,20 +1,20 @@
-"""Focused tests: video-understanding Skill over the real exec_run -> gen_* -> load_material loop.
+"""Focused tests: video-understanding Skill over the real run_command -> gen_* -> load_images loop.
 
 Covers the QQ video understanding closure slice:
   1. video-understanding is visible in the bundled Skill catalog.
   2. Skill body is a real workflow (ffprobe probe, contact-sheet overview,
-     timestamped deep-read frames, output_globs -> gen_*, load_material,
+     timestamped deep-read frames, output_globs -> gen_*, load_images,
      installed transcription, honest fallbacks)
      and leaks no absolute path.
   3. Real ffmpeg E2E: a QQ-style video attachment (kind=file, file_* handle)
-     is probed with ffprobe through exec_run.
+     is probed with ffprobe through run_command.
   4. Real ffmpeg E2E: frames are extracted, registered as gen_*, and
-     load_material returns real image data for the multimodal round.
-  5. load_material on the raw video handle is an honest unresolved (no fake image).
+     load_images returns real image data for the multimodal round.
+  5. load_images on the raw video handle is an honest unresolved (no fake image).
   6. A legacy vid_* handle is rejected before the command runs (contract fix).
   7. Failed extraction registers no fake gen_* handle.
-  8. The load_skill + exec_run + load_material round survives MemCore settlement
-     and is reloadable via open_memory without path leaks.
+  8. The load_skill + run_command + load_images round remains reloadable from a
+     historical MemCore projection via open_memory without path leaks.
 """
 
 from __future__ import annotations
@@ -27,23 +27,24 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.execution_resources import ExecutionResourceBridge
-from companion_v01.execution_run import ExecutionRunOwner
-from companion_v01.execution_specs import (
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.execution.resources.bridge import ExecutionResourceBridge
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.execution.contracts import (
     ARTIFACT_STATUS_NOT_REGISTERED,
     ARTIFACT_STATUS_REGISTERED,
     EXEC_STATUS_COMPLETED,
     EXEC_STATUS_FAILED,
 )
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.image_materials import SessionImageMaterialResolver
-from companion_v01.local_capability_config import save_capability_approval_modes
-from companion_v01.skill_runtime import SkillRegistry, SKILL_BUNDLED_MOUNT
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.materials.references.images import SessionImageMaterialResolver
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
+from companion_v01.skills.registry import SkillRegistry
+from companion_v01.skills.contracts import SKILL_BUNDLED_MOUNT
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.attachments import LoadMaterialToolHandler
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.execution import ExecRunToolHandler
+from companion_v01.tools.handlers.attachments import LoadMaterialToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.execution import ExecRunToolHandler, ExecStatusToolHandler
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -115,21 +116,21 @@ class VideoUnderstandingCatalogTests(unittest.TestCase):
         self.assertIn("tile=4x3", body)
         self.assertIn("fps=36/DURATION", body)
         self.assertIn("two to five 3x3/4x3 sheets", body)
-        self.assertIn("Load all registered overview", body)
+        self.assertIn("Load registered overview handles", body)
         self.assertIn('output_globs=["overview_*.jpg"]', body)
         self.assertIn("-ss HH:MM:SS", body)
         self.assertIn("t_000s.jpg", body)
         self.assertIn("input_resources", body)
         self.assertIn("output_globs", body)
         self.assertIn("generated_resources", body)
-        self.assertIn("load_material", body)
+        self.assertIn("load_images", body)
         self.assertIn("actually available transcription capability", body)
         self.assertNotIn("transcribe_media", body)
         self.assertIn("open_memory", body)
-        self.assertIn("When NOT to load", body)
-        self.assertIn("exec_run", body)
-        self.assertIn("fresh per-run resource workspace", body)
-        self.assertIn("Repeat the exact video handle", body)
+        self.assertIn("Metadata/conversion tasks use `media-inspect-convert`", body)
+        self.assertIn("run_command", body)
+        self.assertIn("stages handles in a fresh directory", body)
+        self.assertIn("Restage\nthe exact video handle", body)
         self.assertIn('output_globs=["t_*.jpg"]', body)
         self.assertNotIn("python -c", body)
         self.assertNotIn("C:", body)
@@ -147,7 +148,7 @@ class VideoUnderstandingCatalogTests(unittest.TestCase):
 
 
 class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
-    """Items 3-7: real ffprobe/ffmpeg through the exec_run resource path."""
+    """Items 3-7: real ffprobe/ffmpeg through the run_command resource path."""
 
     def setUp(self) -> None:
         if not (_FFMPEG and _FFPROBE):
@@ -173,7 +174,7 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
             profile_user_id="alice",
             modes={"ops": "trusted_auto_allow", "extensions": "trusted_auto_allow"},
         )
-        from companion_v01.execution_local import TrustedLocalExecutor
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
 
         self.provider = TrustedLocalExecutor(
             workspace_root=self.workspace,
@@ -231,7 +232,7 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
     def test_probe_video_specs_through_exec_run(self) -> None:
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": "ffprobe -v error -show_format -show_streams -print_format json inputs/source.mp4",
                 "initial_wait_seconds": 2,
                 "input_resources": [{"handle": self.handle, "as": "inputs/source.mp4"}],
@@ -240,17 +241,30 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
         )
         event = result.stream_events[0]
         self.assertEqual(event["status"], EXEC_STATUS_COMPLETED)
-        self.assertIn('"codec_type": "video"', result.followup_context)
-        self.assertIn('"codec_type": "audio"', result.followup_context)
-        self.assertIn('"width": 320', result.followup_context)
-        self.assertIn('"height": 240', result.followup_context)
-        self.assertIn("duration", result.followup_context)
-        self.assertNotIn(str(self._tmp.name), result.followup_context)
+        # Initial command feedback may omit the middle of ffprobe's JSON.
+        # Inspect the saved output through the same public tool the model uses.
+        task_ref = json.loads(result.followup_context.splitlines()[0])["task_ref"]
+        inspected = ExecStatusToolHandler(
+            execution_provider=self.provider,
+            config_base_dir=Path(self._tmp.name),
+            approval_store=None,
+        ).execute(
+            call={"type": "read_task_output", "task_ref": task_ref,
+                  "output_view": "range", "start_line": 1, "line_count": 200},
+            context=self._context(),
+        )
+        feedback = inspected.followup_context
+        self.assertIn('"codec_type": "video"', feedback)
+        self.assertIn('"codec_type": "audio"', feedback)
+        self.assertIn('"width": 320', feedback)
+        self.assertIn('"height": 240', feedback)
+        self.assertIn("duration", feedback)
+        self.assertNotIn(str(self._tmp.name), feedback)
 
     def test_extract_frames_registers_gen_then_load_material_returns_images(self) -> None:
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": (
                     f'"{sys.executable}" -c "from pathlib import Path; '
                     "Path('outputs').mkdir(parents=True, exist_ok=True)\" && "
@@ -279,7 +293,7 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
 
         loaded = self.material_handler.execute(
             call={
-                "type": "load_material",
+                "type": "load_images",
                 "targets": handles,
                 "purpose": "查看视频关键帧内容",
             },
@@ -297,7 +311,7 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
     def test_multiple_contact_sheets_register_then_load_in_one_visual_round(self) -> None:
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": (
                     "ffmpeg -hide_banner -loglevel error -y -i inputs/source.mp4 "
                     '-vf "fps=6,scale=160:120:force_original_aspect_ratio=decrease,'
@@ -320,7 +334,7 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
 
         loaded = self.material_handler.execute(
             call={
-                "type": "load_material",
+                "type": "load_images",
                 "targets": [item["handle"] for item in resources],
                 "purpose": "两张连续 3x3 视频概览联系表，按文件名及格子从左到右、从上到下查看",
             },
@@ -333,7 +347,7 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
     def test_load_material_on_raw_video_handle_is_honest_unresolved(self) -> None:
         result = self.material_handler.execute(
             call={
-                "type": "load_material",
+                "type": "load_images",
                 "targets": [self.handle],
                 "purpose": "直接看视频内容",
             },
@@ -341,13 +355,14 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
         )
         event = result.stream_events[0]
         self.assertEqual(event["status"], "unavailable")
-        self.assertIn("不要假装看到了原图", result.followup_context)
+        self.assertIn("没有加载到可用原图", result.followup_context)
+        self.assertIn(f"{self.handle}: image_not_found", result.followup_context)
         self.assertEqual(result.model_image_inputs, [])
 
     def test_legacy_vid_handle_is_rejected_before_running(self) -> None:
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": "ffprobe -v error -show_format -show_streams inputs/source.mp4",
                 "initial_wait_seconds": 2,
                 "input_resources": [{"handle": "vid_001", "as": "inputs/source.mp4"}],
@@ -362,7 +377,7 @@ class VideoUnderstandingExecutionLoopTests(unittest.TestCase):
     def test_failed_extraction_registers_no_frames(self) -> None:
         result = self.handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": (
                     "mkdir outputs && ffmpeg -hide_banner -loglevel error -y -i inputs/source.mp4 "
                     "-vf nope -frames:v 2 outputs/frame_%02d.jpg"
@@ -393,13 +408,11 @@ class _FakeEmbeddingProvider:
 
 
 class VideoUnderstandingMemcoreTraceTests(unittest.TestCase):
-    """Item 8: the skill round (load_skill + exec_run + load_material) survives settlement."""
+    """Item 8: historical projection keeps every step of the video skill round."""
 
-    def test_video_round_survives_settlement_and_is_reloadable(self) -> None:
-        import config
-        from unittest.mock import patch
-
-        from companion_v01.memcore_integration.manager import MemcoreManager
+    def test_video_round_reloads_from_historical_projection(self) -> None:
+        from companion_v01.memcore_integration.runtime import MemcoreManager
+        from tests.memcore_historical_projection_fixture import seed_historical_settlement
 
         frame_result = (
             "命令已执行完成（exit_code=0，run_id=execrun_video）。\n"
@@ -409,140 +422,142 @@ class VideoUnderstandingMemcoreTraceTests(unittest.TestCase):
             + "\n需要交付时调用 send_file，不要自动替用户发送。"
         )
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-                manager = MemcoreManager(
-                    backend="memcore",
-                    storage_path=Path(temp_dir) / "video.sqlite3",
-                    visible_scope="conversation",
-                    enable_flavor=False,
-                    shadow_compare=False,
-                    llm=_FakeLLM(),
-                    embedding_provider=_FakeEmbeddingProvider(),
+            manager = MemcoreManager(
+                backend="memcore",
+                storage_path=Path(temp_dir) / "video.sqlite3",
+                visible_scope="conversation",
+                enable_flavor=False,
+                shadow_compare=False,
+                llm=_FakeLLM(),
+                embedding_provider=_FakeEmbeddingProvider(),
+            )
+            try:
+                opened = manager.begin_input_turn(
+                    {"source_id": "user-video", "content": "这个视频讲了什么", "timestamp": 100},
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
                 )
-                try:
-                    opened = manager.begin_input_turn(
-                        {"source_id": "user-video", "content": "这个视频讲了什么", "timestamp": 100},
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    turn_id = str(opened.get("turn_id") or "")
-                    batch = manager.record_tool_batch(
-                        exchanges=[
-                            {
-                                "tool_name": "load_skill",
-                                "tool_call_id": "call-load-skill",
-                                "tool_input": {"name": SKILL_NAME},
-                                "result": f"已加载 Skill {SKILL_NAME}（正文指令）。",
-                                "source": "load_skill",
-                                "timestamp": 101,
-                                "source_id_prefix": "tooltrace-skill",
-                                "result_status": "success",
+                turn_id = str(opened.get("turn_id") or "")
+                batch = manager.record_tool_batch(
+                    exchanges=[
+                        {
+                            "tool_name": "load_skill",
+                            "tool_call_id": "call-load-skill",
+                            "tool_input": {"name": SKILL_NAME},
+                            "result": f"已加载 Skill {SKILL_NAME}（正文指令）。",
+                            "source": "load_skill",
+                            "timestamp": 101,
+                            "source_id_prefix": "tooltrace-skill",
+                            "result_status": "success",
+                        },
+                        {
+                            "tool_name": "run_command",
+                            "tool_call_id": "call-exec-video",
+                            "tool_input": {
+                                "command": (
+                                    "mkdir outputs && ffmpeg -y -i inputs/source.mp4 "
+                                    "-vf fps=1 -frames:v 2 outputs/frame_%02d.jpg"
+                                ),
+                                "input_resources": [{"handle": "file_001", "as": "inputs/source.mp4"}],
+                                "output_globs": ["outputs/frame_*.jpg"],
                             },
-                            {
-                                "tool_name": "exec_run",
-                                "tool_call_id": "call-exec-video",
-                                "tool_input": {
-                                    "command": (
-                                        "mkdir outputs && ffmpeg -y -i inputs/source.mp4 "
-                                        "-vf fps=1 -frames:v 2 outputs/frame_%02d.jpg"
-                                    ),
-                                    "input_resources": [{"handle": "file_001", "as": "inputs/source.mp4"}],
-                                    "output_globs": ["outputs/frame_*.jpg"],
-                                },
-                                "result": frame_result,
-                                "source": "exec_run",
-                                "timestamp": 102,
-                                "source_id_prefix": "tooltrace-video",
-                                "result_status": "success",
-                            },
-                            {
-                                "tool_name": "load_material",
-                                "tool_call_id": "call-load-frames",
-                                "tool_input": {"targets": ["gen_001", "gen_002"], "purpose": "查看关键帧"},
-                                "result": "已把当前会话材料 gen_001, gen_002 的原始图片加载到紧随本结果的视觉证据消息。",
-                                "source": "load_material",
-                                "timestamp": 103,
-                                "source_id_prefix": "tooltrace-frames",
-                                "result_status": "success",
-                            },
-                        ],
-                        turn_id=turn_id,
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    self.assertTrue(batch["ok"], batch)
-                    observation_sids = [
-                        str(item["tool_result_source_id"])
-                        for item in batch["exchanges"]
-                        if item.get("tool_result_source_id")
-                    ]
-                    self.assertEqual(len(observation_sids), 3)
-                    manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    manager.complete_input_turn(
-                        turn_id=turn_id,
-                        assistant_record={"source_id": "assistant-video", "content": "看到了前两秒的画面。", "timestamp": 104},
-                        memory_metadata={},
-                        provider_output_raw="看到了前两秒的画面。",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        provider_profile="openai",
-                        provider_projection={"role": "assistant", "content": "看到了前两秒的画面。"},
-                    )
-                    projection = manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
-                    self.assertEqual(len(tool_payloads), 3)
-                    card_text = "\n".join(str(m.get("content") or "") for m in tool_payloads)
-                    self.assertIn("[compact_reloadable]", card_text)
-                    self.assertIn("tool: exec_run", card_text)
-                    self.assertTrue(any(f"source_id: {sid}" in card_text for sid in observation_sids))
-                    self.assertIn("status: success", card_text)
-                    self.assertIn("已加载 Skill video-understanding", card_text)
-                    self.assertIn("已把当前会话材料 gen_001, gen_002 的原始图片加载到紧随本结果的视觉证据消息", card_text)
-                    self.assertNotIn("run_id=execrun_video", card_text)
-                    self.assertNotIn("y" * 64, card_text)
-                    self.assertNotIn(str(temp_dir), card_text)
-                    self.assertNotIn("C:\\", card_text)
-                    system = manager._get_system(
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    entries = manager._store.get_turn_entries(namespace=system.namespace, turn_id=turn_id)
-                    observations = {
-                        str(getattr(entry, "source_id", "") or ""): entry
-                        for entry in entries
-                        if str(getattr(entry, "source_id", "") or "") in observation_sids
-                    }
-                    self.assertEqual(set(observations), set(observation_sids))
-                    stored = str(dict(observations[observation_sids[1]].payload or {}).get("output") or "")
-                    self.assertIn("run_id=execrun_video", stored)
-                    self.assertIn("gen_001(frame_01.jpg, image/jpeg)", stored)
-                    self.assertIn("frame_02≈1.0s", stored)
-                    self.assertNotIn("C:\\", stored)
-                    expanded = manager.open_memory(
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        arguments={"memory_id": observation_sids[1], "view": "content"},
-                    )
-                    self.assertTrue(expanded["ok"], expanded)
-                    self.assertIn("gen_001(frame_01.jpg, image/jpeg)", expanded["text"])
-                    self.assertIn("run_id=execrun_video", expanded["text"])
-                finally:
-                    manager.close()
+                            "result": frame_result,
+                            "source": "run_command",
+                            "timestamp": 102,
+                            "source_id_prefix": "tooltrace-video",
+                            "result_status": "success",
+                        },
+                        {
+                            "tool_name": "load_images",
+                            "tool_call_id": "call-load-frames",
+                            "tool_input": {"targets": ["gen_001", "gen_002"], "purpose": "查看关键帧"},
+                            "result": "已把当前会话材料 gen_001, gen_002 的原始图片加载到紧随本结果的视觉证据消息。",
+                            "source": "load_images",
+                            "timestamp": 103,
+                            "source_id_prefix": "tooltrace-frames",
+                            "result_status": "success",
+                        },
+                    ],
+                    turn_id=turn_id,
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                self.assertTrue(batch["ok"], batch)
+                observation_sids = [
+                    str(item["tool_result_source_id"])
+                    for item in batch["exchanges"]
+                    if item.get("tool_result_source_id")
+                ]
+                self.assertEqual(len(observation_sids), 3)
+                manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                completed = manager.complete_input_turn(
+                    turn_id=turn_id,
+                    assistant_record={"source_id": "assistant-video", "content": "看到了前两秒的画面。", "timestamp": 104},
+                    memory_metadata={},
+                    provider_output_raw="看到了前两秒的画面。",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    provider_profile="openai",
+                    provider_projection={"role": "assistant", "content": "看到了前两秒的画面。"},
+                )
+                self.assertTrue(completed["ok"], completed)
+
+                system = manager._get_system(
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                seed_historical_settlement(system, turn_id=turn_id)
+                projection = manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
+                self.assertEqual(len(tool_payloads), 3)
+                card_text = "\n".join(str(m.get("content") or "") for m in tool_payloads)
+                self.assertIn("[compact_reloadable]", card_text)
+                self.assertIn("tool: run_command", card_text)
+                self.assertIn(f"source_id: {observation_sids[1]}", card_text)
+                self.assertIn("status: success", card_text)
+                self.assertIn("已加载 Skill video-understanding", card_text)
+                self.assertIn("已把当前会话材料 gen_001, gen_002 的原始图片加载到紧随本结果的视觉证据消息", card_text)
+                self.assertNotIn("run_id=execrun_video", card_text)
+                self.assertNotIn("y" * 64, card_text)
+                self.assertNotIn(str(temp_dir), card_text)
+                self.assertNotIn("C:\\", card_text)
+                entries = manager._store.get_turn_entries(namespace=system.namespace, turn_id=turn_id)
+                observations = {
+                    str(getattr(entry, "source_id", "") or ""): entry
+                    for entry in entries
+                    if str(getattr(entry, "source_id", "") or "") in observation_sids
+                }
+                self.assertEqual(set(observations), set(observation_sids))
+                stored = str(dict(observations[observation_sids[1]].payload or {}).get("output") or "")
+                self.assertIn("run_id=execrun_video", stored)
+                self.assertIn("gen_001(frame_01.jpg, image/jpeg)", stored)
+                self.assertIn("frame_02≈1.0s", stored)
+                self.assertNotIn("C:\\", stored)
+                expanded = manager.open_memory(
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    arguments={"memory_id": observation_sids[1], "view": "content"},
+                )
+                self.assertTrue(expanded["ok"], expanded)
+                self.assertIn("gen_001(frame_01.jpg, image/jpeg)", expanded["text"])
+                self.assertIn("run_id=execrun_video", expanded["text"])
+            finally:
+                manager.close()
 
 
 if __name__ == "__main__":

@@ -5,8 +5,10 @@ import unittest
 import warnings
 from unittest.mock import patch
 
-from companion_v01.embedding_provider import BaseEmbeddingProvider, CachedEmbeddingProvider, HashedEmbeddingProvider
-from companion_v01.huggingface_provider import HuggingFaceEmbeddingProvider
+from companion_v01.embeddings.base import BaseEmbeddingProvider
+from companion_v01.embeddings.cache import CachedEmbeddingProvider
+from companion_v01.embeddings.providers.hashed import HashedEmbeddingProvider
+from companion_v01.embeddings.providers.huggingface import HuggingFaceEmbeddingProvider
 from companion_v01.text_utils import hashed_embedding
 
 
@@ -112,7 +114,6 @@ class EmbeddingProviderTests(unittest.TestCase):
     def test_cached_provider_preserves_collection_identity_of_inner_provider(self) -> None:
         provider = CachedEmbeddingProvider(HashedEmbeddingProvider(), max_entries=16)
         self.assertEqual(provider.collection_key(), HashedEmbeddingProvider().collection_key())
-        self.assertEqual(provider.legacy_collection_name, "akane_memory_v01")
 
     def test_cached_provider_keeps_query_and_document_roles_separate(self) -> None:
         inner = AsymmetricEmbeddingProvider()

@@ -310,7 +310,7 @@ class StoryService:
 
                 suggest_close = ""
                 if run.turn_count + 1 >= curr.suggested_turns:
-                    suggest_close = "\n【系统温和收尾提示】：玩家与你已经聊了数轮，请在本次回复中保持温柔体贴的同时，自然提及时间不早了、注意休息，或自然将话题引向下一个情境，温和引导玩家继续故事。"
+                    suggest_close = "\n【本幕推进】：已达到建议互动轮数。根据已有剧情自然收束话题，引导玩家继续故事；收尾的语气与理由以当前角色和情境为准。"
 
                 prompt_text = (
                     f"【互动剧本模式·多轮自由互动】你正在与玩家进行专属剧本《{pack.title}》的互动演出。\n"
@@ -318,9 +318,9 @@ class StoryService:
                     f"当前情境：{curr.speech}\n"
                     f"{conv_section}"
                     f"玩家现在对你说：\"{user_msg}\"\n"
-                    f"本幕互动目标：{curr.prompt_objective or '以角色的人设自然回应玩家，表达情感并交流。'}\n"
+                    f"本幕互动目标：{curr.prompt_objective or '回应玩家并推进当前情境。'}\n"
                     f"{suggest_close}\n"
-                    f"请完全保持当前角色的人设与口吻，针对玩家的这句回答做出充满情感的自然回应。"
+                    "按当前角色口吻回应玩家，结合本幕目标继续互动。"
                 )
 
                 if not self.generate:
@@ -403,8 +403,8 @@ class StoryService:
                 f"{context_section}"
                 f"上一步你刚对玩家说：\"{curr.speech}\"\n"
                 f"玩家现在的回复说：\"{user_msg}\"\n"
-                f"本幕演出目标与情绪设定：{curr.prompt_objective or '以角色的人设自然回应玩家，表达情感并推进剧情。'}\n"
-                f"请结合前面的剧情脉络，完全保持当前角色的人设与口吻，针对玩家的这句回答做出充满情感的自然回应，推进剧情走向。"
+                f"本幕演出目标与情绪设定：{curr.prompt_objective or '回应玩家并推进当前情境。'}\n"
+                "按当前角色口吻回应玩家，结合已有剧情推进本幕目标。"
             )
 
             if not self.generate:

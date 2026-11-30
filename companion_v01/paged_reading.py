@@ -10,7 +10,7 @@ Cursor wire format::
     p1.<tool>.<tag>.<payload_hex>
 
 - ``p1``            cursor schema version (frozen once it enters MemCore history)
-- ``<tool>``        short tool tag, e.g. ``ws`` (read_workspace), ``wl`` (list_workspace),
+- ``<tool>``        short tool tag, e.g. ``ws`` (read_material_files), ``wl`` (list_material_directory),
                     ``we`` (web_search extract/search), ``bp`` (browser_page snapshot),
                     ``at`` (read_attachment_section), ``gf`` (inspect_generated_file),
                     ``pi`` (project_inspect)
@@ -118,6 +118,7 @@ def slice_page(
     start: int = 0,
     budget_chars: int = FIRST_PAGE_BUDGET_CHARS,
     budget_lines: int = FIRST_PAGE_BUDGET_LINES,
+    budget_bytes: int | None = None,
 ) -> tuple[str, int, int]:
     """Return one page of ``text`` as ``(page, next_offset, total_chars)``.
 
@@ -125,7 +126,8 @@ def slice_page(
     otherwise falls back to a char cut.  Offsets are Python string indices
     (code-point safe: a UTF-8 sequence is never split).  Calling with
     ``start == next_offset`` until ``next_offset == total_chars`` reproduces
-    the whole text with no loss and no overlap.
+    the whole text with no loss and no overlap. Optional UTF-8 byte budgeting
+    also bounds the page; omitted keeps existing character-only callers intact.
     """
     total = len(text)
     if start >= total:
@@ -133,11 +135,14 @@ def slice_page(
     start = max(0, start)
     char_end = min(total, start + max(MIN_PAGE_BUDGET_CHARS, int(budget_chars or 0)))
     segment = text[start:char_end]
-    # When the entire remainder fits, returning all of it is both lossless and
-    # complete.  Cutting back to the last newline here would manufacture an
-    # unnecessary continuation for a short final line.
-    if char_end >= total:
-        return segment, total, total
+    if budget_bytes is not None:
+        if type(budget_bytes) is not int or budget_bytes < 4:
+            raise ValueError("page_byte_budget_must_be_at_least_4")
+        encoded = segment.encode("utf-8")
+        if len(encoded) > budget_bytes:
+            # Input is valid UTF-8; only an incomplete trailing code point is dropped.
+            segment = encoded[:budget_bytes].decode("utf-8", errors="ignore")
+            char_end = start + len(segment)
     newline_count = segment.count("\n")
     if newline_count >= max(1, int(budget_lines or 1)):
         target = max(1, int(budget_lines or 1))
@@ -150,11 +155,20 @@ def slice_page(
             seen += 1
         end = start + position + 1 if position >= 0 else char_end
     else:
-        last_newline = segment.rfind("\n")
-        if last_newline >= 0 and last_newline + 1 >= len(segment) * 0.6:
-            end = start + last_newline + 1
+        if char_end >= total:
+            # The remaining logical lines fit both budgets, including an
+            # unterminated final line.  Do not manufacture another page.
+            end = total
         else:
-            end = char_end
+            last_newline = segment.rfind("\n")
+            if last_newline >= 0:
+                end = start + last_newline + 1
+            else:
+                # One line exceeds the page budget. Keep advancing losslessly,
+                # while retaining a CRLF pair on the same page.
+                end = char_end
+                if segment.endswith("\r") and text[char_end] == "\n":
+                    end -= 1
     return text[start:end], end, total
 
 
@@ -166,16 +180,12 @@ def page_progress_lines(
     next_call_hint: str,
     page_label: str = "",
 ) -> list[str]:
-    """Standard model-visible trailing block for an incomplete page.
-
-    Says explicitly that answering now is fine and only a real need for the
-    remaining content justifies continuing with the cursor.
-    """
+    """Report unread coverage and the exact continuation for an incomplete page."""
     label = f"（{page_label}）" if page_label else ""
     lines = [
         f"本页{label}之后仍有内容：已展示 {shown_lines} 行 / {shown_chars} 字，"
         f"来源共 {total_chars} 字，剩余尚未展示。",
-        "如果这些内容已经足够回答，可以直接回答；只有确实需要后续正文时，才调用：",
+        "按需续读：",
         next_call_hint,
     ]
     return lines
@@ -192,6 +202,5 @@ def page_failure_feedback(*, status: str, tool: str, detail: str = "") -> str:
     detail_suffix = f"（{str(detail or '').strip()}）" if str(detail or "").strip() else ""
     return (
         f"本次 {clean_tool} 续读没有执行{detail_suffix}：状态={clean_status}。"
-        "之前的页面内容仍然有效；不要声称已经读到未返回的后续内容，"
-        "也不要假装内容没有变化。需要时重新发起一次完整读取。"
+        "已返回内容保留为此前观察，未返回部分尚未读取。需要最新内容时重新读取。"
     )

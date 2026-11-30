@@ -4,11 +4,70 @@ import { mediaKind, mediaPosition } from '../../media-awareness.js';
 
 /** Builds music snapshots from owner interfaces without starting any work. */
 export function createMusicSnapshotController({
-  els, playback: musicPlaybackPort, workspace: musicWorkspacePort,
+  state, els, playback: musicPlaybackPort, workspace: musicWorkspacePort,
   controls: musicControlsPort, systemMedia: systemMediaPort, timeline: musicTimelinePort
 }) {
   function buildCurrentLyricSnapshot(timeSeconds = Number(els.musicPlayer?.currentTime || 0)) {
     return buildCurrentLyricSnapshotHelper(musicTimelinePort.readMusicTimelineTrack(musicPlaybackPort.musicTrack), timeSeconds);
+  }
+
+  function buildLocalLyricsSnapshot(track) {
+    const safeTrack = musicTimelinePort.readMusicTimelineTrack(track);
+    if (!safeTrack) {
+      return {
+        ok: false,
+        status: "empty",
+        reason: "no_local_track",
+        source: "",
+        trackKey: "",
+        fileName: "",
+        lineCount: 0,
+        revision: 0,
+        segments: []
+      };
+    }
+    const hasLocalLrc = Array.isArray(safeTrack.lyrics) && safeTrack.lyrics.length > 0;
+    if (hasLocalLrc) {
+      const segments = safeTrack.lyrics.map((line) => ({
+        timeSeconds: Number(line.timeSeconds || 0),
+        endSeconds: line.endSeconds ?? null,
+        text: String(line.text || "")
+      }));
+      return {
+        ok: true,
+        status: "ready",
+        reason: "",
+        source: "local_lrc",
+        trackKey: safeTrack.sourceId || "",
+        fileName: safeTrack.lyricFileName || "",
+        lineCount: segments.length,
+        revision: Number(safeTrack.lyricsRevision || 1),
+        segments
+      };
+    }
+    const timelineLines = Array.isArray(safeTrack.timelineLyrics) ? safeTrack.timelineLyrics : [];
+    const status = String(safeTrack.timelineStatus || "idle");
+    const ok = status === "ready" && timelineLines.length > 0;
+    const source = safeTrack.timelineQuality === "online"
+      ? `online:${safeTrack.timelineSource || "syncedlyrics"}`
+      : (safeTrack.timelineSource || (ok ? "backend_timeline" : ""));
+    return {
+      ok,
+      status,
+      reason: safeTrack.timelineError || "",
+      source,
+      trackKey: safeTrack.sourceId || "",
+      fileName: "",
+      lineCount: ok ? timelineLines.length : Number(safeTrack.timelineLyricLineCount || 0),
+      revision: Number(safeTrack.lyricsRevision || 0),
+      segments: ok
+        ? timelineLines.map((line) => ({
+            timeSeconds: Number(line.timeSeconds || 0),
+            endSeconds: line.endSeconds ?? null,
+            text: String(line.text || "")
+          }))
+        : []
+    };
   }
 
   function buildQueueMusicRecommendationsSnapshot(limit = 3) {
@@ -28,27 +87,82 @@ export function createMusicSnapshotController({
     const progress = Number(els.musicPlayer?.currentTime || 0);
     const duration = Number(els.musicPlayer?.duration || 0);
     const currentLyric = buildCurrentLyricSnapshot(progress);
+    const activeTrack = musicTimelinePort.readMusicTimelineTrack(musicPlaybackPort.musicTrack);
     return {
-      track: summarizeMusicTrack(musicTimelinePort.readMusicTimelineTrack(musicPlaybackPort.musicTrack)),
+      track: summarizeMusicTrack(activeTrack),
       queue: musicPlaybackPort.musicQueue.map(track => summarizeMusicTrack(musicTimelinePort.readMusicTimelineTrack(track))).filter(Boolean),
       queueIndex: musicPlaybackPort.musicQueueIndex,
       queueCount: musicPlaybackPort.musicQueue.length,
       queueLabel: musicPlaybackPort.getMusicQueueLabel(),
+      playMode: state?.musicPlayMode || "顺序播放",
+      musicVolume: Number.isFinite(Number(state?.musicVolume)) ? Number(state.musicVolume) : 0.85,
       hasPrevious: musicPlaybackPort.hasPreviousMusicTrack(),
       hasNext: musicPlaybackPort.hasNextMusicTrack(),
       previousDisplayName: previous?.displayName || "",
       nextDisplayName: next?.displayName || "",
       progressSeconds: Number.isFinite(progress) ? Math.max(0, progress) : 0,
       durationSeconds: Number.isFinite(duration) ? Math.max(0, duration) : 0,
+      capturedAt: Date.now(),
       currentLyric,
+      localLyrics: buildLocalLyricsSnapshot(activeTrack),
       playing: musicPlaybackPort.musicPlaying,
       paused: musicPlaybackPort.musicPaused,
       loading: musicWorkspacePort.musicLoading || musicPlaybackPort.musicPlaybackLoading,
       displayName: musicPlaybackPort.getMusicDisplayName(),
       systemMedia: systemMediaPort.summarizeSystemMedia(),
       systemLyrics: systemMediaPort.summarizeSystemMediaLyrics(),
+      systemCover: typeof systemMediaPort.summarizeSystemMediaCover === "function"
+        ? systemMediaPort.summarizeSystemMediaCover()
+        : { ok: false, status: "empty", reason: "", trackKey: "", coverKey: "", mimeType: "", dataUrl: "", bytes: 0, cached: false, revision: 0 },
       recommendations: buildMusicRecommendationsSnapshot(),
       control: musicControlsPort.buildActiveMediaControlSnapshot()
+    };
+  }
+
+  function buildMusicProgressSnapshot() {
+    const now = Date.now();
+    const progress = Number(els.musicPlayer?.currentTime || 0);
+    const duration = Number(els.musicPlayer?.duration || 0);
+    const safeProgress = Number.isFinite(progress) ? Math.max(0, progress) : 0;
+    const safeDuration = Number.isFinite(duration) ? Math.max(0, duration) : 0;
+    const activeTrack = musicTimelinePort.readMusicTimelineTrack(musicPlaybackPort.musicTrack);
+    const currentLyric = buildCurrentLyricSnapshot(safeProgress);
+    const systemSummary = systemMediaPort.summarizeSystemMedia() || {};
+    const control = musicControlsPort.buildActiveMediaControlSnapshot();
+    return {
+      at: now,
+      activeTarget: control?.target || "none",
+      local: {
+        trackKey: activeTrack?.sourceId || "",
+        playing: musicPlaybackPort.musicPlaying,
+        paused: musicPlaybackPort.musicPaused,
+        loading: musicWorkspacePort.musicLoading || musicPlaybackPort.musicPlaybackLoading,
+        progressSeconds: safeProgress,
+        durationSeconds: safeDuration,
+        hasTimeline: Boolean(activeTrack && safeDuration > 0),
+        capturedAt: now,
+        playbackRate: 1,
+        lyricsRevision: Number(activeTrack?.lyricsRevision || (activeTrack?.lyrics?.length ? 1 : 0)),
+        lyricIndex: currentLyric?.index ?? -1,
+        lyricText: currentLyric?.text || ""
+      },
+      system: {
+        ok: Boolean(systemSummary.ok),
+        status: systemSummary.status || "unavailable",
+        trackKey: systemSummary.trackKey || "",
+        playbackStatus: systemSummary.playbackStatus || "unknown",
+        isPlaying: Boolean(systemSummary.isPlaying),
+        positionSeconds: systemSummary.positionSeconds ?? null,
+        durationSeconds: Number(systemSummary.durationSeconds || 0),
+        timelineUpdatedAt: Number(systemSummary.timelineUpdatedAt || 0),
+        capturedAt: Number(systemSummary.capturedAt || 0),
+        playbackRate: Number.isFinite(Number(systemSummary.playbackRate)) ? Number(systemSummary.playbackRate) : 1,
+        hasTimeline: Boolean(systemSummary.hasTimeline),
+        hasCover: Boolean(systemSummary.hasCover),
+        coverKey: systemSummary.coverKey || "",
+        lyricsRevision: Number(systemMediaPort.systemMediaLyricsRevision || 0),
+        coverRevision: Number(systemMediaPort.systemMediaCoverRevision || 0)
+      }
     };
   }
 
@@ -149,5 +263,5 @@ export function createMusicSnapshotController({
     };
   }
 
-  return { buildMusicSnapshot, buildDesktopMusicActivity, buildLocalMusicActivity };
+  return { buildMusicSnapshot, buildMusicProgressSnapshot, buildDesktopMusicActivity, buildLocalMusicActivity };
 }

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import { createDesktopConversationFetch } from "../desktop-conversation-transport.js";
-import { SETTINGS_COMMAND_EVENT, SETTINGS_SNAPSHOT_EVENT } from "../control-center/event-bridge.js";
+import { SETTINGS_COMMAND_EVENT, SETTINGS_SNAPSHOT_EVENT } from "../shared/settings-events.js";
 
 const WORKSPACE_REFRESH_EVENT = "akane-next-workspace-refresh";
 

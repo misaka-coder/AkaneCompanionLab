@@ -8,8 +8,8 @@ import unittest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.deployment_security import AdminWriteAuth
-from companion_v01.project_workspace import ProjectWorkspaceService
+from companion_v01.host.security.deployment import AdminWriteAuth
+from companion_v01.project_workspaces.service import ProjectWorkspaceService
 from companion_v01.routes.desktop_pet import build_desktop_pet_router
 from companion_v01.store import MemoryStore
 

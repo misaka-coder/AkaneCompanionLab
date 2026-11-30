@@ -1,4 +1,5 @@
 import { MEDIA_CONTROL_TARGETS } from "../media-control.js";
+import { desktopFeatures, openDesktopFeature } from "../desktop-features.js";
 import { CHARACTER_NAME } from "../character-profile.js";
 import { mediaPosition, mediaKind } from "../media-awareness.js";
 import { readJsonResponse } from "../desktop-voice-session.js";
@@ -28,6 +29,8 @@ export function createPanelController({
 
   let panelSyncTimer = null;
 
+  let openingPanelPromise = null;
+
   async function registerPanelBridge() {
     if (!platformPort.isTauriRuntime) return;
 
@@ -42,13 +45,12 @@ export function createPanelController({
 
     lifecycle.track(await platformPort.listen("panel:action", (event) => {
       const { action, muted, value, controller, mediaAction, operationId } = event.payload || {};
-      if (action === "open-workspace") {
-        void windowPort.openWorkspaceWindow();
-      } else if (action === "open-gomoku") {
-        void platformPort.tauriCall("open_gomoku_window", {});
-      } else if (action === "open-workshop") {
-        void windowPort.openWorkshopWindow();
-      } else if (action === "open-shop") {
+      const feature = desktopFeatures.find(item => action === `open-${item.id}`);
+      if (feature) {
+        void openDesktopFeature(feature, { platform: platformPort, window: windowPort });
+        return;
+      }
+      if (action === "open-shop") {
         void windowPort.openShopWindow();
       } else if (action === "toggle-mute" && typeof muted === "boolean") {
         voicePort.setVoiceEnabled(!muted);
@@ -80,8 +82,18 @@ export function createPanelController({
       statusPort.setStatus("面板仅 Tauri 可用");
       return;
     }
-    await platformPort.tauriCall("open_panel_window", {});
-    schedulePanelStateSync(80);
+    if (openingPanelPromise) {
+      return openingPanelPromise;
+    }
+    openingPanelPromise = (async () => {
+      await platformPort.tauriCall("open_panel_window", {});
+      schedulePanelStateSync(0);
+    })();
+    try {
+      await openingPanelPromise;
+    } finally {
+      openingPanelPromise = null;
+    }
   }
 
   function buildPanelStatePayload() {

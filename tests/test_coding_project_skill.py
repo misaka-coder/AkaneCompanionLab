@@ -8,19 +8,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.capability_registry import (
-    SEND_FILE_TOOL_SPEC,
-)
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import ExecutionRunOwner
-from companion_v01.execution_specs import (
-    EXEC_RUN_TOOL_SPEC,
+from companion_v01.tools.definitions.delivery import SEND_FILE_TOOL_SPEC
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.execution.contracts import (
     EXEC_STATUS_CANCELLED,
     EXEC_STATUS_COMPLETED,
     EXEC_STATUS_FAILED,
     EXEC_STATUS_RUNNING,
 )
-from companion_v01.skill_runtime import SkillRegistry
+from companion_v01.skills.registry import SkillRegistry
 from tests.test_execution_local import _python_command
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,112 +51,85 @@ class CodingProjectSkillTests(unittest.TestCase):
             available_tool_names={
                 "manage_project_workspace",
                 "project_inspect",
-                "workspace_write",
-                "workspace_patch",
-                "exec_run",
-                "exec_status",
-                "exec_cancel",
+                "write_file",
+                "apply_patch",
+                "run_command",
+                "read_task_output",
+                "cancel_task",
             }
         )
-        self.assertIn("coding-project", catalog)
-        self.assertIn("executable programs", catalog)
-        self.assertIn("Skip one-off text", catalog)
-        self.assertNotIn("Establish the project authority", catalog)
         entry = self.registry.snapshot().by_name()["coding-project"]
+        self.assertIn(entry.name, catalog)
+        self.assertIn(entry.description, catalog)
+        self.assertNotIn(entry.instructions, catalog)
         self.assertEqual(entry.source, "bundled")
         self.assertEqual(entry.execution_cwd, "alias:bundled_skills")
         self.assertEqual(
             entry.required_tools,
             (
                 "project_inspect",
-                "workspace_write",
-                "workspace_patch",
-                "exec_run",
-                "exec_status",
-                "exec_cancel",
+                "write_file",
+                "apply_patch",
+                "run_command",
+                "read_task_output",
+                "cancel_task",
             ),
         )
 
     def test_catalog_hides_skill_when_project_toolchain_is_incomplete(self) -> None:
         catalog = self.registry.prompt_catalog(
-            available_tool_names={"load_skill", "exec_run", "exec_status", "exec_cancel"}
+            available_tool_names={"load_skill", "run_command", "read_task_output", "cancel_task"}
         )
         self.assertNotIn("coding-project：", catalog)
-        self.assertNotIn("workspace_write", catalog)
+        self.assertNotIn("write_file", catalog)
 
-    def test_load_skill_returns_the_full_closed_loop(self) -> None:
-        content = self.registry.load("coding-project").content
-        for marker in (
-            "Keep engineering authoritative",
-            "Work in the real project",
-            "Inspect and edit deliberately",
-            "Execute and diagnose honestly",
-            "Verify and deliver",
-        ):
-            self.assertIn(marker, content)
-        self.assertIn("conversation's current working directory", content)
-        self.assertIn("explicit cwd overrides one call only", content)
-        self.assertIn("workspace_write", content)
-        self.assertIn("project_inspect", content)
-        self.assertIn("workspace_patch", content)
-        self.assertIn("current tool definitions own the exact syntax", content)
-        self.assertIn("follow its structured feedback", content)
-        self.assertIn("$LASTEXITCODE", content)
-        self.assertIn('$ErrorActionPreference = "Stop"', content)
-        self.assertIn("Shell-based generation remains valid", content)
-        self.assertIn("do not substitute a smaller MVP", content)
-        self.assertIn("use it as a lightweight task checklist", content)
-        self.assertIn("must not become a gate", content)
-        self.assertIn("A command snippet is not an automated test suite", content)
-        self.assertIn('never emit a tool-less `status="continue"`', content)
-        self.assertNotIn("`*** Begin Patch`", content)
-        self.assertNotIn("base_hash_mismatch", content)
-        self.assertNotIn("CONTINUATION.md", content)
-        self.assertNotIn("output_globs", content)
-        self.assertNotIn("lease behavior", content)
-        self.assertNotIn("scheduler code", content)
-        self.assertNotIn("V1 patching does not create", content)
-        self.assertNotIn("toolchain manifest in the `exec_run` instruction", content)
+    def test_load_skill_returns_the_complete_source_body_and_mount(self) -> None:
+        source = (SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
+        loaded = self.registry.load("coding-project")
+        self.assertEqual(loaded.status, "loaded")
+        self.assertEqual(loaded.content, source.split("\n---\n", 1)[1].strip())
+        self.assertEqual(loaded.resource, "SKILL.md")
+        self.assertEqual(loaded.execution_cwd, "alias:bundled_skills")
+        self.assertEqual(loaded.files, ())
 
-    def test_skill_declares_no_permission_upgrade_or_new_tools(self) -> None:
-        content = self.registry.load("coding-project").content
-        self.assertIn("adds no tools or\npermissions", content)
-        from companion_v01.execution_specs import EXEC_TOOL_SPECS
+    def test_loading_skill_preserves_available_tool_contracts(self) -> None:
+        from companion_v01.tools.definitions.execution import EXEC_TOOL_SPECS
 
-        before = [spec.capability_id for spec in EXEC_TOOL_SPECS]
-        self.registry.snapshot()
-        after = [spec.capability_id for spec in EXEC_TOOL_SPECS]
+        before = tuple(EXEC_TOOL_SPECS)
+        self.registry.load("coding-project")
+        after = tuple(EXEC_TOOL_SPECS)
         self.assertEqual(before, after)
 
     def test_hot_edit_takes_effect_next_snapshot(self) -> None:
         skill_dir = self.bundled / "coding-project"
         skill_path = skill_dir / "SKILL.md"
         original = skill_path.read_text(encoding="utf-8")
+        before = self.registry.load("coding-project")
+        catalog_revision = self.registry.snapshot().catalog_revision
+        addition = "Local validation note for this temporary skill copy."
         try:
-            skill_path.write_text(
-                original.replace("Verify and deliver", "Verify and ship"),
-                encoding="utf-8",
-            )
-            self.assertIn("Verify and ship", self.registry.load("coding-project").content)
+            skill_path.write_text(original.rstrip() + "\n\n" + addition + "\n", encoding="utf-8")
+            after = self.registry.load("coding-project")
+            self.assertEqual(after.content, before.content + "\n\n" + addition)
+            self.assertNotEqual(after.revision, before.revision)
+            self.assertEqual(self.registry.snapshot().catalog_revision, catalog_revision)
         finally:
             skill_path.write_text(original, encoding="utf-8")
-        self.assertIn("Verify and deliver", self.registry.load("coding-project").content)
+        restored = self.registry.load("coding-project")
+        self.assertEqual(restored.content, before.content)
+        self.assertEqual(restored.revision, before.revision)
 
 
 class ToolDescriptionBoundaryTests(unittest.TestCase):
-    def test_exec_run_spec_states_the_shell_boundary_without_repeating_parameter_manuals(self) -> None:
-        description = EXEC_RUN_TOOL_SPEC.description
-        self.assertIn("仍在运行时返回 run_id", description)
-        self.assertIn("不是 Shell 沙箱", description)
-        self.assertIn("当前宿主用户权限", description)
-        self.assertIn("精确路径约束见对应参数", description)
-        self.assertNotIn("credential_env_refs", description)
-        self.assertNotIn("send_file", description)
-
     def test_send_file_spec_keeps_queue_vs_receipt_distinction(self) -> None:
+        from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+
         description = SEND_FILE_TOOL_SPEC.description
-        self.assertIn("客户端投递队列", description)
-        self.assertIn("不会生成、修改或转码文件", description)
+        self.assertIn("已经存在", description)
+        self.assertNotIn("不会生成、修改或转码文件", description)
+        native_description = build_openai_native_tool_from_spec(SEND_FILE_TOOL_SPEC)["function"]["description"]
+        self.assertIn("投递队列", native_description)
+        self.assertIn("入队不等于用户已收到", native_description)
 
 
 class CodingLoopSmokeTests(unittest.TestCase):
@@ -201,7 +171,7 @@ class CodingLoopSmokeTests(unittest.TestCase):
         self.assertEqual(second.exit_code, 0)
 
     def test_smoke_b_long_task_reports_running_then_terminal_with_full_output(self) -> None:
-        from companion_v01.execution_run import execute_exec_status
+        from companion_v01.execution.runs.commands import execute_exec_status
 
         command = _python_command(
             "import time,sys;"
@@ -269,13 +239,13 @@ class CodingLoopSmokeTests(unittest.TestCase):
         self.assertEqual(second.status, EXEC_STATUS_COMPLETED, second)
 
     def test_smoke_e_output_globs_register_gen_then_enter_delivery_queue(self) -> None:
-        from companion_v01.attachment_inbox import AttachmentInboxService
-        from companion_v01.execution_resources import ExecutionResourceBridge
-        from companion_v01.generated_files import GeneratedFileService
-        from companion_v01.local_capability_config import save_capability_approval_modes
+        from companion_v01.materials.inbox.service import AttachmentInboxService
+        from companion_v01.execution.resources.bridge import ExecutionResourceBridge
+        from companion_v01.materials.generated.service import GeneratedFileService
+        from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
         from companion_v01.store import MemoryStore
-        from companion_v01.tool_handlers.execution import ExecRunToolHandler
-        from companion_v01.tool_runtime import ToolExecutionContext
+        from companion_v01.tools.handlers.execution import ExecRunToolHandler
+        from companion_v01.tools.contracts import ToolExecutionContext
 
         root = Path(self._tmp.name)
         managed = root / "managed"
@@ -310,7 +280,7 @@ class CodingLoopSmokeTests(unittest.TestCase):
         )
         result = handler.execute(
             call={
-                "type": "exec_run",
+                "type": "run_command",
                 "command": _python_command("open('snake.py','w').write('print(1)')"),
                 "initial_wait_seconds": 2,
                 "output_globs": ["snake.py"],
@@ -332,7 +302,7 @@ class CodingLoopSmokeTests(unittest.TestCase):
         self.assertTrue(delivery["ok"], delivery)
         self.assertTrue(delivery["send_to_user"])
         self.assertIn("投递队列", delivery["followup_context"])
-        self.assertIn("不能说用户已经收到", delivery["followup_context"])
+        self.assertIn("入队不代表送达", delivery["followup_context"])
 
 
 if __name__ == "__main__":

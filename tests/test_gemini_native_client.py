@@ -10,11 +10,12 @@ from services.gemini_native_client import (
     _GeminiStream,
     _build_gemini_payload,
     _build_openai_style_response,
+    _gemini_model_endpoint,
     sanitize_openai_tools_for_gemini,
 )
 from services.llm_client import build_llm_client, normalize_api_protocol
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.runtime_settings import BotSettingsView
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.configuration.runtime import BotSettingsView
 
 
 class _FakeStreamResponse:
@@ -360,6 +361,69 @@ class GeminiNativeClientTests(unittest.TestCase):
         self.assertEqual(
             request.call_args.kwargs["url"],
             "https://api.pinaic.com/v1beta/models/gemini-3.5-flash:generateContent",
+        )
+
+    def test_opencode_go_gemini_uses_configured_native_api_version(self) -> None:
+        cases = (
+            (
+                "https://opencode.ai/inference/go/google/v1beta",
+                "https://opencode.ai/inference/go/google/v1beta/models/gemini-4-argon-contributor:generateContent",
+            ),
+            (
+                "https://opencode.ai/inference/go/v1",
+                "https://opencode.ai/inference/go/v1/models/gemini-4-argon-contributor:generateContent",
+            ),
+        )
+        fake_response = SimpleNamespace(
+            ok=True,
+            encoding="",
+            json=lambda: {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "OK"}]},
+                    }
+                ]
+            },
+        )
+
+        for base_url, expected_endpoint in cases:
+            with self.subTest(base_url=base_url):
+                client = GeminiNativeCompatClient(
+                    api_key="test-key",
+                    base_url=base_url,
+                    max_retries=0,
+                )
+                with patch(
+                    "services.gemini_native_client._request_with_retries",
+                    return_value=fake_response,
+                ) as request:
+                    client.chat.completions.create(
+                        model="gemini-4-argon-contributor",
+                        messages=[{"role": "user", "content": "Reply OK"}],
+                    )
+                self.assertEqual(request.call_args.kwargs["url"], expected_endpoint)
+
+    def test_opencode_go_gemini_accepts_full_documented_model_endpoint_as_base(self) -> None:
+        client = GeminiNativeCompatClient(
+            api_key="test-key",
+            base_url=(
+                "https://opencode.ai/inference/go/google/v1beta/models/"
+                "gemini-4-argon-contributor"
+            ),
+        )
+
+        self.assertEqual(client.base_url, "https://opencode.ai/inference/go/google")
+        self.assertEqual(client.api_version, "v1beta")
+        self.assertEqual(
+            _gemini_model_endpoint(
+                client.base_url,
+                model="gemini-4-argon-contributor",
+                operation="generateContent",
+                api_version=client.api_version,
+            ),
+            "https://opencode.ai/inference/go/google/v1beta/models/"
+            "gemini-4-argon-contributor:generateContent",
         )
 
     def test_runtime_sends_native_tools_without_forcing_json_wire_mode(self) -> None:

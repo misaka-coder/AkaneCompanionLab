@@ -10,10 +10,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from memcore import LLMRequest, MemCoreRuntime, TaskType
 from companion_v01.memcore_integration.adapters import build_akane_llm_client
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.memcore_integration.runtime import MemcoreManager
 from companion_v01.channels.qq.commands.handler import QQCommandHandler
 from companion_v01.channels.qq.context import QQMessageContext
-from tests.test_memcore_integration import _FakeEmbeddingProvider
+from tests.support.memcore import _FakeEmbeddingProvider
 
 
 class _Runtime:
@@ -158,16 +158,17 @@ class QQSummaryModelSwitchTests(unittest.IsolatedAsyncioTestCase):
                                   ("listed", True, ""), ("forbidden", False, "")):
             with self.subTest(status=status):
                 setter = Mock()
+                from tests.test_multimodal_routing import _runtime
                 handler = QQCommandHandler.__new__(QQCommandHandler)
-                handler.engine = SimpleNamespace(memcore_manager=SimpleNamespace(set_compaction_chat_model_override=setter))
+                handler.engine = SimpleNamespace(memcore_manager=SimpleNamespace(set_compaction_chat_model_override=setter),
+                    llm=_runtime(chat_model_name="default-model"))
                 handler.config_module = SimpleNamespace(CHAT_MODEL_NAME="default-model")
                 handler.qq_gateway = SimpleNamespace(
                     parse_chat_model_command=lambda _text: {"action": "switch"},
-                    handle_chat_model_command=lambda *_args, **_kwargs: {"ok": ok, "status": status, "chat_model_override": model},
+                    handle_chat_model_command=lambda *_args, **_kwargs: {"ok": ok, "status": status, "chat_model_override": model, "reply": "模型状态"},
                 )
                 handler._reply_to_result = AsyncMock(return_value="reply")
-                with patch("companion_v01.channels.qq.commands.handler.effective_settings_from_config"), \
-                     patch("companion_v01.channels.qq.commands.handler.probe_model_ids", return_value=["new-model"]):
+                with patch("companion_v01.channels.qq.commands.handler.probe_model_ids", return_value=["new-model"]):
                     await handler._handle_chat_model(context=context, command_context=context, started_at=0)
                 if status in {"switched", "default"}:
                     setter.assert_called_once_with(profile_user_id="owner", session_id="group:a",

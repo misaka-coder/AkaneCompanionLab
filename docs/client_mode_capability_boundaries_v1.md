@@ -1,8 +1,10 @@
 # Akane 多客户端能力边界 V1
 
+> 现行实现与逐文件职责见 [客户端地图](../companion_v01/channels/README.md)、[模式架构](client-mode-architecture.md) 和 [场景地图](../companion_v01/scene/README.md)。本文保留早期能力分工记录；旧 Web、NPC、赠礼等描述不代表当前运行入口。
+
 本文档记录 Akane 在 Web 场景端、QQ 端、未来桌宠端之间的能力分工、工具挂载原则与身份边界。
 
-> 2026-09 更新：早期 `manage_persona`、NPC/礼物/资产工具，以及 `focus_workspace`、`sync_attachment_workspace` 已退出运行时；替代路径见 `retired_host_tool_surfaces_v1.md`。
+> 2026-09 更新：早期 `manage_persona`、NPC/礼物/资产工具，以及 `focus_workspace`、`sync_attachment_workspace` 已退出运行时；当时理由与替代名称见[退役历史](archive/tool_protocol_presentation/retired_host_tool_surfaces_v1.md)，当前能力沿[工具地图](../companion_v01/tools/README.md)，不把旧名称清单当现行目录。
 
 核心目标：同一个 Akane 共享长期记忆和核心世界，但不同客户端只暴露符合当前场景的能力。不要把所有端都做成同一个 Galgame，也不要把所有工具无差别塞给模型。
 

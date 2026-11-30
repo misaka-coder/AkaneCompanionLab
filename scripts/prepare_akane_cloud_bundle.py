@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from companion_v01.instance_profile import InstanceProfileError, resolve_instance_context
+from companion_v01.instances.profiles import InstanceProfileError, resolve_instance_context
 from scripts.migrate_akane_instance import MigrationError, migrate_instance
 
 

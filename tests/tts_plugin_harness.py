@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from tests.image_plugin_harness import ImageHarness, ROOT
 from tests.dependency_supply_fixture import wheelhouse_for_plugins
-from companion_v01.plugin_connections import ModelServicePluginConnectionProvider
+from companion_v01.plugins.host_services.connections import ModelServicePluginConnectionProvider
 
 
 def verify_without_host(harness, root):
@@ -91,9 +91,9 @@ class ThreadedTTSHarness:
 def configured_tts_fixture():
     """Real worker, scoped reference files, deterministic loopback speech server."""
     from tests.tts_service_benchmark import wav_bytes
-    from companion_v01.local_capability_config import (
-        save_provider_config, save_voice_profile_config, save_capability_approval_mode,
-    )
+    from companion_v01.capabilities.configuration.providers import save_provider_config
+    from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
+    from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
     calls = []
     audio = wav_bytes()
     class Handler(BaseHTTPRequestHandler):

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 async def plugins(root):
     from tests.image_plugin_harness import ImageHarness
-    from companion_v01.plugin_connections import ModelServicePluginConnectionProvider
+    from companion_v01.plugins.host_services.connections import ModelServicePluginConnectionProvider
     source = SimpleNamespace(capability_config_base_dir=root, settings=None)
     harness = ImageHarness(root, ModelServicePluginConnectionProvider(source, SimpleNamespace()))
     harness.plugin_id = "akane.tts"
@@ -26,9 +26,9 @@ async def plugins(root):
 
 async def run(args):
     from tests.test_voice_runtime_production import VoiceRuntimeProductionTests, _Adapter, _open_request, _commit_realtime_turn, VOICE_PLAYBACK_OUTPUT_MODE
-    from companion_v01.tts_provider_runtime import ResolvedTTSClient
-    from companion_v01.voice_runtime.durable_ports import FileVoiceAudioArtifactPort
-    from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
+    from companion_v01.voice.tts.providers import ResolvedTTSClient
+    from companion_v01.voice.storage.artifacts import FileVoiceAudioArtifactPort
+    from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
 
     root = args.root
     voice_root = root / args.stage

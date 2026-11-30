@@ -4,21 +4,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.browser_page_runtime import BrowserPageResult
-from companion_v01.tool_handlers.core import ToolExecutionContext
+from companion_v01.browser.managed.models import BrowserPageResult
+from companion_v01.tools.contracts import ToolExecutionContext
 
-from companion_v01.tool_handlers.web_browser import (
-    BrowserPageToolHandler,
-    OpenBrowserToolHandler,
-    WebSearchToolHandler,
-)
+from companion_v01.tools.handlers.web_browser import BrowserPageToolHandler, OpenBrowserToolHandler, WebSearchToolHandler
 
 
 class BrowserUrlBoundaryTests(unittest.TestCase):
     def handlers(self):
         return (
             OpenBrowserToolHandler(),
-            BrowserPageToolHandler(browser_runner=object()),
+            BrowserPageToolHandler(browser_runner=object(), allow_private_network_urls=False),
             WebSearchToolHandler(config_base_dir="unused", mcp_tool_caller=object()),
         )
 

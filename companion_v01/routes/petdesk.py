@@ -2,36 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import secrets
-import threading
 import time
-from dataclasses import dataclass
 from typing import Any, Callable
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from ..petdesk_bridge import (
+from companion_v01.channels.desktop.petdesk.audio import (
+    _PetdeskAudioRegistry,
     add_petdesk_audio_resource,
     attach_petdesk_tts_audio,
-    build_akane_turn_payload,
-    build_petdesk_display_envelope,
-    build_petdesk_health_payload,
-    build_petdesk_resource_bundle,
-    clean_text,
-    serialize_petdesk_sse,
+    synthesize_petdesk_audio,
 )
-from ..tts_provider_runtime import (
-    EDGE_TTS_PROVIDER_ID,
-    GPT_SOVITS_PROVIDER_ID,
-    resolve_tts_runtime_provider as _resolve_tts_runtime_provider,
-    synthesize_tts_resolution,
-    tts_resolution_failure,
-)
-from .voice import (
-    _resolve_provider_config_base_dir,
-    _safe_tts_reason,
-)
+from companion_v01.channels.desktop.petdesk.contracts import clean_text
+from companion_v01.channels.desktop.petdesk.presentation import build_petdesk_display_envelope, serialize_petdesk_sse
+from companion_v01.channels.desktop.petdesk.requests import _character_pack_id_from_request, build_akane_turn_payload
+from companion_v01.channels.desktop.petdesk.resources import build_petdesk_health_payload, build_petdesk_resource_bundle
+from companion_v01.host.security.deployment import AdminWriteAuth
 
 
 LogEvent = Callable[..., None]
@@ -49,13 +36,13 @@ def build_petdesk_router(
     log_event: LogEvent | None = None,
     capability_config_base_dir: str | None = None,
     route_prefix: str = "",
+    admin_auth: Any = None,
 ) -> APIRouter:
     # Transitional bridge for petdesk-runtime; see docs/petdesk_akane_bridge_m32.md before extending it.
+    # Only /pet/turn runs a model turn under a caller-supplied identity, so it is the authorized route.
+    # Read-only resource routes stay open; audio URLs are unguessable per-turn capability tokens.
+    turn_auth = admin_auth or AdminWriteAuth.local_compatibility()
     router = APIRouter()
-    provider_config_base_dir = _resolve_provider_config_base_dir(
-        capability_config_base_dir=capability_config_base_dir,
-        config_module=config_module,
-    )
     audio_registry = _PetdeskAudioRegistry(
         ttl_seconds=_coerce_int_config(
             getattr(config_module, "PETDESK_AUDIO_TTL_SECONDS", None),
@@ -126,6 +113,14 @@ def build_petdesk_router(
     @router.post("/pet/turn")
     async def pet_turn(request: Request):
         started_at = time.perf_counter()
+        decision = turn_auth.authorize(request)
+        if not decision.ok:
+            _observe("pet_turn", started_at=started_at, ok=False)
+            return JSONResponse(
+                {"ok": False, "status": "error", "reason": decision.reason or "admin_auth_required"},
+                status_code=decision.status_code,
+                headers={"Cache-Control": "no-store"},
+            )
         try:
             payload = await request.json()
         except Exception:
@@ -207,7 +202,10 @@ def build_petdesk_router(
                 )
                 yield serialize_petdesk_sse("display", envelope)
                 ok = True
-                audio_result = await _try_synthesize_petdesk_tts(
+                audio_result = await synthesize_petdesk_audio(
+                    engine=engine,
+                    observe=_observe,
+                    log_event=_log,
                     envelope=envelope,
                     akane_payload=akane_payload,
                 )
@@ -254,59 +252,6 @@ def build_petdesk_router(
             },
         )
 
-    async def _try_synthesize_petdesk_tts(
-        *,
-        envelope: dict[str, Any],
-        akane_payload: dict[str, Any],
-    ) -> _PetdeskSynthesizedAudio | None:
-        text = clean_text(envelope.get("speech"))
-        if not text:
-            return None
-        started_at = time.perf_counter()
-        payload = {
-            "text": text,
-            "real_user_id": clean_text(akane_payload.get("real_user_id")),
-            "profile_user_id": clean_text(akane_payload.get("real_user_id")),
-            "user_id": clean_text(akane_payload.get("user_id")),
-            "session_id": clean_text(akane_payload.get("user_id")),
-            "client_mode": "desktop_pet",
-            "character_pack_id": clean_text(akane_payload.get("character_pack_id")),
-        }
-        visual = envelope.get("visual") if isinstance(envelope.get("visual"), dict) else {}
-        emotion = clean_text(visual.get("emotion"))
-        if emotion:
-            payload["emotion"] = emotion
-
-        resolution = _resolve_tts_runtime_provider(
-            engine=engine,
-            payload=payload,
-        )
-
-        failure = tts_resolution_failure(resolution)
-        if failure:
-            _observe("pet_tts", started_at=started_at, ok=False)
-            _log("petdesk_tts_skipped", reason=failure)
-            return None
-
-        try:
-            synthesized = await synthesize_tts_resolution(
-                resolution=resolution,
-                text=text,
-                payload=payload,
-                default_media_type="audio/wav" if resolution["activeProviderId"] == GPT_SOVITS_PROVIDER_ID else "audio/mpeg",
-            )
-            audio, media_type = synthesized.audio, synthesized.media_type
-        except Exception as exc:
-            _observe("pet_tts", started_at=started_at, ok=False)
-            _log(
-                "petdesk_tts_failed",
-                reason=_safe_tts_reason(getattr(exc, "reason", "tts_synthesis_failed")),
-                text_length=len(text),
-            )
-            return None
-
-        _observe("pet_tts", started_at=started_at, ok=True)
-        return _PetdeskSynthesizedAudio(audio=audio, media_type=media_type)
 
     def _manifest_for_bundle(character_pack_id: str) -> Any:
         resources = _character_resources()
@@ -363,85 +308,9 @@ class _AllowedGuardDecision:
     message = ""
 
 
-@dataclass(frozen=True)
-class _PetdeskSynthesizedAudio:
-    audio: bytes
-    media_type: str
-
-
-@dataclass(frozen=True)
-class _PetdeskAudioItem:
-    audio: bytes
-    media_type: str
-    created_at: float
-    expires_at: float
-
-
-class _PetdeskAudioRegistry:
-    def __init__(self, *, ttl_seconds: int, max_items: int, route_prefix: str = "") -> None:
-        self._ttl_seconds = ttl_seconds
-        self._max_items = max_items
-        self._route_prefix = "/" + str(route_prefix or "").strip("/") if str(route_prefix or "").strip("/") else ""
-        self._items: dict[str, _PetdeskAudioItem] = {}
-        self._lock = threading.Lock()
-
-    def put(self, audio: bytes, *, media_type: str) -> tuple[str, str]:
-        now = time.time()
-        token = secrets.token_hex(16)
-        item = _PetdeskAudioItem(
-            audio=bytes(audio),
-            media_type=_safe_audio_media_type(media_type),
-            created_at=now,
-            expires_at=now + self._ttl_seconds,
-        )
-        with self._lock:
-            self._prune_locked(now)
-            self._items[token] = item
-            self._prune_locked(now)
-        return f"akane/tts/{token}", f"{self._route_prefix}/audio/petdesk/{token}"
-
-    def get(self, token: str) -> _PetdeskAudioItem | None:
-        if not _safe_audio_token(token):
-            return None
-        now = time.time()
-        with self._lock:
-            self._prune_locked(now)
-            return self._items.get(token)
-
-    def _prune_locked(self, now: float) -> None:
-        expired = [token for token, item in self._items.items() if item.expires_at <= now]
-        for token in expired:
-            self._items.pop(token, None)
-        while len(self._items) > self._max_items:
-            oldest = min(self._items, key=lambda token: self._items[token].created_at)
-            self._items.pop(oldest, None)
-
-
-def _character_pack_id_from_request(request: Request) -> str:
-    return (
-        clean_text(request.query_params.get("character_pack_id"))
-        or clean_text(request.query_params.get("characterPackId"))
-        or clean_text(request.query_params.get("packId"))
-    )
-
-
 def _coerce_int_config(value: Any, *, default: int, minimum: int, maximum: int) -> int:
     try:
         number = int(float(value))
     except Exception:
         number = default
     return max(minimum, min(maximum, number))
-
-
-def _safe_audio_token(value: Any) -> bool:
-    text = str(value or "").strip()
-    return bool(text) and len(text) == 32 and all(ch in "0123456789abcdef" for ch in text)
-
-
-def _safe_audio_media_type(value: Any) -> str:
-    text = str(value or "").split(";", 1)[0].strip().lower()
-    if "/" not in text or any(ch in text for ch in "\r\n"):
-        return "audio/mpeg"
-    if not text.startswith("audio/"):
-        return "audio/mpeg"
-    return text[:80]

@@ -7,7 +7,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from charpack_core.character_resources import CharacterPackResourceService
-from companion_v01.care_runtime import CareModulePort, CareRuntimeStore
+from companion_v01.care.runtime import CareModulePort, CareRuntimeStore
 from companion_v01.scene.actions.service import RoomService
 from companion_v01.scene.adapters.care import CarePort
 from companion_v01.scene.contracts import ActionRequest, Identity

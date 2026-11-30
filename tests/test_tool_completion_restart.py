@@ -13,26 +13,33 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.client_protocol import ClientMode
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services.response_projection import _build_memcore_provider_history
-from companion_v01.engine_services.turn_contracts import (
-    PreparedTurn, TurnDiagnostics, TurnIdentity, TurnMemoryState, TurnPersistence,
-    TurnPromptState, TurnRequest,
+from companion_v01.prompts.context.memory_projection import _build_memcore_provider_history
+from companion_v01.agent.contracts import (
+    PreparedTurn,
+    TurnDiagnostics,
+    TurnIdentity,
+    TurnMemoryState,
+    TurnPersistence,
+    TurnPromptState,
+    TurnRequest,
 )
-from companion_v01.engine_services.turn_rounds import run_turn_rounds
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.llm_runtime import LLMRuntime, ModelRequestCancelled
-from companion_v01.model_runtime.models import _CompletionPayload
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.tool_handlers.core import ToolExecutionContext, ToolExecutionResult
-from companion_v01.tool_invocation import NATIVE_OPENAI, TOOL_SOURCE_FIELD
-from companion_v01.turn_coordination import cancellation_scope
+from companion_v01.agent.loop.rounds import run_turn_rounds
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.requests.cancellation import ModelRequestCancelled
+from companion_v01.model_runtime.contracts import _CompletionPayload
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
+from companion_v01.tools.protocol.invocation import NATIVE_OPENAI, TOOL_SOURCE_FIELD
+from companion_v01.agent.controls.cancellation import cancellation_scope
 from tests import test_llm_runtime_stream as llm_helpers
 from tests import test_stream_final_nonstream_fallback as response_helpers
 from tests.test_tool_foreground_execution import BusinessTool, Engine as ToolEngine
-from companion_v01.host_tool_job_runtime.contracts import _job_accepted_result
+from companion_v01.jobs.tools.receipts import _job_accepted_result
 from tests import test_tool_completion_boundary as boundary_helpers
 
 
@@ -89,9 +96,9 @@ class ToolCompletionRestartTests(unittest.TestCase):
         self.assertTrue(self.manager.available, self.manager._reason)
         self.managers.append(self.manager)
 
-    def managed_result(self, number=1, *, text=None):
+    def managed_result(self, number=1, *, text=None, capability_result=None):
         handler = BusinessTool("project_inspect", result=ToolExecutionResult(tool_type="project_inspect",
-            followup_context=text or f"terminal-fixture-{number}-END"))
+            followup_context=text or f"terminal-fixture-{number}-END", capability_result=capability_result))
         result = self.runtime.invoke(handler=handler, capability_id=handler.tool_type,
             invocation_id=f"fixture-call-{number}", call={"type": handler.tool_type, "value": str(number)},
             context=self.context, dispatch=lambda context, call, handler: handler.execute(call=call, context=context))
@@ -191,7 +198,11 @@ class ToolCompletionRestartTests(unittest.TestCase):
             if cancelled is not None:
                 cancelled.set()
                 raise ModelRequestCancelled("fixture cancelled provider")
-            if failure or len(self.requests) <= fail_attempts:
+            if len(self.requests) <= fail_attempts:
+                # A/C retry only typed temporary failures; an arbitrary
+                # RuntimeError is intentionally unknown and terminal.
+                raise ConnectionError("fixture temporary provider connection")
+            if failure:
                 raise RuntimeError("fixture provider unavailable")
             if kwargs["payload"].get("stream"):
                 return [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(
@@ -223,7 +234,7 @@ class ToolCompletionRestartTests(unittest.TestCase):
                 "system_extra_blocks": [], "history_turns": projection["history_turns"],
                 "post_user_turns": projection["active_turn_messages"], "prompt_audit_sections": [],
                 "memcore_projection_read": projection}
-        engine._prepare_final_response_context = context
+        engine._prepare_generation_context = context
         return engine
 
     def run_restored(self, *, mode="sync", **kwargs):
@@ -231,21 +242,31 @@ class ToolCompletionRestartTests(unittest.TestCase):
         turn = PreparedTurn(TurnIdentity(self.owner.session_id, self.owner.profile_user_id, "fixture", "", "", "", "trace"),
             TurnRequest(mode, {}, SimpleNamespace(effective_mode=ClientMode.QQ_TEXT), "finish the fixture task", 100,
                 "", "", "", "", None), TurnPersistence(False, False, False, True, False, None, "qq_private"),
-            TurnPromptState(None, "", "", [], SimpleNamespace(protocol="openai"), False, [], [], [], [], [],
-                {"current_user_source_id": self.source_id, "turn_id": self.turn_id}),
+            TurnPromptState(
+                resource_manifest=None,
+                chat_model_override="",
+                extra_user_context="",
+                user_images=[],
+                execution_target=SimpleNamespace(protocol="openai"),
+                final_debug_enabled=False,
+                recent_raw=[],
+                confirmed_snippets=[],
+                exclude_source_ids=[],
+                request_projection_state={"current_user_source_id": self.source_id, "turn_id": self.turn_id},
+            ),
             TurnMemoryState({}, self.source_id, self.turn_id, None), TurnDiagnostics({}, {}, {}, {}, {}))
         return exhaust(run_turn_rounds(engine, turn))
 
     def assert_consumed(self, job):
         saved = self.store.get(job.job_id, owner=job.owner)
         self.assertEqual(saved.model_consumed_by, self.turn_id)
-        self.assertEqual(saved.completion_status, "delivered")
+        self.assertEqual(saved.completion_status, "silent" if job.cancel_requested else "delivered")
         self.assertEqual(saved.delivery_receipt, {})
 
     def assert_unread(self, job):
         saved = self.store.get(job.job_id, owner=job.owner)
         self.assertEqual(saved.model_consumed_by, "")
-        self.assertEqual(saved.completion_status, "pending")
+        self.assertEqual(saved.completion_status, "silent" if job.cancel_requested else "pending")
 
     def test_frozen_terminal_native_result_rebuilds_pending_receipt_after_restart(self):
         job, result = self.managed_result()
@@ -335,15 +356,15 @@ class ToolCompletionRestartTests(unittest.TestCase):
 
     def test_status_query_page_restores_receipt_without_consuming_output_pages(self):
         job, _ = self.managed_result(text="Q" * 15000 + "TAIL-END")
-        page = self.runtime.task_control(tool_type="exec_status", call={"run_id": job.job_id}, context=self.context)
+        page = self.runtime.task_control(tool_type="read_task_output", call={"run_id": job.job_id}, context=self.context)
         self.assertFalse(page.followup_envelope.complete)
         cursor = page.followup_envelope.continuation["cursor"]
-        self.record_result(job, page, name="exec_status", call_id="fixture-status-call", arguments={"run_id": job.job_id})
+        self.record_result(job, page, name="read_task_output", call_id="fixture-status-call", arguments={"run_id": job.job_id})
         self.freeze_before_restart()
         self.restart()
         self.run_restored()
         self.assert_consumed(job)
-        tail = self.runtime.task_control(tool_type="exec_status", call={"run_id": job.job_id, "cursor": cursor},
+        tail = self.runtime.task_control(tool_type="read_task_output", call={"run_id": job.job_id, "cursor": cursor},
             context=self.context)
         self.assertIn("TAIL-END", tail.followup_context)
         self.assertTrue(tail.followup_envelope.complete)
@@ -438,16 +459,16 @@ class ToolCompletionRestartTests(unittest.TestCase):
 
     def test_generic_status_query_restores_a_terminal_result(self):
         job, _ = self.managed_result(text="Q" * 15000 + "TAIL-END")
-        page = self.runtime.task_control(tool_type="exec_status", call={"run_id": job.job_id}, context=self.context)
+        page = self.runtime.task_control(tool_type="read_task_output", call={"run_id": job.job_id}, context=self.context)
         self.assertFalse(page.followup_envelope.complete)
         cursor = page.followup_envelope.continuation["cursor"]
         self.record_result(job, page, name="capability_invoke", call_id="fixture-wrapped-status", arguments={
-            "capability_id": "exec_status", "arguments": {"run_id": job.job_id}})
+            "capability_id": "read_task_output", "arguments": {"run_id": job.job_id}})
         self.freeze_before_restart()
         self.restart()
         self.run_restored()
         self.assert_consumed(job)
-        tail = self.runtime.task_control(tool_type="exec_status", call={"run_id": job.job_id, "cursor": cursor},
+        tail = self.runtime.task_control(tool_type="read_task_output", call={"run_id": job.job_id, "cursor": cursor},
             context=self.context)
         self.assertIn("TAIL-END", tail.followup_context)
 
@@ -540,11 +561,21 @@ class ToolCompletionRestartTests(unittest.TestCase):
             self.assert_consumed(job)
 
 
-    def test_inflight_completion_is_not_consumed_until_its_next_actual_request(self):
+    def test_inflight_completion_after_final_request_is_released_unread_to_idle(self):
+        self.restart()
+        # Startup recovery closes the abandoned old turn. A real new request
+        # enters prepare_turn and opens a fresh slice before accepting live
+        # completion evidence; the rounds-only fixture must do the same.
+        self.source_id = "resumed-input"
+        opened = self.manager.begin_input_turn({"source_id": self.source_id,
+            "content": "Continue the unfinished task", "timestamp": int(time.time())}, **self.scope)
+        self.assertTrue(opened["ok"], opened)
+        self.turn_id = opened["turn_id"]
+        # Live completion belongs to the new execution turn. An old turn's
+        # result instead uses idle dispatch; hold() must not silently move it.
         job = self.manual_job(1)
         accepted = _job_accepted_result(job.capability_id, job_id=job.job_id, duplicate=False, job_status="running")
         self.record_result(job, accepted)
-        self.restart()
         finished = []
         def finish_during_response():
             self.assertEqual(self.store.get(job.job_id, owner=job.owner).model_consumed_by, "")
@@ -556,22 +587,48 @@ class ToolCompletionRestartTests(unittest.TestCase):
             finished.append(job.job_id)
             self.assertTrue(self.runtime.completion_work.hold(self.store.get(job.job_id, owner=self.owner)))
         self.run_restored(before_reply=finish_during_response)
-        self.assertEqual(len(self.requests), 2)
+        # A final model response must not be followed by a manufactured second
+        # request just to drain late work. The normal idle route owns that fact.
+        self.assertEqual(len(self.requests), 1)
         self.assertNotIn("inflight-terminal-END", json.dumps(self.requests[0]))
-        self.assertIn("inflight-terminal-END", json.dumps(self.requests[1]))
+        self.assert_unread(job)
+        self.assertTrue(self.runner.wait_idle(lane="host-job-completions", timeout=3))
+        self.assertEqual([item.job_id for item in self.published], [job.job_id])
+
+    def test_short_generic_query_is_consumed_only_from_actual_request_after_restart(self):
+        job, _ = self.managed_result()
+        from companion_v01.tools.protocol.references import task_reference
+        reference = task_reference(self.store, self.context, job.job_id)
+        query = {"task_ref": reference, "output_view": "tail"}
+        page = self.runtime.task_control(tool_type="read_task_output", call=query, context=self.context)
+        self.assertIn('"task_ref":"task1"', page.followup_context)
+        self.record_result(job, page, name="read_task_output", call_id="short-query", arguments=query)
+        self.freeze_before_restart()
+        self.restart()
+        self.run_restored(before_reply=lambda: self.assert_unread(job))
         self.assert_consumed(job)
 
     def test_real_shell_status_result_restores_after_provider_and_registry_restart(self):
-        from companion_v01.execution_local import TrustedLocalExecutor
-        from companion_v01.execution_wait import batch_wait_budget
-        from companion_v01.host_execution_jobs import HostExecutionJobRuntime
-        from companion_v01.tool_handlers.execution import ExecRunToolHandler, ExecStatusToolHandler
+        self.shell_query_restart(short=False)
+
+    def test_short_shell_status_restores_without_rewriting_frozen_pair(self):
+        self.shell_query_restart(short=True)
+
+    def shell_query_restart(self, *, short):
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
+        from companion_v01.tools.scheduling.wait import batch_wait_budget
+        from companion_v01.jobs.processes import HostExecutionJobRuntime
+        from companion_v01.tools.handlers.execution import (
+            ExecRunToolHandler,
+            ExecStatusToolHandler,
+        )
         workspace = self.root / "shell-workspace"
         workspace.mkdir()
         self.provider = TrustedLocalExecutor(workspace_root=workspace, run_log_dir=self.root / "shell-runlogs")
         self.addCleanup(boundary_helpers.RealExecutionCompletionTests.shutdown_provider, self)
         bridge = HostExecutionJobRuntime(store=self.store, conversation_ref_issuer=lambda _: "fixture-ref",
             completion_work=self.runtime.completion_work, completion_publisher=self.runtime.publish_completion)
+        self.addCleanup(bridge.close)
         bridge.bind_provider(self.provider)
         handler = ExecRunToolHandler(execution_provider=self.provider)
         status = ExecStatusToolHandler(execution_provider=self.provider)
@@ -579,19 +636,20 @@ class ToolCompletionRestartTests(unittest.TestCase):
         status.bind_job_runtime(bridge)
         context = replace(self.context, invocation_id="fixture-shell-call")
         with batch_wait_budget(0):
-            started = handler._execute_command(self.provider, {"type": "exec_run", "command":
+            started = handler._execute_command(self.provider, {"type": "run_command", "command":
                 boundary_helpers.python_command('import time; time.sleep(0.15); print("real-shell-terminal-END")')}, context)
         run_id = started.state_updates["capability_execution"]["run_id"]
-        page = status.execute(call={"type": "exec_status", "run_id": run_id, "wait_seconds": 5}, context=context)
+        query = {"task_ref": started.state_updates["capability_execution"]["task_ref"]} if short else {"run_id": run_id}
+        page = status.execute(call={"type": "read_task_output", **query, "wait_seconds": 5}, context=context)
         self.assertEqual(page.state_updates["capability_execution"]["status"], "completed")
         deadline = time.monotonic() + 5
         while True:
-            job = self.store.get_by_key(owner=self.owner, capability_source="execution", capability_id="exec_run", idempotency_key=run_id)
+            job = self.store.get_by_key(owner=self.owner, capability_source="execution", capability_id="run_command", idempotency_key=run_id)
             if job.status == "succeeded" or time.monotonic() >= deadline:
                 break
             time.sleep(.01)
         self.assertEqual(job.status, "succeeded")
-        self.record_result(job, page, name="exec_status", call_id="fixture-shell-status", arguments={"run_id": run_id})
+        self.record_result(job, page, name="read_task_output", call_id="fixture-shell-status", arguments=query)
         self.freeze_before_restart()
         self.provider.request_shutdown()
         self.restart()

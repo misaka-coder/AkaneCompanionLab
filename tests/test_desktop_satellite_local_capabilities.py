@@ -9,31 +9,27 @@ import config
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.capability_registry import (
-    BrokerExecutionResult,
-    CapabilityRegistry,
-    CapabilitySnapshot,
-    ExecutorBroker,
-)
-from companion_v01.client_protocol import ClientMode
-from companion_v01.deployment_security import AdminWriteAuth
-from companion_v01.desktop_satellite import DesktopSatelliteService
-from companion_v01.desktop_satellite_specs import DESKTOP_SATELLITE_TOOL_SPECS
+from companion_v01.execution.broker.contracts import BrokerExecutionResult
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.host.security.deployment import AdminWriteAuth
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.tools.definitions.desktop import DESKTOP_SATELLITE_TOOL_SPECS
 from companion_v01.routes.satellite import build_satellite_router
-from companion_v01.tool_invocation import (
+from companion_v01.tools.protocol.invocation import (
     NATIVE_OPENAI,
     TOOL_EXECUTION_RECEIPT_FIELD,
     TOOL_INVOCATION_ID_FIELD,
     TOOL_SOURCE_FIELD,
     ToolInvocation,
 )
-from companion_v01.tool_orchestration_engine import (
-    build_native_tool_schemas,
-    execute_tool_invocation,
-    normalize_tool_invocation,
-    validate_tool_invocation,
-)
-from companion_v01.tool_runtime import DesktopSatelliteToolHandler
+from companion_v01.tools.protocol.native import build_native_tool_schemas
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+from companion_v01.tools.execution.preparation import validate_tool_invocation
+from companion_v01.tools.handlers.adapters import DesktopSatelliteToolHandler
 
 
 def _registration(instance_id: str) -> dict[str, object]:

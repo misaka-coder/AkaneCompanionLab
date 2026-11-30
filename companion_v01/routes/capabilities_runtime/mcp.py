@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any, Mapping
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from ...local_capability_config import (
-    get_mcp_server_runtime_config,
+from companion_v01.capabilities.configuration.mcp import (
+    resolve_mcp_server_runtime_config,
     list_mcp_server_configs,
     save_mcp_server_config,
     save_mcp_server_discovery,
@@ -25,11 +25,14 @@ async def _discover_mcp_server_tools(
     server_id: str,
     discoverer: McpToolDiscoverer | None,
 ) -> dict[str, Any]:
-    server = get_mcp_server_runtime_config(
+    resolved = resolve_mcp_server_runtime_config(
         base_dir=base_dir,
         profile_user_id=profile_user_id,
         server_id=server_id,
     )
+    if resolved.warning:
+        return {"ok": False, **resolved.warning, "refresh": False}
+    server = resolved.config
     safe_server_id = str(server.get("serverId") or server_id or "").strip()
     if not server:
         return {

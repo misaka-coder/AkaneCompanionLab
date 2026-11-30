@@ -7,6 +7,7 @@ from unittest.mock import patch
 from memcore import LLMRequest, TaskType
 
 from companion_v01.memcore_integration.adapters import build_akane_llm_client
+from tests.test_model_failure_facts import status_error
 
 
 class _JSONRuntime:
@@ -99,7 +100,7 @@ class MemcoreLLMAdapterTests(unittest.TestCase):
         self.assertEqual(result.attempts, 0)
         self.assertEqual(runtime.memcore_calls, 0)
 
-    @patch("companion_v01.memcore_integration.adapters.time.sleep")
+    @patch("companion_v01.memcore_integration.adapters.wait_for_retry")
     def test_json_call_retries_fallback_and_reports_actual_attempts(self, _sleep) -> None:
         fallback = {"summary": ""}
         runtime = _JSONRuntime([fallback, {"summary": "usable"}])
@@ -119,12 +120,12 @@ class MemcoreLLMAdapterTests(unittest.TestCase):
         self.assertEqual(result.data, {"summary": "usable"})
         self.assertEqual(result.attempts, 2)
         self.assertEqual(runtime.calls, 2)
-        _sleep.assert_called_once()
+        _sleep.assert_not_called()
 
-    @patch("companion_v01.memcore_integration.adapters.time.sleep")
+    @patch("companion_v01.memcore_integration.adapters.wait_for_retry")
     def test_json_call_exhausts_initial_attempt_plus_configured_retries(self, _sleep) -> None:
         fallback = {"summary": ""}
-        runtime = _JSONRuntime([RuntimeError("502"), fallback, fallback])
+        runtime = _JSONRuntime([status_error(502, "temporary"), fallback, fallback])
         client = build_akane_llm_client(runtime)
 
         result = client.call(
@@ -142,7 +143,7 @@ class MemcoreLLMAdapterTests(unittest.TestCase):
         self.assertEqual(result.error, "fallback_returned")
         self.assertEqual(result.attempts, 3)
         self.assertEqual(runtime.calls, 3)
-        self.assertEqual(_sleep.call_count, 2)
+        self.assertEqual(_sleep.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -12,12 +12,13 @@ from unittest.mock import patch
 from capcore import InvocationContext
 from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.tools.contracts import ToolExecutionContext
 from tests.dependency_supply_fixture import wheelhouse_for_plugins
 from tests.image_plugin_harness import ImageHarness
 from tests import test_media_convert_plugin as delivery_acceptance
@@ -183,13 +184,6 @@ class DocumentPluginTests(unittest.IsolatedAsyncioTestCase):
             handlers = harness.engine._resolve_tool_handlers(
                 client_context=client, profile_user_id="owner", session_id="session"
             )
-            prompt = AkaneMemoryEngine._build_tool_prompt_context(
-                harness.engine,
-                allow_tool_call=True,
-                client_context=client,
-                profile_user_id="owner",
-                session_id="session",
-            )
             tools = build_openai_native_tool_specs(handlers)
             schema = json.dumps(tools, sort_keys=True)
             if installed:
@@ -202,11 +196,9 @@ class DocumentPluginTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(set(row["items"]["type"]), {"string", "number", "boolean", "null"})
             for retired in ("compose_file", "revise_generated_file", "apply_style_to_existing_file"):
                 self.assertNotIn(retired, handlers)
-                self.assertNotIn(retired, prompt)
                 self.assertNotIn(retired, schema)
             for capability in CAPABILITIES.values():
                 self.assertEqual(capability in handlers, installed)
-                self.assertEqual(capability in prompt, installed)
                 self.assertEqual(capability in schema, installed)
             result.append(schema)
         return result

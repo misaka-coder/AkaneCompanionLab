@@ -7,6 +7,7 @@ import { createCareController } from './care.js';
 import { createWindowController } from './window.js';
 import { createWebglController } from './webgl.js';
 import { createChatController } from './chat.js';
+import { createGoalController } from './goal.js';
 import { createStatusController } from './status.js';
 import { createBubbleController } from './bubble.js';
 import { createActivityController } from './activity.js';
@@ -17,7 +18,7 @@ import { createPluginsController } from './plugins.js';
 import { createMusicController } from './music.js';
 import { createSystemMediaController } from './system-media.js';
 import { createPanelController } from './panel.js';
-import { createGomokuController } from './gomoku.js';
+import { desktopFeatures } from '../desktop-features.js';
 import { getProfileIdentityText } from './profile.js';
 import { CHARACTER_NAME } from '../character-profile.js';
 import { createTtsController } from './tts.js';
@@ -30,21 +31,24 @@ import { createVisualRenderer } from '../visual-renderer.js';
 import { createUnresolvedCareFeature } from '../care-feature.js';
 import { PUBLIC_HEALTH_PATH, LOCAL_DEFAULT_INSTANCE_ID } from './constants.js';
 import { createLifecycle } from './lifecycle.js';
-import { createRuntimeScope } from './scope.js';
+import { createRuntimeScope, RUNTIME_SCOPE_FIELDS } from './scope.js';
 import { formatError, friendlyErrorMessage, generateSessionId } from './utils.js';
 
 export function createPetApplication({ platform, bundledCharacterAssets, elements }) {
   const platformPort = platform;
   const lifecycle = createLifecycle(platform.window);
   const { window, document } = platform;
-  const scopeFields = new Set(["instanceId", "backendUrl", "boundBotId", "profileUserId", "characterPackId", "sessionId"]);
   let scope;
+  const goalPort = {};
   // Persisted settings are shared. Controllers own their request and playback state.
   const state = new Proxy({}, {
     set(target, key, value) {
       const changed = target[key] !== value;
       target[key] = value;
-      if (changed && scopeFields.has(key)) scope.invalidate();
+      if (changed && RUNTIME_SCOPE_FIELDS.includes(key)) {
+        scope.invalidate();
+        goalPort.reset?.();
+      }
       return true;
     }
   });
@@ -67,7 +71,6 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
   const musicPort = {};
   const systemMediaPort = {};
   const panelPort = {};
-  const gomokuPort = {};
   const ttsPort = {};
   const attachmentsPort = {};
   const voicePort = {};
@@ -141,11 +144,11 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
     ...common, perception: perceptionPort, character: characterPort, bubble: bubblePort,
     interaction: interactionPort, status: statusPort, persistence: statePort,
     backend: backendPort, voice: voicePort, tts: ttsPort, attachments: attachmentsPort, music: musicPort,
-    settings: settingsPort, input: inputPort, systemMedia: systemMediaPort, care: carePort
+    settings: settingsPort, input: inputPort, systemMedia: systemMediaPort, care: carePort, goal: goalPort
   }));
   wire(statusPort, createStatusController({
     ...common, bubble: bubblePort, settings: settingsPort, music: musicPort, chat: chatPort,
-    character: characterPort, window: windowPort
+    character: characterPort, window: windowPort, attachments: attachmentsPort
   }));
   wire(bubblePort, createBubbleController({
     ...common, attachments: attachmentsPort, status: statusPort, tts: ttsPort,
@@ -161,7 +164,7 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
   }));
   wire(inputPort, createInputController({
     ...common, interaction: interactionPort, window: windowPort, attachments: attachmentsPort, chat: chatPort,
-    voice: voicePort
+    voice: voicePort, status: statusPort, goal: goalPort
   }));
   wire(settingsPort, createSettingsController({
     ...common, character: characterPort, care: carePort, window: windowPort, input: inputPort,
@@ -186,10 +189,10 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
     ...common, chat: chatPort, window: windowPort, voice: voicePort, persistence: statePort,
     systemMedia: systemMediaPort, status: statusPort, music: musicPort, care: carePort, backend: backendPort
   }));
-  wire(gomokuPort, createGomokuController({
+  const featurePorts = desktopFeatures.filter(feature => feature.createController).map(feature => ({ feature, port: feature.createController({
     ...common, chat: chatPort, persistence: statePort, backend: backendPort,
     characterName: () => getProfileIdentityText("displayName", CHARACTER_NAME)
-  }));
+  }) }));
   wire(ttsPort, createTtsController({
     ...common, chat: chatPort, bubble: bubblePort, perception: perceptionPort, voice: voicePort,
     character: characterPort, backend: backendPort, status: statusPort, settings: settingsPort,
@@ -220,6 +223,9 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
   wire(backendPort, createBackendController({
     ...common, status: statusPort, persistence: statePort, character: characterPort, settings: settingsPort,
     chat: chatPort, voice: voicePort, attachments: attachmentsPort, care: carePort, bubble: bubblePort
+  }));
+  wire(goalPort, createGoalController({
+    ...common, persistence: statePort, character: characterPort, backend: backendPort, status: statusPort
   }));
 
   async function boot() {
@@ -256,6 +262,7 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
         const session = await backendPort.ensureBackendSession({ restoreLatest: state.restoreLatestOnStartup });
         if (lifecycle.disposed) return false;
         if (!session) throw new Error("backend_session_unavailable");
+        await statePort.saveNow();
         await reportUiLaunchState("ready", "ui_ready");
       } else {
         await reportUiLaunchState("failed", "backend_unavailable", resourceState.healthMessage || "backend_offline");
@@ -312,9 +319,11 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
       statusPort.setRuntimeStatus(`插件事件桥接不可用：${formatError(error)}`, { mode: "error" });
     });
     void panelPort.registerPanelBridge().catch(() => {});
-    void gomokuPort.registerBridge().catch(error => {
-      statusPort.setRuntimeStatus(`五子棋桥接不可用：${formatError(error)}`, { mode: "error" });
-    });
+    for (const { feature, port } of featurePorts) {
+      if (feature.available(platform)) void port.registerBridge().catch(error => {
+        statusPort.setRuntimeStatus(`${feature.label}桥接不可用：${formatError(error)}`, { mode: "error" });
+      });
+    }
     void Promise.allSettled([
       windowPort.registerWindowListeners(),
       windowPort.registerFileDropHandlers()
@@ -370,6 +379,7 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
       window: windowPort,
       webgl: webglPort,
       chat: chatPort,
+      goal: goalPort,
       status: statusPort,
       bubble: bubblePort,
       activity: activityPort,
@@ -380,7 +390,7 @@ export function createPetApplication({ platform, bundledCharacterAssets, element
       music: musicPort,
       systemMedia: systemMediaPort,
       panel: panelPort,
-      gomoku: gomokuPort,
+      ...Object.fromEntries(featurePorts.map(({ feature, port }) => [feature.id, port])),
       tts: ttsPort,
       attachments: attachmentsPort,
       voice: voicePort,
@@ -405,13 +415,12 @@ function collectElements(document) {
     quickInput: document.querySelector("#quick-input"),
     openSettings: document.querySelector("#open-settings"),
     screenShare: document.querySelector("#screen-share"),
-    openWorkshop: document.querySelector("#open-workshop"),
-    openWorkspace: document.querySelector("#open-workspace"),
     stopReply: document.querySelector("#stop-reply"),
     bubble: document.querySelector("#bubble"),
     bubbleText: document.querySelector("#bubble-text"),
     chatForm: document.querySelector("#chat-form"),
     chatInput: document.querySelector("#chat-input"),
+    chatSubmit: document.querySelector("#chat-submit"),
     voiceRecordButton: document.querySelector("#voice-record-button"),
     scale: document.querySelector("#scale-range"),
     scaleOutput: document.querySelector("#scale-output"),

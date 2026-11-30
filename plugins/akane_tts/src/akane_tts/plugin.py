@@ -230,7 +230,7 @@ class TTSAdapter:
 
 
 class TTSPlugin:
-    manifest = PluginManifest(PLUGIN_ID, "0.1.0", AKANE_PLUGIN_API_VERSION, PERMISSIONS)
+    manifest = PluginManifest(PLUGIN_ID, "0.1.1", AKANE_PLUGIN_API_VERSION, PERMISSIONS)
 
     def register(self, registrar):
         registrar.add_capability_adapter(TTSAdapter(registrar.get_resource_port(), registrar.get_connection_port()))

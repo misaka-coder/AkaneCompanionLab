@@ -7,16 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.instance_profile import resolve_instance_context
+from companion_v01.instances.profiles import resolve_instance_context
 from companion_v01.engine import (
     resolve_engine_memcore_storage_path,
     resolve_engine_workspace_root,
 )
-from companion_v01.instance_runtime import (
-    InstanceRuntimeError,
-    bind_instance_runtime,
-    require_instance_owned_path,
-)
+from companion_v01.instances.binding import InstanceRuntimeError, bind_instance_runtime, require_instance_owned_path
 
 
 MANIFEST = """\
@@ -201,8 +197,8 @@ class InstanceRuntimeTests(unittest.TestCase):
             script = """
 import sys
 from pathlib import Path
-from companion_v01.instance_profile import resolve_instance_context
-from companion_v01.instance_runtime import bind_instance_runtime
+from companion_v01.instances.profiles import resolve_instance_context
+from companion_v01.instances.binding import bind_instance_runtime
 root = Path(sys.argv[1])
 context = resolve_instance_context(data_root=root, selected_instance_id='akane-personal')
 lease = bind_instance_runtime(context, data_root=root, explicit_data_root=True)

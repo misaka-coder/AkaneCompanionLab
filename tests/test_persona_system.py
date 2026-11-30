@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.persona_system import PersonaCardService
+from companion_v01.characters.persona_cards import PersonaCardService
 from companion_v01.store import MemoryStore
 
 

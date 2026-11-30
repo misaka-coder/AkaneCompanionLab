@@ -13,47 +13,29 @@ from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, He
 from fastapi import FastAPI
 
 from companion_v01.distribution_artifacts import audit_distribution_artifact
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.plugin_contribution_policy import (
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.plugins.contributions.policy import (
     ContributionPolicyDecision,
     M65CDiagnosticContributionPolicy,
 )
-from companion_v01.plugin_api import AKANE_PLUGIN_API_VERSION, PluginManifest
-from companion_v01.plugin_host import PluginHost
+from akane_plugin import AKANE_PLUGIN_API_VERSION, PluginManifest
+from companion_v01.plugins.host.runtime import PluginHost
 from companion_v01.routes.plugins import MAX_PLUGIN_REQUEST_BYTES, build_plugins_router
 
 
-PLUGIN_ID = "akane.test.diagnostic"
-CAPABILITY_ID = f"{PLUGIN_ID}.ping.v1"
-
-
-class FakeDistribution:
-    def __init__(self, *, version: str = "0.1.0", direct_url: str | None = None) -> None:
-        self.version = version
-        self.metadata = {"Name": "akane-diagnostic-plugin"}
-        self._direct_url = direct_url
-
-    def read_text(self, filename: str) -> str | None:
-        return self._direct_url if filename == "direct_url.json" else None
-
-
-class FakeEntryPoint:
-    def __init__(
-        self,
-        name: str,
-        factory: Callable[..., Any],
-        *,
-        distribution: Any | None = None,
-    ) -> None:
-        self.name = name
-        self.dist = distribution if distribution is not None else FakeDistribution()
-        self._factory = factory
-        self.load_count = 0
-
-    def load(self) -> Callable[..., Any]:
-        self.load_count += 1
-        return self._factory
+from tests.support.plugin_host import (
+    PLUGIN_ID,
+    CAPABILITY_ID,
+    FakeDistribution,
+    FakeEntryPoint,
+    FakeAdapter,
+    FakePlugin,
+    _descriptor,
+    _entry_point_for,
+    _host,
+)
 
 
 class _ManagementRuntimeAdapter:
@@ -95,119 +77,6 @@ class _ManagementRuntimeAdapter:
         context: InvocationContext,
     ) -> CapabilityResult:
         return await self.host.invoke(capability_id, args, context=context)
-
-
-class FakeAdapter:
-    provider_id = "provider.test.diagnostic"
-
-    def __init__(
-        self,
-        *descriptors: CapabilityDescriptor,
-        result: CapabilityResult | None = None,
-        close_order: list[str] | None = None,
-        close_name: str = "adapter",
-        close_fails: bool = False,
-        invoke_gate: asyncio.Event | None = None,
-    ) -> None:
-        self.descriptors = tuple(descriptors or (_descriptor(),))
-        self.result = result or CapabilityResult(
-            is_error=False,
-            status="ok",
-            content={
-                "plugin_id": PLUGIN_ID,
-                "diagnostic": "ready",
-                "plugin_api_version": AKANE_PLUGIN_API_VERSION,
-            },
-        )
-        self.close_order = close_order
-        self.close_name = close_name
-        self.close_fails = close_fails
-        self.invoke_gate = invoke_gate
-        self.close_count = 0
-        self.invoke_count = 0
-        self.invocation_contexts: list[InvocationContext] = []
-
-    async def health(self) -> HealthStatus:
-        return HealthStatus(ok=True, status="ready")
-
-    async def list_capabilities(self) -> tuple[CapabilityDescriptor, ...]:
-        return self.descriptors
-
-    async def invoke(self, capability_id: str, args: dict[str, Any], ctx: Any) -> CapabilityResult:
-        self.invoke_count += 1
-        self.invocation_contexts.append(ctx)
-        if self.invoke_gate is not None:
-            await self.invoke_gate.wait()
-        return self.result
-
-    async def aclose(self) -> None:
-        self.close_count += 1
-        if self.close_order is not None:
-            self.close_order.append(self.close_name)
-        if self.close_fails:
-            raise RuntimeError("must not escape")
-
-
-@dataclass
-class FakePlugin:
-    adapters: tuple[FakeAdapter, ...]
-    manifest: PluginManifest = PluginManifest(
-        plugin_id=PLUGIN_ID,
-        plugin_version="0.1.0",
-        plugin_api_version=AKANE_PLUGIN_API_VERSION,
-        permissions=("diagnostics.invoke",),
-    )
-    fail_after_register: bool = False
-
-    def register(self, registrar: Any) -> None:
-        for adapter in self.adapters:
-            registrar.add_capability_adapter(adapter)
-        if self.fail_after_register:
-            raise RuntimeError("private activation detail")
-
-
-def _descriptor(
-    capability_id: str = CAPABILITY_ID,
-    *,
-    inputs: tuple[CapabilityIOSlot, ...] = (),
-    visible_in: tuple[str, ...] = ("diagnostics",),
-    prompt_exposed: bool = False,
-    risk: str = "low",
-    confirm: str = "never",
-    effects: tuple[str, ...] = (),
-) -> CapabilityDescriptor:
-    return CapabilityDescriptor(
-        id=capability_id,
-        display_name="Diagnostic Ping",
-        short_hint="Return a side-effect-free diagnostic result.",
-        visible_in=visible_in,
-        prompt_exposed=prompt_exposed,
-        risk=risk,  # type: ignore[arg-type]
-        confirm=confirm,  # type: ignore[arg-type]
-        effects=effects,
-        trigger=None,
-        inputs=inputs,
-        outputs=(),
-        raw={},
-    )
-
-
-def _entry_point_for(plugin: FakePlugin, *, distribution: Any | None = None) -> FakeEntryPoint:
-    def factory() -> FakePlugin:
-        return plugin
-
-    return FakeEntryPoint(PLUGIN_ID, factory, distribution=distribution)
-
-
-def _host(
-    selections: tuple[PluginSelection, ...],
-    **kwargs: Any,
-) -> PluginHost:
-    return PluginHost(
-        selections,
-        contribution_policy=M65CDiagnosticContributionPolicy(),
-        **kwargs,
-    )
 
 
 class DistributionArtifactAuditTests(unittest.TestCase):

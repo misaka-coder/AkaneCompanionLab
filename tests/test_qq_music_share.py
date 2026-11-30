@@ -12,16 +12,18 @@ from unittest.mock import patch
 
 from channelcore_onebot import music_segment
 
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
-from companion_v01.client_protocol import ClientMode
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01 import media_audio_urls as qq_music_audio
-from companion_v01.media_audio_urls import resolve_public_audio_url
+from companion_v01.network import audio as qq_music_audio
+from companion_v01.network.audio import resolve_public_audio_url
 from companion_v01.channels.qq.delivery.tool_port import QQToolDeliveryPort
-from companion_v01.skill_runtime import SkillRegistry
-from companion_v01.tool_handlers.core import TOOL_SPEC_BY_TYPE, ToolExecutionContext
-from companion_v01.tool_handlers.music import SendAudioToolHandler, SendMusicCardToolHandler
+from companion_v01.skills.registry import SkillRegistry
+from companion_v01.tools.definitions.builtins import TOOL_SPEC_BY_TYPE
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.music import SendAudioToolHandler, SendMusicCardToolHandler
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -330,7 +332,7 @@ class _SpecShim:
 
 class CapabilityAndSkillTests(unittest.TestCase):
     def test_music_delivery_handlers_are_native_eligible(self) -> None:
-        from companion_v01.tool_handlers.music import SendAudioToolHandler, SendMusicCardToolHandler
+        from companion_v01.tools.handlers.music import SendAudioToolHandler, SendMusicCardToolHandler
 
         self.assertTrue(SendMusicCardToolHandler.policy_accepted_native_tool)
         self.assertTrue(SendAudioToolHandler.policy_accepted_native_tool)
@@ -380,6 +382,22 @@ class CapabilityAndSkillTests(unittest.TestCase):
         self.assertIn("public direct audio URL", loaded.content)
         self.assertIn("`url` is the page", loaded.content)
         self.assertIn("retcode=0", loaded.content)
+
+    def test_skill_catalog_keeps_song_search_but_does_not_advertise_unavailable_qq_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            registry = SkillRegistry(bundled_root=ROOT / "skills", managed_root=Path(temp_dir) / "managed",
+                execution_workspace_root=Path(temp_dir) / "workspace")
+            child = registry.prompt_catalog_projection(available_tool_names={"run_command", "agent_message"})["entries"]
+            self.assertIn("music-card-share", child)
+            self.assertNotIn("custom-music-card", child)
+            self.assertNotIn("qq-onebot-actions", child)
+            parent = registry.prompt_catalog_projection(available_tool_names={"run_command", "onebot_action"})["entries"]
+            for name in ("music-card-share", "custom-music-card", "qq-onebot-actions"):
+                self.assertIn(name, parent)
+            onebot_only = registry.prompt_catalog_projection(available_tool_names={"onebot_action"})["entries"]
+            self.assertIn("custom-music-card", onebot_only)
+            # Reading a known manual still grants no tool and needs no new read restriction.
+            self.assertEqual(registry.load("qq-onebot-actions").status, "loaded")
 
     def test_search_script_resolves_netease_audio_without_downloading(self) -> None:
         script = _load_search_script()

@@ -30,26 +30,20 @@ def read_workspace_source() -> str:
     return "\n".join(sources)
 
 
-def read_control_center_bridge_source() -> str:
-    """Follow only the production bridge facade's reachable implementation."""
-    namespace = (ROOT / "desktop_pet_next/src/control-center-v2/bridge").resolve()
-    pending = [ROOT / "desktop_pet_next/src/control-center-v2/bridge.js"]
-    seen, sources = set(), []
-    while pending:
-        path = pending.pop().resolve()
-        if path in seen:
-            continue
-        seen.add(path)
-        source = path.read_text(encoding="utf-8")
-        sources.append(source)
-        for relative in re.findall(r'\bfrom\s+["\'](\.[^"\']+)["\']', source):
-            dependency = (path.parent / relative).resolve()
-            if dependency.is_relative_to(namespace):
-                pending.append(dependency)
-    return "\n".join(sources)
-
-
 def read_workshop_source() -> str:
+    return _read_workshop_source()
+
+
+def read_workbench_transport_source() -> str:
+    """Read workbench host transport and shared conversation transport."""
+    paths = [
+        ROOT / "desktop_pet_next/src/workbench/transport/host.ts",
+        ROOT / "desktop_pet_next/src/desktop-conversation-transport.js",
+    ]
+    return "\n".join(path.read_text(encoding="utf-8") for path in paths)
+
+
+def _read_workshop_source() -> str:
     """Read only workshop modules reachable from the production entry."""
     namespace = (ROOT / "desktop_pet_next/src/workshop").resolve()
     pending = [ROOT / "desktop_pet_next/src/workshop.js"]

@@ -1,6 +1,6 @@
 # Akane Control Center Runtime Contract
 
-> Current authority as of 2026-09-01. Historical mock-first and monolithic-control-center notes were removed after the V2 cutover.
+> Current runtime contract. Implementation entry points and scoped verification are maintained in the [desktop development map](../desktop_pet_next/README.md).
 
 ## One Production Entry
 
@@ -35,17 +35,17 @@ There is no mock-first page model, snapshot adapter, or parallel Tauri data sour
 The view-model facade keeps four public exports and composes pure domain projections. Settings dispatch
 and observed-result matching share `src/control-center/settings-command-contract.js`; acknowledgements
 with operation IDs must match the current command before the UI reports its outcome.
-See [the view-model split record](control_center_view_model_split_v1.md) for owners and regression checks.
+Domain owners are `view-model/{capabilities,providers,plugins,plugin-connections,character,conversation,overview,voice,system,availability,action-results,shared}.js`; `scripts/control-center-view-model.test.mjs` checks projections and confirmation failures.
 
 The entry assembles controllers in `app/` for requests, forms, chat, presentation, rendering and lifecycle.
 Controllers use the injected bridge; asynchronous UI results and draft updates retain their initiating scope.
-See [the application split record](control_center_app_split_v1.md) for module owners and interaction checks.
+`app/actions.js` owns action locks and feedback; `model.js`, `capability-drafts.js`, `voice.js` and `chat.js` own their drafts and requests. `snapshot.js` coordinates publications and refresh; rendering and disposal remain in their controllers. `scripts/control-center-app.test.mjs` checks late results, drafts and lifecycle.
 
 The bridge facade retains two public exports and assembles host, subscriptions, snapshots, chat and action controllers.
 Chat reads and history pages retain the initiating backend, Bot, user, character and session scope. Required snapshots
 and optional plugin reads also retain the source binding and window lifetime. Closing releases subscriptions,
 preview URLs, debounce timers and action confirmation waits, including registrations that finish after close.
-See [the bridge split record](control_center_bridge_split_v1.md) for owners and race regression checks.
+`bridge/host.js` owns native transport; `scope.js`, `chat.js` and `snapshots.js` own scoped reads; `actions.js` and `confirmation.js` register operations before dispatch and retain each operation's result. `subscriptions.js` owns late listener disposal; `previews.js` owns image lifetime. `scripts/control-center-bridge.test.mjs` and `control-center-bridge-runtime.test.mjs` check these boundaries.
 
 ### Backend facts
 
@@ -63,7 +63,7 @@ Capabilities, voice profiles, approval requests, model settings, Bot catalog, an
 
 ### Desktop live state
 
-The Tauri `SETTINGS_SNAPSHOT_EVENT` carries high-frequency desktop-owned facts such as current character, expression, music progress, window settings, and presentation state. It patches the V2 store through the bridge. It does not replace backend health, memory, capability, or workspace facts and does not trigger full backend hydration on every progress tick.
+The Tauri `SETTINGS_SNAPSHOT_EVENT` carries high-frequency desktop-owned facts such as current character, expression, music progress, window settings, and presentation state. It patches the V2 store through the bridge. Each command completion separately emits `SETTINGS_RESULT_EVENT` with its own operation ID and completion-time observation; merged status snapshots are not command receipts. The bridge registers before dispatch, retains the matching result, rejects duplicates/late results for other operations and keeps missing results unconfirmed. Neither event replaces backend health, memory, capability, or workspace facts, and progress ticks do not trigger full backend hydration.
 
 Backend and Tauri state may describe different domains. The view model merges them by field ownership; it does not pass either payload through a generic deep-merge adapter.
 
@@ -103,7 +103,7 @@ Every successful mutation returns a structured result. `refresh:true` requests a
 
 ## Chat Contract
 
-The chat page has one message-list writer. Initial hydration and explicit refresh read the session through `/sessions/ensure`; older-page loading uses `/sessions/messages` and merges by stable sequence/message identity.
+The chat page has one message-list writer. Initial hydration and explicit refresh use `/workbench/bootstrap`; older-page loading uses `/workbench/history?view=conversation` and merges by stable sequence/message identity. The bridge host shares `desktop-conversation-transport.js` with the pet runtime, using the actual Bot's short-lived token for these explicit conversation paths; settings mutations retain the admin bridge.
 
 - Sending may show an optimistic pending row immediately.
 - Backend history is authoritative after confirmation.

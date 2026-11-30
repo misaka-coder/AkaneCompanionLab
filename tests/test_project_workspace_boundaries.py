@@ -5,10 +5,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from companion_v01.project_workspace import ProjectWorkspaceError, ProjectWorkspaceService
+from companion_v01.project_workspaces.contracts import ProjectWorkspaceError
+from companion_v01.project_workspaces.service import ProjectWorkspaceService
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.project_workspace import WorkspaceWriteToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.project_workspace import WorkspaceWriteToolHandler
 
 
 class ProjectWorkspaceBoundaryTests(unittest.TestCase):
@@ -53,7 +54,7 @@ class ProjectWorkspaceBoundaryTests(unittest.TestCase):
         handler = WorkspaceWriteToolHandler(service=self.service)
         context = ToolExecutionContext(profile_user_id='alice', session_id='private-a', now_ts=0,
                                        visual_payload={}, client_mode='qq')
-        result = handler.execute(call={'type': 'workspace_write', 'path': '.', 'content': 'invalid'}, context=context)
+        result = handler.execute(call={'type': 'write_file', 'path': '.', 'content': 'invalid'}, context=context)
         self.assertEqual(result.stream_events[0]['status'], 'rejected')
         self.assertEqual(result.stream_events[0]['reason'], 'invalid_relative_path')
         self.assertEqual(list(self.project.iterdir()), [])

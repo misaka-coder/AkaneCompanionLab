@@ -1,0 +1,1 @@
+"""Petdesk client protocol adapters."""

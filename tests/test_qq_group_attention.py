@@ -16,10 +16,10 @@ from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.turns.attention import _apply_group_attention_actor_scope, _group_attention_review_event
 from companion_v01.channels.qq.turns.attention_state import QQGroupAttentionState
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.deployment_security import QQChannelRuntimeConfig
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
 from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.routes.qq import build_qq_router
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 
 
 class QQGroupAttentionStateTests(unittest.TestCase):
@@ -1122,6 +1122,83 @@ class QQGroupAttentionRecoveryTests(unittest.TestCase):
         self.assertEqual(self.processed, [])
         self.assertEqual(self.gateway.resolve_group_attention_mode(30003, default="adaptive"), "adaptive")
 
+    def select_child(self, agent_id="subagent_" + "a" * 32):
+        self.sequence += 1
+        context = self.gateway.build_message_context({
+            "post_type": "message", "message_type": "group", "self_id": 10001,
+            "user_id": 20002, "group_id": 30003, "message_id": f"selection-scope-{self.sequence}",
+            "time": int(time.time()), "sender": {"nickname": "群成员"},
+            "message": [{"type": "text", "data": {"text": f"scope {self.sequence}"}}],
+        })
+        self.assertTrue(context.session_id, context)
+        self.assertTrue(self.gateway._preferences.select_subagent(agent_id,
+            profile_user_id=context.profile_user_id, session_id=context.session_id,
+            character_pack_id=context.character_pack_id))
+
+    def test_shared_child_pauses_pending_attention_and_exit_resumes_it(self):
+        async def scenario():
+            self.assertTrue(self.post("切换前的话题")["attention"]["scheduled"])
+            self.select_child()
+            await self.scheduled.pop(0)
+            self.assertEqual(self.processed, [])
+            self.assertTrue(any(name == "qq_group_attention_skipped" and data["reason"] == "subagent_selected"
+                                for name, data in self.logs))
+            with patch.object(self.engine, "record_passive_qq_message",
+                              wraps=self.engine.record_passive_qq_message) as record:
+                for user_id in (20002, 20003):
+                    result = self.post("子代理对话期间的背景消息", user_id=user_id)
+                    self.assertEqual(result["attention"], {"scheduled": False, "reason": "subagent_selected"})
+                self.assertEqual(record.call_count, 2)
+            self.assertEqual(self.scheduled, [])
+            self.select_child("")
+            resumed = self.post("退出后的话题")
+            self.assertTrue(resumed["attention"]["scheduled"], resumed)
+            await self.scheduled.pop(0)
+            self.assertEqual(len(self.processed), 1)
+        asyncio.run(scenario())
+
+    def test_queued_passive_batch_keeps_memory_without_waking_main_for_selected_child(self):
+        self.select_child()
+        with patch.object(self.coordinator, "is_busy", return_value=True):
+            self.post("先排队的背景消息")
+        self.assertEqual(len(self.scheduled), 1)
+        asyncio.run(self.scheduled.pop(0))
+        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.processed, [])
+        self.assertTrue(any(name == "qq_group_attention_considered" and data["reason"] == "subagent_selected"
+                            for name, data in self.logs))
+
+    def test_select_child_during_image_preparation_prevents_main_model_call(self):
+        async def scenario():
+            await self.stage_image()
+            original = asyncio.to_thread
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def pause(fn, *args, **kwargs):
+                if fn.__name__ == "prepare_qq_native_image_inputs":
+                    entered.set()
+                    await release.wait()
+                return await original(fn, *args, **kwargs)
+
+            with patch("asyncio.to_thread", pause):
+                task = asyncio.create_task(self.scheduled.pop(0))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    self.select_child()
+                    release.set()
+                    await asyncio.wait_for(task, timeout=5)
+                finally:
+                    release.set()
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            self.assertEqual(self.processed, [])
+            self.assertEqual(self.scheduled, [])
+            self.select_child("")
+            await self.recover_with_new_message()
+        asyncio.run(scenario())
+
     async def stage_image(self):
         self.post(image=True)
         await self.scheduled.pop(0)
@@ -1129,7 +1206,8 @@ class QQGroupAttentionRecoveryTests(unittest.TestCase):
 
     async def recover_with_new_message(self):
         self.now[0] += 61
-        self.assertTrue(self.post("新的话题")["attention"]["scheduled"])
+        resumed = self.post("新的话题")
+        self.assertTrue(resumed["attention"]["scheduled"], resumed)
         await self.scheduled.pop(0)
         self.assertEqual(len(self.processed), 1)
 

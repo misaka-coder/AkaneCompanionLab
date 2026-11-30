@@ -6,13 +6,13 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from companion_v01.capability_registry import CapabilityRegistry
+from companion_v01.tools.exposure.registry import CapabilityRegistry
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services.tool_rounds import resolve_tool_handlers
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+from companion_v01.tools.exposure.resolution import resolve_tool_handlers
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 
 
 FINANCE_PLUGIN_ID = "akane.finance"

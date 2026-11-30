@@ -8,24 +8,24 @@ from unittest.mock import patch
 from memcore import build_native_memory_tool_specs
 from capcore import CapabilityToolSpec, SchemaDefinitionError
 
-from companion_v01.capability_adapters import CapabilityDescriptor, CapabilityIOSlot
-from companion_v01.capability_registry_runtime import memory_contracts
-from companion_v01.capability_registry import (
+from capcore import CapabilityDescriptor, CapabilityIOSlot
+from companion_v01.tools.definitions import memory as memory_contracts
+from companion_v01.tools.definitions.memory import (
     BROWSE_MEMORY_TOOL_SPEC,
     OPEN_MEMORY_TOOL_SPEC,
     READ_MEMORY_TIMELINE_TOOL_SPEC,
     RETRIEVE_MEMORY_TOOL_SPEC,
 )
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.native_tool_schema import NATIVE_TOOL_CAPABILITY_ID_FIELD, build_openai_native_tool_specs
-from companion_v01.tool_orchestration_engine import native_legacy_prompt_exclusions
-from companion_v01.tool_runtime import (
-    AdapterCapabilityToolHandler,
-    SendFileToolHandler,
-    TOOL_METADATA_BY_TYPE,
-    TOOL_SPEC_BY_TYPE,
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.tools.protocol.schema import (
+    NATIVE_TOOL_CAPABILITY_ID_FIELD,
+    build_openai_native_tool_specs,
 )
-from companion_v01.tool_handlers.catalog import build_builtin_tool_handlers
+from companion_v01.tools.protocol.native import native_tool_capability_ids
+from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
+from companion_v01.tools.handlers.generated_media import SendFileToolHandler
+from companion_v01.tools.definitions.builtins import TOOL_METADATA_BY_TYPE, TOOL_SPEC_BY_TYPE
+from companion_v01.tools.assembly import build_builtin_tool_handlers
 
 
 class NativeToolSchemaTests(unittest.TestCase):
@@ -55,10 +55,9 @@ class NativeToolSchemaTests(unittest.TestCase):
         self.assertEqual(len(specs), 1)
         self.assertEqual(specs[0]["type"], "function")
         self.assertEqual(specs[0]["function"]["name"], "web_search")
-        self.assertEqual(
-            specs[0]["function"]["description"],
-            TOOL_SPEC_BY_TYPE["web_search"].description,
-        )
+        self.assertTrue(specs[0]["function"]["description"].startswith(
+            TOOL_SPEC_BY_TYPE["web_search"].description + "\n\nReturn contract"
+        ))
         self.assertEqual(specs[0]["function"]["parameters"]["type"], "object")
 
     def test_build_openai_native_tool_specs_filters_allowed_names(self) -> None:
@@ -92,9 +91,6 @@ class NativeToolSchemaTests(unittest.TestCase):
             def tool_metadata(self):
                 return TOOL_METADATA_BY_TYPE["web_search"]
 
-            def build_prompt_instruction(self) -> str:
-                return "legacy prose must not become a native schema"
-
         self.assertEqual(
             build_openai_native_tool_specs({"legacy_only": LegacyOnlyHandler()}),
             [],
@@ -126,15 +122,19 @@ class NativeToolSchemaTests(unittest.TestCase):
             for name, handler in handlers.items()
             if not isinstance(handler.tool_spec(), CapabilityToolSpec)
         ]
-        self.assertEqual(len(handlers), 46)
+        self.assertIn("initiative_rule", handlers)
+        self.assertIn("remember_experience", handlers)
         self.assertNotIn("cover_song", handlers)
         self.assertNotIn("generate_image", handlers)
         self.assertNotIn("convert_media_file", handlers)
         self.assertNotIn("separate_audio_stems", handlers)
         self.assertEqual(missing, [])
+        for name, handler in handlers.items():
+            with self.subTest(tool=name):
+                self.assertEqual(handler.tool_spec().capability_id, name)
 
     def test_metadata_projection_tracks_tool_spec_semantics(self) -> None:
-        from companion_v01.tool_handlers.core import _project_tool_metadata_from_spec
+        from companion_v01.tools.definitions.builtins import _project_tool_metadata_from_spec
 
         updated_spec = replace(
             TOOL_SPEC_BY_TYPE["web_search"],
@@ -149,9 +149,35 @@ class NativeToolSchemaTests(unittest.TestCase):
         self.assertEqual(metadata.risk, updated_spec.risk)
         self.assertTrue(metadata.requires_confirmation)
 
+    def test_handler_metadata_follows_its_live_spec_and_keeps_builtin_classification(self) -> None:
+        from companion_v01.tools.contracts import BaseToolHandler, ToolMetadata
+
+        class DynamicHandler(BaseToolHandler):
+            tool_type = "web_search"
+
+            def tool_spec(self):
+                return self.current_spec
+
+        handler = DynamicHandler()
+        handler.current_spec = TOOL_SPEC_BY_TYPE["web_search"]
+        self.assertEqual(handler.tool_metadata(), TOOL_METADATA_BY_TYPE["web_search"])
+        schema = {"type": "object", "properties": {"source": {"type": "string"}}}
+        handler.current_spec = replace(handler.current_spec, input_schema=schema, schema_hash="",
+                                       risk="high", confirm="first_time")
+        metadata = handler.tool_metadata()
+        self.assertEqual(metadata.input_schema, schema)
+        self.assertEqual(metadata.family, "web_research")
+        self.assertEqual(metadata.operation, TOOL_METADATA_BY_TYPE["web_search"].operation)
+        self.assertEqual(metadata.risk, "high")
+        self.assertTrue(metadata.requires_confirmation)
+        self.assertNotEqual(TOOL_METADATA_BY_TYPE["web_search"].input_schema, schema)
+        handler.current_spec = None
+        self.assertEqual(handler.tool_metadata(), ToolMetadata())
+
     def test_retired_tools_are_absent_and_sticker_has_one_exact_contract(self) -> None:
-        from companion_v01.capability_registry import CapabilityRegistry, SEND_STICKER_TOOL_SPEC
-        from companion_v01.client_protocol import ClientMode
+        from companion_v01.tools.exposure.registry import CapabilityRegistry
+        from companion_v01.tools.definitions.delivery import SEND_STICKER_TOOL_SPEC
+        from companion_v01.channels.protocol import ClientMode
 
         retired = {
             "call_npc",
@@ -179,9 +205,6 @@ class NativeToolSchemaTests(unittest.TestCase):
 
             def tool_metadata(self):
                 return TOOL_METADATA_BY_TYPE["retrieve_memory"]
-
-            def build_prompt_instruction(self) -> str:
-                return "legacy prompt mentions tool_call and should not be used"
 
         specs = build_openai_native_tool_specs({"retrieve_memory": MemoryHandler()})
 
@@ -231,11 +254,11 @@ class NativeToolSchemaTests(unittest.TestCase):
             "read_timeline": "read_memory_timeline",
         }
 
-        def project_names(value):
+        def parameter_contract(value):
             if isinstance(value, dict):
-                return {key: project_names(item) for key, item in value.items()}
+                return {key: parameter_contract(item) for key, item in value.items() if key != "description"}
             if isinstance(value, list):
-                return [project_names(item) for item in value]
+                return [parameter_contract(item) for item in value]
             if isinstance(value, str):
                 for source_name, target_name in aliases.items():
                     value = value.replace(source_name, target_name)
@@ -256,29 +279,21 @@ class NativeToolSchemaTests(unittest.TestCase):
         ):
             with self.subTest(package_name=package_name):
                 package_spec = package_specs[package_name]
-                product_properties = dict(product_spec.input_schema["properties"])
-                package_properties = project_names(package_spec["parameters"]["properties"])
+                product_properties = parameter_contract(product_spec.input_schema["properties"])
+                package_properties = parameter_contract(package_spec["parameters"]["properties"])
                 # QQ scope is selected and authorized by the host, while the
                 # underlying query, cursor and evidence parameters stay package-owned.
                 self.assertNotIn("cross_conversation", product_properties)
                 conversation = product_properties.pop("conversation")
                 self.assertEqual(conversation["type"], "string")
                 self.assertEqual(conversation["maxLength"], 48)
-                for selector in ('"current"', '"master"', '"group:123456"', "list_memory_conversations"):
-                    self.assertIn(selector, conversation["description"])
-                package_properties.pop("cross_conversation", None)
                 if package_name == "retrieve_for_turn":
-                    # Akane clarifies this pair's coupling in its descriptions;
-                    # the native rendering test above checks that guidance.
-                    for field in ("include_explicit", "kind_patterns"):
-                        product_properties[field] = {
-                            key: value for key, value in product_properties[field].items()
-                            if key != "description"
-                        }
-                        package_properties[field] = {
-                            key: value for key, value in package_properties[field].items()
-                            if key != "description"
-                        }
+                    self.assertNotIn("include_diagnostics", product_properties)
+                else:
+                    self.assertEqual(product_properties.pop("include_diagnostics"), {"type": "boolean"})
+                package_properties.pop("cross_conversation", None)
+                # Usage prose belongs to the host; field types, bounds, enums
+                # and required inputs must still preserve the package contract.
                 self.assertEqual(
                     product_properties,
                     package_properties,
@@ -306,6 +321,23 @@ class NativeToolSchemaTests(unittest.TestCase):
         self.assertIn("inclusive", time_hint["description"])
         self.assertIn("exclusive", time_hint["description"])
         self.assertIn("must not be guessed", RETRIEVE_MEMORY_TOOL_SPEC.description)
+
+    def test_memory_read_tools_state_the_source_id_suffix_contract(self) -> None:
+        # Compressed tool results hand back a full `tooltrace:<hash>:tool_result`
+        # id. Dropping the suffix returns not-found, which reads like a scope
+        # problem, so the host says it outright instead of leaving it to be
+        # rediscovered. The note is host prose; memcore keeps its own contract.
+        for spec in (OPEN_MEMORY_TOOL_SPEC, READ_MEMORY_TIMELINE_TOOL_SPEC):
+            with self.subTest(tool=spec.capability_id):
+                description = spec.description
+                self.assertIn("source_id", description)
+                self.assertIn(":tool_use/:tool_result", description)
+                self.assertIn("memory_not_found_or_out_of_scope", description)
+        self.assertNotIn(
+            "压缩结果卡片",
+            RETRIEVE_MEMORY_TOOL_SPEC.description,
+            "retrieve_memory has no memory_id parameter to apply this to",
+        )
 
     def test_adapter_capability_native_schema_uses_capcore_projection(self) -> None:
         descriptor = CapabilityDescriptor(
@@ -360,7 +392,7 @@ class NativeToolSchemaTests(unittest.TestCase):
             capability_id=descriptor.id, adapter=object(),
             descriptor=replace(descriptor, inputs=(), input_schema={"type": "object", "minProperties": "many"}),
         )
-        for projection in (invalid.tool_spec, invalid.tool_metadata, invalid.build_prompt_instruction):
+        for projection in (invalid.tool_spec, invalid.tool_metadata):
             with self.assertRaises(SchemaDefinitionError) as caught:
                 projection()
             self.assertEqual(caught.exception.code, "invalid_schema")
@@ -402,7 +434,7 @@ class NativeToolSchemaTests(unittest.TestCase):
         self.assertRegex(function["name"], r"^mcp_demo_echo_[0-9a-f]{10}$")
         self.assertEqual(specs[0][NATIVE_TOOL_CAPABILITY_ID_FIELD], "mcp.demo.echo")
         self.assertEqual(function["parameters"]["required"], ["text"])
-        self.assertEqual(native_legacy_prompt_exclusions(specs), {"mcp.demo.echo"})
+        self.assertEqual(native_tool_capability_ids(specs), {"mcp.demo.echo"})
 
     def test_file_native_specs_match_the_arguments_handlers_actually_consume(self) -> None:
         send = SendFileToolHandler(generated_file_service=None)

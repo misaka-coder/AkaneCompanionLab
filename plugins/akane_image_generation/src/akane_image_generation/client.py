@@ -3,16 +3,150 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from contextlib import contextmanager
 import json
 import re
+import socket
+import ssl
 import threading
 import time
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.connection import HTTPSConnection
 from urllib3.exceptions import HTTPError
+from urllib3.util.ssl_ import create_urllib3_context
 
 from .types import ImageError, ImageResult, inspect_image
+
+
+@contextmanager
+def _measure(timings, phase):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[phase] += time.monotonic() - start
+
+
+def _milliseconds(timings, start):
+    return {**{key: max(0, int(value * 1000)) for key, value in timings.items()},
+            "total_ms": max(0, int((time.monotonic() - start) * 1000))}
+
+
+class _DeadlineBudget:
+    """One invocation's transport budget, shared by retries/uploads/cleanup."""
+    def __init__(self, deadline):
+        self.deadline = deadline
+
+    def arm(self, sock):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        sock.settimeout(remaining)
+
+    def shorten(self, deadline):
+        self.deadline = min(self.deadline, deadline)
+
+
+class _DeadlineAdapter(requests.adapters.HTTPAdapter):
+    """Re-arm each I/O, including headers, without response-private sockets.
+
+    SocketIO calls recv_into, and the public SSLContext.sslsocket_class hook
+    keeps the same budget through TLS wrapping. No global pool/context changes.
+    """
+
+    def __init__(self, budget):
+        self._budget = budget
+
+        class DeadlineSocket(socket.socket):
+            def recv(self, *args, **kwargs):
+                budget.arm(self)
+                return super().recv(*args, **kwargs)
+
+            def recv_into(self, *args, **kwargs):
+                budget.arm(self)
+                return super().recv_into(*args, **kwargs)
+
+            def sendall(self, *args, **kwargs):
+                budget.arm(self)
+                return super().sendall(*args, **kwargs)
+
+        class DeadlineSSLSocket(ssl.SSLSocket):
+            def read(self, *args, **kwargs):
+                budget.arm(self)
+                return super().read(*args, **kwargs)
+
+            def recv(self, *args, **kwargs):
+                budget.arm(self)
+                return super().recv(*args, **kwargs)
+
+            def send(self, *args, **kwargs):
+                budget.arm(self)
+                return super().send(*args, **kwargs)
+
+            def do_handshake(self, *args, **kwargs):
+                budget.arm(self)
+                return super().do_handshake(*args, **kwargs)
+
+        self._socket_type = DeadlineSocket
+        self._ssl_context = create_urllib3_context()
+        # requests.cert_verify supplies either its default CA path or the
+        # owner's replacement CA bundle. Do not preload/expand that trust set.
+        self._ssl_context.sslsocket_class = DeadlineSSLSocket
+        super().__init__(max_retries=0)
+
+    def _bind(self, manager):
+        budget = self._budget
+        socket_type = self._socket_type
+        context = self._ssl_context
+        pools = {}
+        for scheme, pool in manager.pool_classes_by_scheme.items():
+            connection = pool.ConnectionCls
+
+            class DeadlineConnection(connection):
+                def __init__(self, *args, **kwargs):
+                    if isinstance(self, HTTPSConnection):
+                        kwargs["ssl_context"] = context
+                    super().__init__(*args, **kwargs)
+
+                def _new_conn(self):
+                    sock = super()._new_conn()
+                    # DNS/multi-address connect cannot be preempted here. Never
+                    # send an image request if connection establishment was late.
+                    try:
+                        budget.arm(sock)
+                    except BaseException:
+                        sock.close()
+                        raise
+                    handle = sock.detach()
+                    try:
+                        wrapped = socket_type(sock.family, sock.type, sock.proto, fileno=handle)
+                    except BaseException:
+                        socket.close(handle)
+                        raise
+                    try:
+                        budget.arm(wrapped)
+                        return wrapped
+                    except BaseException:
+                        wrapped.close()
+                        raise
+
+            pools[scheme] = type("DeadlinePool", (pool,), {"ConnectionCls": DeadlineConnection})
+        manager.pool_classes_by_scheme = pools
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self._bind(self.poolmanager)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        fresh = proxy not in self.proxy_manager
+        if not proxy.lower().startswith("socks"):
+            kwargs["proxy_ssl_context"] = self._ssl_context
+        manager = super().proxy_manager_for(proxy, **kwargs)
+        if fresh:
+            self._bind(manager)
+        return manager
 
 
 class ImageClient:
@@ -68,10 +202,24 @@ class ImageClient:
         references=(),
         mask=None,
         input_fidelity="auto",
+        frame_count=None,
+        frame_duration_ms=None,
     ):
         if self._closed:
             raise ImageError("image_client_closed")
         fields = self._fields(prompt, n, size, quality, background, output_format, compression, input_fidelity)
+        for name, value, minimum, maximum in (
+            ("frame_count", frame_count, 2, 16),
+            ("frame_duration_ms", frame_duration_ms, 20, None),
+        ):
+            if value is not None:
+                if output_format != "gif":
+                    raise ImageError("gif_options_require_gif_output")
+                if isinstance(value, bool) or not isinstance(value, int) or value < minimum or (maximum is not None and value > maximum):
+                    raise ImageError("invalid_" + name)
+                fields[name] = value
+        if output_format == "gif" and mask is not None:
+            raise ImageError("gif_mask_not_supported")
         if not isinstance(references, (list, tuple)) or len(references) > self._input_count:
             raise ImageError("reference_image_limit")
         refs = tuple(inspect_image(item.data, reference=True, max_bytes=self._input_limit) for item in references)
@@ -124,13 +272,19 @@ class ImageClient:
 
     def _generate(self, fields, refs, mask, signal):
         self._check_cancel(signal)
-        deadline = time.monotonic() + self._timeout
+        start = time.monotonic()
+        deadline = start + self._timeout
+        timings = dict.fromkeys(("request_ms", "response_ms", "decode_ms", "cleanup_ms"), 0.0)
         notices, uploaded = [], []
         failure = None
+        budget = _DeadlineBudget(deadline)
         with requests.Session() as session:
+            adapter = _DeadlineAdapter(budget)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
             try:
                 if not refs:
-                    response = self._post(session, "/images/generations", signal, deadline, json=fields)
+                    response = self._post(session, "/images/generations", signal, deadline, timings, json=fields)
                 else:
                     key = "image" if len(refs) == 1 else "image[]"
                     files = [(key, self._file(item, index)) for index, item in enumerate(refs)]
@@ -142,7 +296,8 @@ class ImageClient:
                             "/images/edits",
                             signal,
                             deadline,
-                            data={key: "true" if value is True else str(value) for key, value in fields.items()},
+                            timings,
+                            data={key: ("true" if value else "false") if isinstance(value, bool) else str(value) for key, value in fields.items()},
                             files=files,
                         )
                     except ImageError as exc:
@@ -154,11 +309,13 @@ class ImageClient:
                                 "/files",
                                 signal,
                                 deadline,
+                                timings,
                                 data={"purpose": "user_data"},
                                 files=[("file", self._file(item, index))],
                             )
                             with upload:
-                                payload = self._json(self._body(upload, 64 * 1024, deadline))
+                                with _measure(timings, "response_ms"):
+                                    payload = self._json(self._body(upload, 64 * 1024, deadline))
                             file_id = payload.get("id") if isinstance(payload, dict) else None
                             if not isinstance(file_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", file_id):
                                 raise ImageError("provider_file_upload_invalid_id")
@@ -166,9 +323,9 @@ class ImageClient:
                         payload = {**fields, "images": [{"file_id": item} for item in uploaded[: len(refs)]]}
                         if mask is not None:
                             payload["mask"] = {"file_id": uploaded[-1]}
-                        response = self._post(session, "/images/edits", signal, deadline, json=payload)
+                        response = self._post(session, "/images/edits", signal, deadline, timings, json=payload)
                 with response:
-                    images = self._decode(response, fields["n"], deadline)
+                    images = self._decode(response, fields["n"], deadline, timings)
                 if len(images) < fields["n"]:
                     if signal.is_set():
                         raise ImageError("remote_completion_unconfirmed")
@@ -179,36 +336,53 @@ class ImageClient:
                         notices.append("provider_output_dimensions_changed")
                 if any(image.output_format != fields["output_format"] for image in images):
                     notices.append("provider_output_format_changed")
-            except (requests.RequestException, HTTPError, TimeoutError):
+                if fields["output_format"] == "gif":
+                    if any(image.frame_count < 2 for image in images):
+                        notices.append("provider_output_not_animated")
+                    if "frame_count" in fields and any(image.frame_count != fields["frame_count"] for image in images):
+                        notices.append("provider_frame_count_changed")
+            except (requests.RequestException, HTTPError, OSError):
                 # A disconnected client cannot assert remote inference stopped.
                 failure = ImageError("remote_completion_unconfirmed")
                 raise failure from None
             except ImageError as exc:
                 failure = exc
-                if signal.is_set() and exc.code in {"provider_stream_incomplete", "provider_response_deadline"}:
+                if exc.code == "provider_response_deadline" or (
+                    signal.is_set() and exc.code == "provider_stream_incomplete"
+                ):
                     failure = ImageError("remote_completion_unconfirmed")
                     raise failure from None
                 raise
             finally:
                 # These IDs were created by this invocation, never user assets.
-                for file_id in uploaded:
-                    try:
-                        with session.delete(
-                            f"{self._base}/files/{file_id}",
-                            headers=self._headers(),
-                            timeout=(5, 10),
-                            allow_redirects=False,
-                            stream=True,
-                        ) as response:
-                            if not 200 <= response.status_code < 300:
+                # All deletes share a small budget inside the original deadline.
+                # Cleanup cannot turn already validated final images into failure.
+                if uploaded:
+                    cleanup_deadline = min(deadline, time.monotonic() + 0.5)
+                    budget.shorten(cleanup_deadline)
+                    with _measure(timings, "cleanup_ms"):
+                        for file_id in uploaded:
+                            remaining = cleanup_deadline - time.monotonic()
+                            if remaining <= 0:
                                 notices.append("provider_uploaded_file_cleanup_failed")
-                    except requests.RequestException:
-                        notices.append("provider_uploaded_file_cleanup_failed")
+                                break
+                            try:
+                                with session.delete(
+                                    f"{self._base}/files/{file_id}",
+                                    headers=self._headers(),
+                                    timeout=(remaining, remaining),
+                                    allow_redirects=False,
+                                    stream=True,
+                                ) as response:
+                                    if not 200 <= response.status_code < 300:
+                                        notices.append("provider_uploaded_file_cleanup_failed")
+                            except (requests.RequestException, HTTPError, OSError):
+                                notices.append("provider_uploaded_file_cleanup_failed")
+                                break
                 if failure is not None:
                     failure.notices = tuple(dict.fromkeys(notices))
-                elif signal.is_set() and "provider_uploaded_file_cleanup_failed" in notices:
-                    raise ImageError("provider_uploaded_file_cleanup_unconfirmed")
-        return ImageResult(tuple(images), fields["n"], tuple(dict.fromkeys(notices)))
+                    failure.timings = _milliseconds(timings, start)
+        return ImageResult(tuple(images), fields["n"], tuple(dict.fromkeys(notices)), _milliseconds(timings, start))
 
     def _headers(self):
         return {"Authorization": f"Bearer {self._key}"}
@@ -217,25 +391,27 @@ class ImageClient:
     def _file(item, index):
         return f"reference_{index}.{item.output_format}", item.data, item.media_type
 
-    def _post(self, session, endpoint, signal, deadline, **kwargs):
+    def _post(self, session, endpoint, signal, deadline, timings, **kwargs):
         for attempt in range(self._retries + 1):
             self._check_cancel(signal)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ImageError("provider_response_deadline")
-            response = session.post(
-                f"{self._base}{endpoint}",
-                headers=self._headers(),
-                timeout=(min(10, remaining), remaining),
-                stream=True,
-                allow_redirects=False,
-                **kwargs,
-            )
+            with _measure(timings, "request_ms"):
+                response = session.post(
+                    f"{self._base}{endpoint}",
+                    headers=self._headers(),
+                    timeout=(min(10, remaining), remaining),
+                    stream=True,
+                    allow_redirects=False,
+                    **kwargs,
+                )
             if 200 <= response.status_code < 300:
                 return response
             with response:
                 status = response.status_code
-                error = self._body(response, 64 * 1024, deadline).decode("utf-8", errors="replace").lower()
+                with _measure(timings, "response_ms"):
+                    error = self._body(response, 64 * 1024, deadline).decode("utf-8", errors="replace").lower()
             parameter = self._error_parameter(error)
             code = (
                 "provider_images_api_unsupported"
@@ -284,6 +460,8 @@ class ImageClient:
             "output_format",
             "output_compression",
             "input_fidelity",
+            "frame_count",
+            "frame_duration_ms",
             "image",
             "image[]",
             "mask",
@@ -295,9 +473,14 @@ class ImageClient:
         consumed = 0
         # read1 returns available bytes without waiting to fill an 8 KiB buffer;
         # final SSE events must not wait for a relay's keep-alive to expire.
-        while chunk := response.raw.read1(8192, decode_content=True):
-            if time.monotonic() > deadline:
+        while True:
+            if time.monotonic() >= deadline:
                 raise ImageError("provider_response_deadline")
+            chunk = response.raw.read1(8192, decode_content=True)
+            if time.monotonic() >= deadline:
+                raise ImageError("provider_response_deadline")
+            if not chunk:
+                break
             consumed += len(chunk)
             if consumed > limit:
                 raise ImageError("provider_response_size_limit")
@@ -313,7 +496,22 @@ class ImageClient:
         except (ValueError, UnicodeError, RecursionError):
             raise ImageError("provider_invalid_json") from None
 
-    def _decode(self, response, n, deadline):
+    def _decode(self, response, n, deadline, timings):
+        with _measure(timings, "response_ms"):
+            encoded = self._read_encoded(response, n, deadline)
+        with _measure(timings, "decode_ms"):
+            images = []
+            for _, value in sorted(encoded.items())[:n]:
+                if len(value) > self._output_limit * 4 // 3 + 8:
+                    raise ImageError("provider_output_size_limit")
+                try:
+                    data = base64.b64decode(value, validate=True)
+                except (binascii.Error, ValueError):
+                    raise ImageError("provider_returned_invalid_base64") from None
+                images.append(inspect_image(data, max_bytes=self._output_limit))
+            return images
+
+    def _read_encoded(self, response, n, deadline):
         limit = (self._output_limit * 4 // 3 + 8192) * n
         if "text/event-stream" not in response.headers.get("Content-Type", "").lower():
             payload = self._json(self._body(response, limit, deadline))
@@ -323,10 +521,23 @@ class ImageClient:
             pending = bytearray()
             lines = 0
             done = False
+            detected = False
+            json_body = False
             # Partial images may be large; bound the whole stream, not just finals.
             for chunk in self._chunks(response, limit * 4, deadline):
                 search_from = len(pending)
                 pending.extend(chunk)
+                if not detected:
+                    start = pending.lstrip(b" \t\r\n")
+                    if start:
+                        detected = True
+                        json_body = start.startswith(b"{")
+                # Some relays label a regular JSON Images result as SSE.
+                # Consume that same response; never resubmit a paid request.
+                if json_body:
+                    if len(pending) > limit:
+                        raise ImageError("provider_response_size_limit")
+                    continue
                 while (newline := pending.find(b"\n", search_from)) >= 0:
                     raw = bytes(pending[:newline])
                     del pending[: newline + 1]
@@ -353,20 +564,18 @@ class ImageClient:
                     raise ImageError("provider_stream_size_limit")
                 if done:
                     break
+            if json_body:
+                payload = self._json(bytes(pending))
+                # A typed partial event is still not a final image, even when
+                # the relay returned it as one JSON object instead of SSE.
+                encoded = self._final_images(payload, n, stream="type" in payload)
+                if not encoded:
+                    raise ImageError("provider_returned_no_image")
             if not encoded:
                 raise ImageError("provider_stream_incomplete")
         if not encoded:
             raise ImageError("provider_returned_no_image")
-        images = []
-        for _, value in sorted(encoded.items())[:n]:
-            if len(value) > self._output_limit * 4 // 3 + 8:
-                raise ImageError("provider_output_size_limit")
-            try:
-                data = base64.b64decode(value, validate=True)
-            except (binascii.Error, ValueError):
-                raise ImageError("provider_returned_invalid_base64") from None
-            images.append(inspect_image(data, max_bytes=self._output_limit))
-        return images
+        return encoded
 
     @staticmethod
     def _final_images(payload, n, *, stream):
@@ -406,7 +615,7 @@ class ImageClient:
         if (
             quality not in {"auto", "low", "medium", "high"}
             or background not in {"auto", "opaque"}
-            or output_format not in {"png", "jpeg", "webp"}
+            or output_format not in {"png", "jpeg", "webp", "gif"}
             or input_fidelity not in {"auto", "low", "high"}
         ):
             raise ImageError("invalid_image_options")
@@ -421,7 +630,7 @@ class ImageClient:
             background=background,
             output_format=output_format,
             response_format="b64_json",
-            stream=True,
+            stream=output_format != "gif",
         )
         if output_format in {"jpeg", "webp"}:
             fields["output_compression"] = compression

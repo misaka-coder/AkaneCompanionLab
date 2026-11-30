@@ -1,5 +1,9 @@
 # QQ 单次角色对话与辅助人物执行单
 
+> 当前 QQ 斜杠解析/帮助在 [commands/directed.py](../companion_v01/channels/qq/commands/directed.py)，共享可信目标、人设与记忆域在 [conversation/targets.py](../companion_v01/conversation/targets.py)；固定 default 域在 prompts/domains。下文保留原设计记录，现行接线见 [QQ 地图](../companion_v01/channels/qq/README.md)。
+
+> 现行角色实现见 [角色开发地图](../companion_v01/characters/README.md)：基础配置、人格卡与宿主声明解释归 characters；通用角色包、资料库与资源清单直接使用 charpack_core。下文保留当时的路径与设计记录，当前可达入口以开发地图为准。
+
 日期：2026-10-01。核查基线：`521ba9e8` 及编写时的本地工作区。
 
 状态：三阶段实现已接入并完成隔离行为验收。保留工作区其他改动；真实 QQ 投递和模型服务端缓存命中仍需运行验收。运行后端尚未重启。

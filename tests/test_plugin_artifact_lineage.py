@@ -7,11 +7,11 @@ import unittest
 
 from capcore import CapabilityResult, InvocationContext
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.plugin_api import ManagedArtifactDraft, ManagedArtifactPayload
-from companion_v01.plugin_generation_artifacts import GenerationArtifactOutboxSink, consume_generation_artifact
-from companion_v01.plugin_managed_artifacts import (
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.generated.service import GeneratedFileService
+from akane_plugin import ManagedArtifactDraft, ManagedArtifactPayload
+from companion_v01.plugins.process.artifacts import GenerationArtifactOutboxSink, consume_generation_artifact
+from companion_v01.plugins.host_services.artifacts import (
     GeneratedFileManagedArtifactSink,
     ManagedArtifactError,
     normalize_managed_artifact_reference,

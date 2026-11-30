@@ -1,4 +1,5 @@
-"""Memcore support operations."""
+"""Shared status envelopes, source identity and namespace matching helpers."""
+
 from __future__ import annotations
 
 import hashlib

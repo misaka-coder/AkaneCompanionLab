@@ -12,8 +12,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import config  # noqa: E402
-from companion_v01.capability_registry import WEB_SEARCH_TOOL_SPEC  # noqa: E402
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec  # noqa: E402
+from companion_v01.tools.definitions.browser import WEB_SEARCH_TOOL_SPEC  # noqa: E402
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec  # noqa: E402
 from services.llm_client import build_llm_client  # noqa: E402
 
 

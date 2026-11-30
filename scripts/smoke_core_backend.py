@@ -65,20 +65,44 @@ def worker(data_root: Path) -> dict:
         os.environ.update({f"{role}_API_KEY": "loopback-smoke-placeholder",
                            f"{role}_BASE_URL": model_url, f"{role}_MODEL_NAME": "smoke-model",
                            f"{role}_API_PROTOCOL": "openai"})
+    legacy_file = data_root / "data" / "users_data" / "akane_memory_v01" / "user_assets" / "old-image.png"
+    legacy_file.parent.mkdir(parents=True)
+    legacy_file.write_bytes(b"preserved-legacy-media")
     try:
         from companion_v01.app import app
         from fastapi.testclient import TestClient
-        from companion_v01.execution_run import ExecutionRunOwner
-        from companion_v01.local_execution_runtime.executor import TrustedLocalExecutor
+        from companion_v01.execution.runs.models import ExecutionRunOwner
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
 
         with TestClient(app, client=("127.0.0.1", 12345)) as client:
             health = client.get("/health")
             assert health.status_code == 200, health.text
             assert "chromadb" not in sys.modules, "core startup loaded optional Chroma"
             assert "torch" not in sys.modules, "core startup loaded local ML"
+            engine = app.state.akane_bot_runtime.engine
+            assert engine.embedding_provider is None, "navigation constructed an embedding provider"
+            assert not hasattr(engine, "vector_store"), "startup retained the retired host index"
+            assert not hasattr(engine, "_embedding_reindex_thread"), "startup retained the retired index worker"
+            metrics = client.get("/metrics")
+            assert metrics.status_code == 200, metrics.text
+            assert "akane_embedding_model_ready 0" in metrics.text, metrics.text
+            assert "akane_vector_entries" not in metrics.text, metrics.text
+            assert "akane_embedding_reindex_" not in metrics.text, metrics.text
+            bots = client.get("/api/bots").json()["bots"]
+            prefixes = ["", *(f"/api/bots/{bot['botId']}" for bot in bots)]
+            for prefix in prefixes:
+                for retired in ("/gifts", "/artifacts/containers", "/user-assets/old-image.png"):
+                    assert client.get(prefix + retired).status_code in (404, 405), retired
+                for method, retired in (("POST", "/reset"), ("POST", "/admin/memcore/backfill"),
+                                        ("GET", "/sessions"), ("GET", "/sessions/messages"),
+                                        ("POST", "/sessions/ensure"), ("POST", "/sessions/rename")):
+                    assert client.request(method, prefix + retired).status_code in (404, 405), retired
+            assert legacy_file.read_bytes() == b"preserved-legacy-media"
             frames = []
+            coordinates = {"user_id": "smoke-user", "real_user_id": "smoke-user",
+                           "character_pack_id": "smoke-character", "client_mode": "desktop_pet"}
             for message in ("记住测试标记 alpha。", "继续核对刚才的测试标记。"):
-                response = client.post("/think_once", json={"user_id": "smoke-user", "message": message})
+                response = client.post("/think_once", json={**coordinates, "message": message})
                 assert response.status_code == 200, response.text
                 frame = response.json()
                 assert reply in json.dumps(frame, ensure_ascii=False), frame
@@ -87,6 +111,20 @@ def worker(data_root: Path) -> dict:
             assert len(requests_seen) >= 2, "chat did not use the actual model transport"
             last_prompt = json.dumps(requests_seen[-1].get("messages", []), ensure_ascii=False)
             assert "测试标记 alpha" in last_prompt and reply in last_prompt, "previous turn did not enter memory context"
+            records = engine.store.get_session_messages(profile_user_id="smoke-user", session_id="smoke-user",
+                                                       character_pack_id=coordinates["character_pack_id"])
+            assert len(records) == 4, "chat did not persist both user/assistant pairs"
+            assert all(not record["index_in_vector"] for record in records), "chat marked records for the retired index"
+            for prefix in prefixes:
+                restored = client.post(prefix + "/workbench/bootstrap", json=coordinates)
+                assert restored.status_code == 200, restored.text
+                bundle = restored.json()
+                assert bundle["session"]["session_id"] == coordinates["user_id"], bundle
+                assert len(bundle["history"]["messages"]) == 4, bundle
+                assert reply in json.dumps(bundle["latest_final_json"], ensure_ascii=False), bundle
+                history = client.get(prefix + "/workbench/history", params={**coordinates, "view": "conversation"})
+                assert history.status_code == 200, history.text
+                assert history.json()["messages"] == bundle["history"]["messages"], history.text
 
             workspace = data_root / "workspace"
             workspace.mkdir()
@@ -102,7 +140,11 @@ def worker(data_root: Path) -> dict:
                        "memory_continuity": True, "model_transport_requests": len(requests_seen),
                        "agent_shell": environment["command_shell"], "agent_platform": environment["platform"],
                        "agent_command_status": result.status, "optional_chroma_loaded": False,
-                       "optional_torch_loaded": False, "memory_backend": "memcore"}
+                       "optional_torch_loaded": False, "memory_backend": "memcore",
+                       "legacy_host_index_retired": True,
+                       "legacy_media_gifts_retired": True,
+                       "legacy_session_and_reset_routes_retired": True,
+                       "workbench_bootstrap_history": True}
         return summary
     finally:
         server.shutdown()

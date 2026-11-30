@@ -8,9 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.care_runtime import CareRuntimeStore
-from companion_v01.care_state_migration import migrate_care_state, restore_relationship_anchors
-from companion_v01.desktop_context_engine import _build_anchor_lines
+from companion_v01.care.runtime import CareRuntimeStore
+from companion_v01.care.migrations import migrate_care_state, restore_relationship_anchors
+from companion_v01.care.snapshot_context import _build_anchor_lines
 
 
 class CareConversationOwnershipTests(unittest.TestCase):
@@ -97,8 +97,8 @@ class CareConversationOwnershipTests(unittest.TestCase):
         self.assertEqual(qq["anchors"], anchors)
         self.assertEqual(desktop["anchors"], anchors)
         self.assertIn("pending_tier_event", qq)
-        rendered = "\n".join(_build_anchor_lines(qq["anchors"], qq["now"]))
-        self.assertIn("认识已经 25 天", rendered)
+        rendered = "\n".join(_build_anchor_lines(qq["anchors"]))
+        self.assertNotIn("认识", rendered)
         self.assertIn("聊过 3432 轮", rendered)
         self.assertIn("其中深夜聊天 1306 轮", rendered)
         self.assertNotIn("今天刚认识", rendered)

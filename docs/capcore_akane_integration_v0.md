@@ -1,5 +1,7 @@
 # capcore Akane integration v0
 
+> 现行实现位置：宿主配置、目录、授权与 Akane 接入已归位 [capabilities 开发地图](../companion_v01/capabilities/README.md)，QQ `/能力` 在 channels/qq/commands/capability_diagnosis.py；旧源码路径仅作历史记录。原通用 CapCore/adapter 仍由独立依赖提供。
+
 Status: M1/M1.2 回接试点
 Date: 2026-06-30
 

@@ -6,6 +6,7 @@ tests build the same SimpleNamespace clients the rest of the suite uses.
 """
 
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import threading
 import unittest
@@ -13,8 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.llm_runtime import LLMRuntime, ModelBundle, ModelExecutionTarget
-from companion_v01.runtime_settings import BotSettingsView
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.contracts import ModelBundle, ModelExecutionTarget
+from companion_v01.model_runtime.cooldown import RouteCooldownCoordinator, RouteScope
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.tools.contracts import ToolExecutionResult
 
 
 def _chat_client(host: str = "chat.example", protocol: str = "openai") -> SimpleNamespace:
@@ -38,15 +42,19 @@ def _runtime(
     chat_protocol: str = "openai",
     chat_supports_images: bool = False,
     chat_max_output_tokens: int = 0,
+    standalone_vision: bool = False,
 ) -> LLMRuntime:
     runtime = LLMRuntime.__new__(LLMRuntime)
     runtime._config_module = __import__("config")
     runtime._bundle_lock = threading.RLock()
+    runtime.route_coordinator = RouteCooldownCoordinator()
+    runtime._route_scope = RouteScope()
     runtime._metrics_lock = threading.RLock()
     runtime._last_error_lock = threading.RLock()
     runtime._last_error = {}
     runtime.settings = BotSettingsView(
         vision_enabled=vision_enabled,
+        standalone_vision=standalone_vision,
         vision_api_key=vision_api_key,
         vision_base_url=vision_base_url,
         vision_model_name=vision_model_name,
@@ -111,7 +119,7 @@ class ModelExecutionTargetResolutionTests(unittest.TestCase):
         # _build_vision_bundle must detect the identical route and reuse the
         # chat bundle instead of opening a duplicate provider handle.
         built: list[dict] = []
-        with patch("companion_v01.llm_runtime.build_llm_client", side_effect=lambda **kw: built.append(kw) or _vision_client()):
+        with patch("companion_v01.model_runtime.runtime.build_llm_client", side_effect=lambda **kw: built.append(kw) or _vision_client()):
             bundle = runtime._build_vision_bundle()
         self.assertIs(bundle, runtime.chat)
         self.assertEqual(built, [])
@@ -126,16 +134,107 @@ class ModelExecutionTargetResolutionTests(unittest.TestCase):
         new_client = _chat_client(host="chat.example", protocol="openai")
         new_client._akane_bundle_role = "chat"
         new_chat = ModelBundle(client=new_client, model="deepseek-v4-flash")
-        with patch("companion_v01.llm_runtime.build_llm_client") as builder:
+        with patch("companion_v01.model_runtime.runtime.build_llm_client") as builder:
             bundle = runtime._build_vision_bundle(chat_bundle=new_chat)
         self.assertIs(bundle, new_chat)
         builder.assert_not_called()
+
+    def test_shared_vision_follows_session_model_for_status_and_image_requests(self) -> None:
+        runtime = _runtime(
+            vision_api_key="chat-key", vision_base_url="https://chat.example/v1",
+            vision_model_name="deepseek-v4-flash", vision_protocol="openai",
+        )
+        runtime.vision = runtime._build_vision_bundle()
+        target = runtime.resolve_turn_execution_target(
+            has_real_images=True, chat_model_override="session-image-model",
+        )
+        self.assertEqual(target.model, "session-image-model")
+        self.assertIs(target.bundle.client, runtime.chat.client)
+        self.assertEqual(runtime.vision_target_status(chat_model_override="session-image-model")["model"], target.model)
+        self.assertEqual(runtime.chat.model, "deepseek-v4-flash")
+
+    def test_session_choice_overrides_independent_vision_without_changing_default(self) -> None:
+        runtime = _runtime()
+        original_chat, original_vision, original_settings = runtime.chat, runtime.vision, runtime.settings
+        target = runtime.resolve_turn_execution_target(
+            has_real_images=True, chat_model_override="session-image-model",
+        )
+        self.assertEqual(target.model, "session-image-model")
+        self.assertIs(target.bundle.client, runtime.chat.client)
+        status = runtime.vision_target_status(chat_model_override="session-image-model")
+        self.assertEqual((status["model"], status["source"]), (target.model, "session_chat"))
+        self.assertIs(runtime.chat, original_chat)
+        self.assertIs(runtime.vision, original_vision)
+        self.assertIs(runtime.settings, original_settings)
+        restored = runtime.resolve_turn_execution_target(has_real_images=True)
+        self.assertIs(restored.bundle, original_vision)
+        self.assertEqual(restored.model, "gemini-2.5-flash")
+
+    def test_session_choice_also_overrides_explicit_independent_vision_with_shared_client(self) -> None:
+        runtime = _runtime(
+            vision_api_key="chat-key", vision_base_url="https://chat.example/v1",
+            vision_model_name="deepseek-v4-flash", vision_protocol="openai", standalone_vision=True,
+        )
+        runtime.vision = runtime._build_vision_bundle()
+        self.assertIs(runtime.vision, runtime.chat)
+        target = runtime.resolve_turn_execution_target(
+            has_real_images=True, chat_model_override="session-image-model",
+        )
+        self.assertEqual(target.model, "session-image-model")
+        self.assertIs(target.bundle.client, runtime.chat.client)
+        self.assertEqual(runtime.vision_target_status()["source"], "standalone_vision")
+
+    def test_explicit_session_choice_is_an_image_target_without_a_default_vision_model(self) -> None:
+        runtime = _runtime(vision_api_key="", vision_base_url="", vision_model_name="")
+        status = runtime.vision_target_status(chat_model_override="selected-model")
+        target = runtime.resolve_turn_execution_target(has_real_images=True, chat_model_override="selected-model")
+        self.assertTrue(status["enabled"])
+        self.assertEqual((status["model"], status["source"]), ("selected-model", "session_chat"))
+        self.assertEqual(target.model, status["model"])
+        self.assertIs(target.bundle.client, runtime.chat.client)
+        self.assertIsNone(runtime.vision)
+        self.assertFalse(runtime.vision_target_status()["enabled"])
+
+    def test_session_choice_does_not_enable_the_vision_master_switch(self) -> None:
+        runtime = _runtime(vision_enabled=False)
+        self.assertIsNone(runtime.vision_bundle(chat_model_override="selected-model"))
+        self.assertEqual(runtime.vision_target_status(chat_model_override="selected-model"),
+            {"enabled": False, "reason": "vision_disabled"})
+        for tool_image_upgrade in (False, True):
+            target = runtime.resolve_turn_execution_target(has_real_images=True,
+                tool_image_upgrade=tool_image_upgrade, chat_model_override="selected-model")
+            self.assertEqual(target["reason"], "vision_disabled")
+
+    def test_interleaved_session_choices_do_not_change_other_text_or_image_targets(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        runtime = _runtime(standalone_vision=True)
+        settings, chat, vision = runtime.settings, runtime.chat, runtime.vision
+        cases = [(False, "session-a"), (True, "session-a"), (True, "session-b"),
+            (True, ""), (False, ""), (False, "session-b")]
+        barrier = threading.Barrier(len(cases))
+
+        def resolve(case):
+            has_images, override = case
+            barrier.wait(timeout=5)
+            targets = [runtime.resolve_turn_execution_target(has_real_images=has_images,
+                chat_model_override=override) for _ in range(10)]
+            expected = override or (vision.model if has_images else chat.model)
+            for target in targets:
+                self.assertEqual(target.model, expected)
+                self.assertIs(target.bundle.client, vision.client if has_images and not override else chat.client)
+
+        with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            list(pool.map(resolve, cases))
+        self.assertIs(runtime.settings, settings)
+        self.assertIs(runtime.chat, chat)
+        self.assertIs(runtime.vision, vision)
 
     def test_build_vision_bundle_uses_independent_endpoint(self) -> None:
         runtime = _runtime()
         built: list[dict] = []
         with patch(
-            "companion_v01.llm_runtime.build_llm_client",
+            "companion_v01.model_runtime.runtime.build_llm_client",
             side_effect=lambda **kw: built.append(kw) or _vision_client("vision.example"),
         ):
             bundle = runtime._build_vision_bundle()
@@ -304,14 +403,14 @@ class EngineOneWayUpgradeTests(unittest.TestCase):
         return engine
 
     @staticmethod
-    def _text_result() -> SimpleNamespace:
-        return SimpleNamespace(followup_context="", tool_type="read_attachment", model_image_inputs=[])
+    def _text_result() -> ToolExecutionResult:
+        return ToolExecutionResult(followup_context="", tool_type="read_attachment", model_image_inputs=[])
 
     @staticmethod
-    def _image_result() -> SimpleNamespace:
-        return SimpleNamespace(
+    def _image_result() -> ToolExecutionResult:
+        return ToolExecutionResult(
             followup_context="已加载图片。",
-            tool_type="load_material",
+            tool_type="load_images",
             model_image_inputs=[
                 {
                     "attachment_id": "a-1",
@@ -343,6 +442,39 @@ class EngineOneWayUpgradeTests(unittest.TestCase):
         self.assertIsInstance(recomputed, ModelExecutionTarget)
         self.assertEqual(recomputed.role, "vision")
         self.assertEqual(recomputed.reason, "tool_image_upgrade")
+
+    def test_tool_image_upgrade_keeps_the_selected_session_model_and_service(self) -> None:
+        engine = self._engine()
+        override = "selected-session-model"
+        current = engine.llm.resolve_turn_execution_target(has_real_images=False, chat_model_override=override)
+        upgraded = engine._recompute_turn_execution_target(current_target=current,
+            tool_results=[self._image_result()], chat_model_override=override)
+        self.assertEqual((upgraded.model, upgraded.role, upgraded.reason),
+            (override, "vision", "tool_image_upgrade"))
+        self.assertIs(upgraded.bundle.client, current.bundle.client)
+        self.assertIsNot(upgraded.bundle.client, engine.llm.vision.client)
+
+    def test_native_image_preparation_uses_the_same_session_selection_as_execution(self) -> None:
+        engine = self._engine()
+        override = "selected-session-model"
+        with patch.object(engine, "_get_attachment_inbox_service") as service, \
+                patch.object(engine, "_runtime_settings_view", return_value=engine.llm.settings):
+            builder = service.return_value.build_native_image_inputs
+            builder.return_value = {"ok": True, "status": "ready", "images": self._image_result().model_image_inputs}
+            prepared = engine.prepare_native_image_inputs(profile_user_id="profile", session_id="session-a",
+                attachment_ids=["a-1"], chat_model_override=override)
+            self.assertTrue(prepared["ok"])
+            target = engine.llm.resolve_turn_execution_target(has_real_images=True, chat_model_override=override)
+            self.assertEqual(prepared["native_vision"]["model"], target.model)
+            self.assertEqual(prepared["native_vision"]["source"], "session_chat")
+            self.assertEqual(builder.call_args.kwargs["session_id"], "session-a")
+            self.assertEqual(builder.call_args.kwargs["attachment_ids"], ["a-1"])
+            builder.reset_mock()
+            engine.llm = _runtime(vision_enabled=False)
+            disabled = engine.prepare_native_image_inputs(profile_user_id="profile", session_id="session-a",
+                attachment_ids=["a-1"], chat_model_override=override)
+            self.assertEqual(disabled["reason"], "vision_disabled")
+            builder.assert_not_called()
 
     def test_vision_target_never_downgrades_on_later_text_results(self) -> None:
         engine = self._engine()
@@ -390,7 +522,7 @@ class EngineOneWayUpgradeTests(unittest.TestCase):
                                     {
                                         "id": "call-1",
                                         "type": "function",
-                                        "function": {"name": "load_material", "arguments": "{}"},
+                                        "function": {"name": "load_images", "arguments": "{}"},
                                     }
                                 ],
                             },
@@ -415,7 +547,7 @@ class EngineOneWayUpgradeTests(unittest.TestCase):
             tool_history_turns=turns,
             items=[
                 (
-                    {"type": "load_material", "_tool_source": "native_anthropic"},
+                    {"type": "load_images", "_tool_source": "native_anthropic"},
                     self._image_result(),
                     "loaded",
                 )
@@ -435,17 +567,17 @@ class EngineOneWayUpgradeTests(unittest.TestCase):
 class EngineUnavailableShortCircuitTests(unittest.TestCase):
     def test_build_final_response_short_circuits_on_unavailable_target(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        result = engine._build_final_response(
-            session_id="s",
-            profile_user_id="u",
-            user_message="看看这张图",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=1,
-            user_images=[{"data_url": "data:image/png;base64,AAAA"}],
-            execution_target={"status": "unavailable", "reason": "multimodal_model_unavailable"},
+        result = engine._generate_model_response(
+            inputs=ContextRequest(
+                session_id="s",
+                profile_user_id="u",
+                user_message="看看这张图",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=1,
+                native_user_images=[{"data_url": "data:image/png;base64,AAAA"}],
+                execution_target={"status": "unavailable", "reason": "multimodal_model_unavailable"},
+            ),
         )
         self.assertEqual(result.get("speech", "").strip(), "我这边暂时没有可用的识图模型，直接看不了这张图。你可以先用文字描述一下，或者等识图模型配置好后再发一次。")
         self.assertIsNotNone(result.get("_multimodal_unavailable"))
@@ -455,17 +587,17 @@ class EngineUnavailableShortCircuitTests(unittest.TestCase):
 
     def test_stream_final_response_short_circuits_on_unavailable_target(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        generator = engine._stream_final_response(
-            session_id="s",
-            profile_user_id="u",
-            user_message="看看这张图",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=1,
-            user_images=[{"data_url": "data:image/png;base64,AAAA"}],
-            execution_target={"status": "unavailable", "reason": "multimodal_model_unavailable"},
+        generator = engine._stream_model_response(
+            inputs=ContextRequest(
+                session_id="s",
+                profile_user_id="u",
+                user_message="看看这张图",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=1,
+                native_user_images=[{"data_url": "data:image/png;base64,AAAA"}],
+                execution_target={"status": "unavailable", "reason": "multimodal_model_unavailable"},
+            ),
         )
         result = None
         try:

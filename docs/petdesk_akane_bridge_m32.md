@@ -1,7 +1,13 @@
 # Petdesk Akane Bridge M32
 
+> 历史协议与实施记录（M32，含M45首屏资源清单补记）：正文保留当时契约、路径、退役选项和验证成绩，不是当前Next聊天或安全规则。因源码导航及仓库入口仍引用本路径，保留原位；当前仍存在的Petdesk兼容适配见[材料与Petdesk地图](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)，Next主线见[桌宠地图](../desktop_pet_next/README.md)。`/pet/*`未因归档自动退役，也未成为唯一主线；`/pet/turn`需按当前路由鉴权，metadata不授予可信身份。下文旧`companion_v01/petdesk_bridge.py`等是当时定位，不是现行入口。
+
 > 其他宿主的适配协议记录。当前 Next 桌宠聊天入口是 `desktop_pet_next/src/pet/chat.js`；
 > 新窗口和交互功能先看 [开发入口](DEVELOPMENT.md)，再按需要参考本协议。
+> 当前后端适配实现见 [桌宠后端地图](../companion_v01/channels/desktop/README.md)：
+> `channels/desktop/petdesk/` 承接请求、资源、展示和音频，`routes/petdesk.py` 保留 HTTP/SSE。
+> 角色共享接入的现行位置见 [角色地图](../companion_v01/characters/README.md)；资源清单和角色包服务直接导入 charpack_core。
+> 下文的源码检查清单与里程碑记录保留当时路径。
 
 Status: implemented in this slice.
 

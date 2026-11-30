@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.akane_local_capability_host import LocalDemucsRuntime, _cover_media, create_app
-from companion_v01.plugin_subprocess import PluginProcessRunner
+from akane_plugin.processes import PluginProcessRunner
 
 
 class LocalMediaCapabilityHostTests(unittest.TestCase):
@@ -106,7 +106,10 @@ class LocalMediaCapabilityHostTests(unittest.TestCase):
                 return runtime.separate(source_path=compressed, output_root=root / "service", model="htdemucs")
 
             stems = asyncio.run(in_route())
-            self.assertEqual(stems["device_used"], "cpu")
+            # The offline package works on this machine's actual device; the CPU
+            # fallback has its own case above (cuda_available=False), so accept
+            # whichever device this host really provides.
+            self.assertIn(stems["device_used"], {"cpu", "cuda"})
             self.assertEqual(audio(stems["vocals"])[0], (2, 44100, 88200))
             self.assertNotEqual(audio(stems["vocals"])[1], audio(stems["instrumental"])[1])
             self.assertEqual(compressed.read_bytes(), before)

@@ -7,11 +7,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from companion_v01.computer_use import contracts
-from companion_v01.capability_contracts import ContractBoundHandler, contract_snapshot
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.tool_handlers.computer_use import ComputerUseToolHandler
-from companion_v01.tool_invocation import NATIVE_OPENAI, TOOL_SOURCE_FIELD
-from companion_v01.tool_orchestration_engine import normalize_tool_invocation, execute_tool_invocation
+from companion_v01.tools.exposure.contracts import ContractBoundHandler, contract_snapshot
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.tools.handlers.computer_use import ComputerUseToolHandler
+from companion_v01.tools.protocol.invocation import NATIVE_OPENAI, TOOL_SOURCE_FIELD
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
 
 FIXTURE = Path(__file__).parent / "fixtures/computer_use_contract_cases.json"
 
@@ -79,7 +80,7 @@ class ComputerUseContractDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("synthetic-secret", result.followup_context)
 
     def test_malformed_provider_arguments_are_not_echoed(self):
-        from companion_v01.tool_invocation import TOOL_PARSE_ERROR_FIELD, TOOL_RAW_ARGUMENTS_FIELD
+        from companion_v01.tools.protocol.invocation import TOOL_PARSE_ERROR_FIELD, TOOL_RAW_ARGUMENTS_FIELD
         _, result, envelope = self.execute({}, **{TOOL_PARSE_ERROR_FIELD: "invalid_json",
             TOOL_RAW_ARGUMENTS_FIELD: '{"text":"synthetic-secret-value"'})
         self.assertEqual(envelope.data["validation"]["error"]["path"], "$")
@@ -125,12 +126,12 @@ class ComputerUseContractDiagnosticsTests(unittest.TestCase):
 
     def test_error_survives_memcore_and_provider_request_serialization(self):
         from companion_v01.engine import AkaneMemoryEngine
-        from companion_v01.llm_runtime import LLMRuntime
-        from companion_v01.memcore_integration.manager import MemcoreManager
-        from companion_v01.tool_invocation import TOOL_INVOCATION_ID_FIELD
+        from companion_v01.model_runtime.runtime import LLMRuntime
+        from companion_v01.memcore_integration.runtime import MemcoreManager
+        from companion_v01.tools.protocol.invocation import TOOL_INVOCATION_ID_FIELD
         from services.llm_client import _build_anthropic_payload
         from services.gemini_native_client import _build_gemini_payload
-        from tests.test_memcore_integration import _FakeLLM, _FakeEmbeddingProvider
+        from tests.support.memcore import _FakeLLM, _FakeEmbeddingProvider
 
         args = dict(action="run_actions", control_session_id="c", device_epoch="e", observation_id="o",
                     screenshot_id="s", actions=[dict(action="click",x=1,y=1),dict(action="type_text",text="synthetic\ntext")])

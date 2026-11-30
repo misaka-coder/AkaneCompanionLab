@@ -15,17 +15,15 @@ from fastapi.testclient import TestClient
 
 from companion_v01.channels.qq.turns.reply_audio import _synthesize_qq_voice_file
 from companion_v01.channels.qq.turns.streaming import _process_qq_turn_streaming
-from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService
-from companion_v01.local_capability_catalog import _build_voice_provider_resolutions
-from companion_v01.local_capability_config import (
-    save_capability_approval_mode,
-    save_provider_config,
-    save_voice_profile_config,
-)
+from charpack_core.character_resources import DesktopPetCharacterResourceService
+from companion_v01.capabilities.catalog.resolutions import _build_voice_provider_resolutions
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+from companion_v01.capabilities.configuration.providers import save_provider_config
+from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
 from companion_v01.routes.petdesk import build_petdesk_router
 from companion_v01.routes.voice import build_voice_router
-from companion_v01.tts_provider_runtime import resolve_character_tts_client
-from companion_v01.tts_provider_selection import EDGE_TTS_PROVIDER_ID, GPT_SOVITS_PROVIDER_ID
+from companion_v01.voice.tts.providers import resolve_character_tts_client
+from companion_v01.voice.tts.selection import EDGE_TTS_PROVIDER_ID, GPT_SOVITS_PROVIDER_ID
 from tests.test_petdesk_bridge import FakeRuntimeMetrics, _sse_payloads
 from tests.test_qq_voice_delivery import FakeQQGateway
 
@@ -155,7 +153,7 @@ class TTSProviderSelectionTests(unittest.TestCase):
                         character_pack_id=pack,
                     )
                 if pack in {"unknown", "gpt"}:
-                    from companion_v01.tts_service import TTSServiceError
+                    from companion_v01.voice.tts.service import TTSServiceError
                     with self.assertRaises(TTSServiceError) as error:
                         self.plugins.run(client.synthesize("hi"))
                     self.assertEqual(error.exception.reason, reason)

@@ -1,4 +1,4 @@
-//! One physical desktop: serialize live requests and bound idle task ownership.
+//! Shared device ownership and stop; only OS-input tools track physical activity.
 use std::{
     ops::{Deref, DerefMut},
     sync::{
@@ -156,6 +156,13 @@ fn acquire_with_mode(
     Ok(LeaseGuard(lease))
 }
 impl Lease {
+    fn tracks_physical_input(&self) -> bool {
+        // Browser RPCs target explicit pages, not the system pointer/keyboard.
+        // Keep ownership, handoff and stop shared with PCUse, but do not turn
+        // unrelated typing/mouse movement into a browser takeover.
+        self.tool != "browser_page"
+    }
+
     fn idle_expired(&self, now: Instant) -> bool {
         self.last_finished
             .is_some_and(|finished| now.saturating_duration_since(finished) >= IDLE_TIMEOUT)
@@ -176,7 +183,7 @@ impl Lease {
         }
         if !self.tool.is_empty() && self.epoch == epoch {
             if self.scope == scope {
-                if self.generation != generation && !read_only {
+                if self.tracks_physical_input() && self.generation != generation && !read_only {
                     return Err("user_takeover");
                 }
                 if self.tool != tool {
@@ -206,7 +213,7 @@ impl Lease {
     pub fn check(&self) -> Result<(), &'static str> {
         if stopped() {
             Err("stopped")
-        } else if self.generation != generation() {
+        } else if self.tracks_physical_input() && self.generation != generation() {
             Err("user_takeover")
         } else {
             Ok(())
@@ -239,6 +246,97 @@ pub(crate) fn expire_idle_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_input_policy_changes_only_browser_activity_checks() {
+        let now = Instant::now();
+        for tool in ["browser_page", "computer_use"] {
+            let mut lease = Lease::default();
+            lease
+                .claim(tool, "one", "epoch", true, false, false, 1, now)
+                .unwrap();
+            let revision = lease.revision;
+            let result = lease.claim(tool, "one", "epoch", false, false, false, 2, now);
+            assert_eq!(
+                result,
+                if tool == "browser_page" {
+                    Ok(())
+                } else {
+                    Err("user_takeover")
+                }
+            );
+            assert_eq!(
+                lease.revision, revision,
+                "input alone must not rewrite page evidence"
+            );
+            assert_eq!(lease.input_generation(), 1);
+            assert_eq!(
+                lease.claim(tool, "one", "epoch", false, false, true, 2, now),
+                Err("stopped_requires_local_resume")
+            );
+            assert_eq!(
+                lease.claim(tool, "two", "epoch", true, false, false, 2, now),
+                Err("desktop_owned_by_other_session")
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn browser_midrequest_activity_does_not_bypass_stop_or_pcuse_handoff() {
+        resume().unwrap();
+        let now = Instant::now();
+        let mut lease = Lease::default();
+        lease
+            .claim(
+                "browser_page",
+                "one",
+                "epoch",
+                true,
+                false,
+                false,
+                generation(),
+                now,
+            )
+            .unwrap();
+        crate::computer_use::simulate_user_activity();
+        assert_eq!(lease.check(), Ok(()));
+        assert_eq!(
+            lease.claim(
+                "computer_use",
+                "one",
+                "epoch",
+                true,
+                false,
+                false,
+                generation(),
+                now
+            ),
+            Err("tool_handoff_required")
+        );
+        stop();
+        assert_eq!(lease.check(), Err("stopped"));
+        resume().unwrap();
+        lease.handoff("computer_use");
+        assert_eq!(
+            lease.check(),
+            Err("user_takeover"),
+            "handoff must not acknowledge PCUse input generation"
+        );
+        assert_eq!(
+            lease.claim(
+                "computer_use",
+                "one",
+                "epoch",
+                false,
+                false,
+                false,
+                generation(),
+                now
+            ),
+            Err("user_takeover")
+        );
+    }
+
     #[test]
     fn ownership_and_handoff() {
         resume().unwrap();

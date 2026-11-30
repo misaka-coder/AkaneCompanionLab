@@ -1,5 +1,7 @@
 # Akane 沉浸式互动场景 V1
 
+> 现行后端逐文件职责、数据流与验证入口见 [scene 开发地图](../../companion_v01/scene/README.md)。本目录保留原型设计和验收记录；共享客户端声明现归 channels/protocol，旧 Web/NPC 入口不作为当前 API 的依赖。
+
 新设计评审入口：[互动剧情与演出设计 V2](interactive_story_v2_design.md)（2026-09-20，评审稿，尚未执行）。
 
 日期：2026-09-19。状态：房间与剧情原型已实现，正在收口体验与验收。

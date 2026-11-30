@@ -10,5 +10,6 @@ pub(crate) async fn open_gomoku_window(app: AppHandle) -> Result<(), String> {
         (396.0, 520.0),
         (360.0, 480.0),
         true,
+        false,
     )
 }

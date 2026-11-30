@@ -1,0 +1,30 @@
+{
+  "source": "Her Desk V10 prototype archived 2026-11-10; original docs/plans/prototypes/her_desk_v1",
+  "archive_location": "work/workspace_archive/her-desk-prototypes-20261110/docs/plans/prototypes/her_desk_v1",
+  "sources": [
+    {
+      "file": "index.html",
+      "sha256": "7308b354c5f13d50f75a8a9bd60c736ba9009567759b419646d6eab980016429",
+      "selected_rules": 18
+    },
+    {
+      "file": "markdown.css",
+      "sha256": "4d5bd8661ce270bdcb99e4a60697cca6ab78fb512fda0949ec635a48ba674824",
+      "selected_rules": 29
+    },
+    {
+      "file": "palettes-v10.css",
+      "sha256": "b2a1e1c78d0a20f8ab6a00e69c848cdfdbff51ecc1efd223f6f5b02f720cb410",
+      "selected_rules": 4
+    },
+    {
+      "file": "thinking-demo.css",
+      "sha256": "7033b484be93b303a6969364ae931e9a883ef591c1edcad354298fdcb850dff3",
+      "selected_rules": 1
+    }
+  ],
+  "baseline_sha256": "f1d219422c3ef70818801e4649cc75653348006d5d3fb6fcb04bbee28883ab90",
+  "scope": "Selected original index diff/paragraph/reset/body typography rules; markdown text/code/table rules; light/dark character and semantic reading tokens; thinking-demo #feed font size. Token declarations are filtered to reading-only names. No production stylesheet used. Preserve declaration values and ordering. Responsive heading rules retain their original max-width:680px media scope.",
+  "maintenance": "Read-only expected baseline. Do not regenerate from production CSS to make a failing test pass. Review any change against the recorded original source; retain provenance hashes. Optional AKANE_V10_REFERENCE_DIR compares original source files directly.",
+  "hash_convention": "Source hashes cover original raw bytes; baseline hash covers UTF-8 with LF newlines (checkout CRLF normalized by test)."
+}

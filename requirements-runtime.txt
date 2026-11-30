@@ -1,13 +1,11 @@
 fastapi
+# Local, offline installation of the bundled default lyric provider wheel.
+setuptools>=77
+wheel>=0.41
 python-multipart
 uvicorn
-chromadb
-# chromadb pulls in `build` transitively. build 1.3+ raises its packaging
-# floor to >=24.0, which clashes with DeepFilterNet's metadata in
-# requirements-ml.txt. Pin to the last 1.2.x line — still inside chromadb's
-# accepted range — so opting into ML extras does not produce a noisy
-# pip dependency conflict warning on every bootstrap.
-build>=1.0.3,<1.3
+# V8 worker for capability_exec.
+mini-racer==0.14.1
 openai
 requests
 PyYAML
@@ -22,7 +20,8 @@ reportlab
 Pillow>=10,<13
 tzdata
 yt-dlp
-syncedlyrics
+# Default lyric plugin dependency supply; host code never imports this library.
+syncedlyrics>=1,<2
 json-repair
 # Managed browser automation. Browser binaries remain an explicit host install:
 # local Windows can use Edge, while headless servers install Chromium separately.

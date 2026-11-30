@@ -4,14 +4,10 @@ import threading
 import unittest
 from contextlib import contextmanager
 
-from companion_v01.capability_registry import (
-    CapabilityModule,
-    CapabilityRegistry,
-    CapabilitySelection,
-    CapabilitySnapshot,
-    ServerLocalOfferIndex,
-)
-from companion_v01.client_protocol import ClientMode
+from companion_v01.tools.exposure.models import CapabilityModule, CapabilitySelection, CapabilitySnapshot
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.offers import ServerLocalOfferIndex
+from companion_v01.channels.protocol import ClientMode
 
 
 class _StatusHandler:
@@ -319,39 +315,62 @@ class ServerLocalOfferConcurrencyTests(unittest.TestCase):
         self.assertTrue(index.is_offered("tool"))
         self.assertEqual(len(handler.calls), 1)
 
-    def test_older_probe_cannot_overwrite_a_newer_result_for_the_same_scope(self) -> None:
-        for old_status, new_status in ((False, True), (True, False)):
-            with self.subTest(old=old_status, new=new_status):
-                handler = _BlockedFirstProbe(old_status, following_status=new_status)
+    def test_same_scope_callers_share_the_inflight_ready_or_unavailable_probe(self) -> None:
+        for status in (True, False):
+            with self.subTest(status=status):
+                handler = _BlockedFirstProbe(status, following_status=not status)
                 index = ServerLocalOfferIndex()
                 index.register("tool", handler)
-                with self.running_probe(index, handler) as results:
-                    self.assertEqual(index.is_offered("tool"), new_status)
-                self.assertEqual(results, [new_status])
-                self.assertEqual(index.is_offered("tool"), new_status)
-                self.assertEqual(len(handler.calls), 2)
+                second_results = []
+                second_done = threading.Event()
 
-    def test_superseded_probe_fails_closed_until_the_newer_probe_finishes(self) -> None:
-        first = _BlockedFirstProbe(True)
-        second = _BlockedFirstProbe(True)
-        pending = [first, second]
-        allocation_lock = threading.Lock()
+                def probe():
+                    try:
+                        second_results.append(index.is_offered("tool"))
+                    finally:
+                        second_done.set()
 
-        class Handler:
-            def capability_status(self, **context):
-                with allocation_lock:
-                    probe = pending.pop(0)
-                return probe.capability_status(**context)
+                with self.running_probe(index, handler) as first_results:
+                    second = threading.Thread(target=probe, daemon=True)
+                    second.start()
+                    try:
+                        self.assertFalse(second_done.wait(0.1), "a pending observation is not an unavailable result")
+                    finally:
+                        handler.release.set()
+                        second.join(3)
+                    self.assertFalse(second.is_alive())
+                self.assertEqual(first_results, [status])
+                self.assertEqual(second_results, [status])
+                self.assertEqual(index.is_offered("tool"), status)
+                self.assertEqual(len(handler.calls), 1)
 
+    def test_replacement_releases_waiters_without_waiting_for_the_old_probe(self) -> None:
+        handler = _BlockedFirstProbe(True)
         index = ServerLocalOfferIndex()
-        index.register("tool", Handler())
-        with self.running_probe(index, first) as first_results:
-            with self.running_probe(index, second) as second_results:
-                first.release.set()
-                self.assertTrue(first.completed.wait(3), "superseded probe did not finish")
-                self.assertEqual(first_results, [False])
-            self.assertEqual(second_results, [True])
-        self.assertTrue(index.is_offered("tool"))
+        index.register("tool", handler)
+        second_results = []
+        second_done = threading.Event()
+
+        def probe():
+            try:
+                second_results.append(index.is_offered("tool"))
+            finally:
+                second_done.set()
+
+        with self.running_probe(index, handler) as first_results:
+            second = threading.Thread(target=probe, daemon=True)
+            second.start()
+            try:
+                self.assertFalse(second_done.wait(0.1))
+                index.register("tool", _StatusHandler(False))
+                self.assertTrue(second_done.wait(3), "replacement must release old-generation waiters")
+                self.assertEqual(second_results, [False])
+                self.assertFalse(index.is_offered("tool"))
+            finally:
+                handler.release.set()
+                second.join(3)
+                self.assertFalse(second.is_alive())
+        self.assertEqual(first_results, [False])
 
     def test_probes_in_other_profiles_sessions_and_modes_do_not_supersede_each_other(self) -> None:
         scope = {"profile_user_id": "alice", "session_id": "session", "client_mode": "desktop_pet"}

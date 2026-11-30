@@ -5,13 +5,13 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from companion_v01.capability_approval import (
+from companion_v01.capabilities.authorization.requests import (
     CapabilityApprovalStore,
     build_approval_request_fingerprint,
 )
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.tool_handlers.execution import ExecRunToolHandler
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.tools.handlers.execution import ExecRunToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 def _context(*, profile_user_id: str = "alice", session_id: str = "s1") -> ToolExecutionContext:
@@ -38,8 +38,8 @@ class _Clock:
 class ApprovalGrantRedemptionTests(unittest.TestCase):
     def _payload(self, **overrides):
         payload = {
-            "capabilityId": "exec_run",
-            "actionId": "exec_run",
+            "capabilityId": "run_command",
+            "actionId": "run_command",
             "risk": "high",
             "approvalMode": "ask_each_time",
             "title": "执行命令需要确认",
@@ -70,8 +70,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
         grant = store.resolve_grant(
             profile_user_id="alice",
             session_id="s1",
-            capability_id="exec_run",
-            action_id="exec_run",
+            capability_id="run_command",
+            action_id="run_command",
             resource="subdir",
             device="local",
             fingerprint=build_approval_request_fingerprint({"command": "echo hi"}),
@@ -86,8 +86,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
         grant = store.resolve_grant(
             profile_user_id="alice",
             session_id="s1",
-            capability_id="exec_run",
-            action_id="exec_run",
+            capability_id="run_command",
+            action_id="run_command",
             resource="subdir",
             device="local",
             fingerprint=build_approval_request_fingerprint({"command": "rm -rf x"}),
@@ -100,8 +100,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
         grant = store.resolve_grant(
             profile_user_id="alice",
             session_id="s2",
-            capability_id="exec_run",
-            action_id="exec_run",
+            capability_id="run_command",
+            action_id="run_command",
             resource="subdir",
             device="local",
             fingerprint=build_approval_request_fingerprint({"command": "echo hi"}),
@@ -123,8 +123,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
         arguments = {
             "profile_user_id": "group-87",
             "session_id": "s1",
-            "capability_id": "exec_run",
-            "action_id": "exec_run",
+            "capability_id": "run_command",
+            "action_id": "run_command",
             "resource": "subdir",
             "device": "local",
             "fingerprint": build_approval_request_fingerprint({"command": "echo hi"}),
@@ -162,8 +162,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
         base = {
             "profile_user_id": "alice",
             "session_id": "s1",
-            "capability_id": "exec_run",
-            "action_id": "exec_run",
+            "capability_id": "run_command",
+            "action_id": "run_command",
             "resource": "subdir",
             "device": "local",
             "fingerprint": build_approval_request_fingerprint({"command": "echo hi"}),
@@ -176,14 +176,14 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
         created = store.create_request(
             profile_user_id="alice",
             session_id="s1",
-            payload={"capabilityId": "exec_run", "actionId": "exec_run", "risk": "high"},
+            payload={"capabilityId": "run_command", "actionId": "run_command", "risk": "high"},
         )
         store.decide_request(profile_user_id="alice", request_id=created["requestId"], payload={"decision": "approved"})
         grant = store.resolve_grant(
             profile_user_id="alice",
             session_id="s1",
-            capability_id="exec_run",
-            action_id="exec_run",
+            capability_id="run_command",
+            action_id="run_command",
             resource="anything",
             device="any",
             fingerprint=build_approval_request_fingerprint({"command": "echo hi"}),
@@ -196,8 +196,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
         arguments = {
             "profile_user_id": "alice",
             "session_id": "s1",
-            "capability_id": "exec_run",
-            "action_id": "exec_run",
+            "capability_id": "run_command",
+            "action_id": "run_command",
             "resource": "subdir",
             "device": "local",
             "fingerprint": build_approval_request_fingerprint({"command": "echo hi"}),
@@ -213,8 +213,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
             store.resolve_grant(
                 profile_user_id="alice",
                 session_id="s1",
-                capability_id="exec_run",
-                action_id="exec_run",
+                capability_id="run_command",
+                action_id="run_command",
                 resource="subdir",
                 device="local",
                 fingerprint=build_approval_request_fingerprint({"command": "echo hi"}),
@@ -225,8 +225,8 @@ class ApprovalGrantRedemptionTests(unittest.TestCase):
             store.resolve_grant(
                 profile_user_id="alice",
                 session_id="s1",
-                capability_id="exec_run",
-                action_id="exec_run",
+                capability_id="run_command",
+                action_id="run_command",
                 resource="subdir",
                 device="local",
                 fingerprint=build_approval_request_fingerprint({"command": "echo hi"}),
@@ -264,7 +264,7 @@ class ExecRedemptionHandlerTests(unittest.TestCase):
         )
         from tests.test_execution_local import _shutdown_executor
         self.addCleanup(_shutdown_executor, self.provider)
-        self.call = {"type": "exec_run", "command": "echo hi", "initial_wait_seconds": 3}
+        self.call = {"type": "run_command", "command": "echo hi", "initial_wait_seconds": 3}
 
     def test_ask_then_approve_then_redempt(self) -> None:
         first = self.handler.execute(call=self.call, context=_context())
@@ -284,7 +284,7 @@ class ExecRedemptionHandlerTests(unittest.TestCase):
         self.assertEqual(second.stream_events[0]["type"], "capability_execution_result")
         self.assertEqual(second.stream_events[0]["status"], "completed")
         self.assertIn("hi", second.followup_context)
-        self.assertIn("[exit code: 0", second.followup_context)
+        self.assertIn('"exit_code":0', second.followup_context)
         third = self.handler.execute(call=self.call, context=_context())
         self.assertEqual(third.stream_events[0]["type"], "capability_approval_required")
 

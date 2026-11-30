@@ -1,4 +1,4 @@
-"""Voice survives the final-reply repair paths on QQ text, streaming and sync.
+"""Voice from <line>/<say> survives final-reply repair on QQ, streaming and sync.
 
 The QQ voice bridge only synthesizes what the shipped protocol put in
 ``utterances``: one reply that keeps the client's own fields delivers text,
@@ -10,6 +10,7 @@ without the TTS plugin install.
 """
 
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import json
 import tempfile
@@ -21,12 +22,17 @@ from unittest.mock import AsyncMock, patch
 
 from companion_v01.channels.qq.delivery.replies import _send_qq_delivery
 from companion_v01.channels.qq.delivery.stream import _filter_unsent_reply_messages
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext, default_capabilities_for_mode
-from companion_v01.engine import FINAL_RESPONSE_EXTERNAL_TEXT_FEEDBACK, AkaneMemoryEngine
-from companion_v01.llm_runtime import ChatJSONResult, ChatTextResult
-from companion_v01.model_runtime.json_stream import _TopLevelJSONStreamTap
-from companion_v01.output_adapters import OutputAdapterRegistry
-from companion_v01.speech_units import VoiceEventReplay, project_speech_units, voice_segments
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext, default_capabilities_for_mode
+from companion_v01.agent.generation.constants import GENERATION_EXTERNAL_TEXT_FEEDBACK
+from companion_v01.engine import AkaneMemoryEngine
+from companion_v01.model_runtime.contracts import ChatJSONResult, ChatJSONStreamResult, ChatTextResult
+from companion_v01.model_runtime.failures import ModelFailure
+from companion_v01.model_runtime.parsing import json_has_external_text
+from companion_v01.replies.client_projection import OutputAdapterRegistry
+from companion_v01.replies.streaming.markup import LineMarkupStream
+from companion_v01.replies.streaming.replay import VoiceEventReplay
+from companion_v01.replies.utterances import voice_segments
+from tests.generation_retry_fixtures import account_scripted_llm
 
 UNITS = [
     {"emotion": "happy", "style": "明るく元気に", "text": "查完了，结论是这样。", "say": "調べ終わりました。結論はこうです。"},
@@ -49,6 +55,8 @@ def _default_context(**overrides) -> dict:
         "system_prompt": "full system prompt",
         "user_prompt": "full projected user prompt",
         "fallback": {"speech": "", "tool_call": None},
+        "assistant_output_format": "character_markup",
+        "voice_output_enabled": True,
         "visual_defaults": {
             "emotion": "normal",
             "outfit": "default",
@@ -59,12 +67,12 @@ def _default_context(**overrides) -> dict:
         },
         "debug_enabled": False,
         "allow_tool_call": True,
-        "native_tools": [{"type": "function", "function": {"name": "exec_run"}}],
+        "native_tools": [{"type": "function", "function": {"name": "run_command"}}],
         "native_tool_choice": "auto",
         "system_extra_blocks": ["large context"],
         "history_turns": [{"role": "user", "content": "large history"}],
         "ephemeral_turns": [],
-        "post_user_turns": [{"role": "tool", "content": "tool result"}],
+        "post_user_turns": [],
         "prompt_audit_sections": [],
         "prompt_scope": "",
     }
@@ -72,8 +80,32 @@ def _default_context(**overrides) -> dict:
     return context
 
 
-def units_json(units, *, emotion="happy") -> str:
-    return json.dumps({"emotion": emotion, "utterances": units, "memory_metadata": {}}, ensure_ascii=False)
+def lines_markup(units) -> str:
+    lines = []
+    for unit in units:
+        attrs = "".join(f' {key}="{unit[key]}"' for key in ("emotion", "style") if unit.get(key))
+        text, say = unit["text"], unit.get("say")
+        lines.append(f'<line{attrs}>{text}' + (f'<say>{say}</say>' if say is not None else "") + '</line>')
+    return "".join(lines)
+
+
+def after_tool_context():
+    """A completed native assistant/tool pair, not a body-level pending call."""
+    return _default_context(post_user_turns=[
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_run_command", "type": "function", "function": {
+                "name": "run_command", "arguments": '{"command":"git status --short"}',
+            },
+        }]},
+        {"role": "tool", "tool_call_id": "call_run_command", "content": "run_command finished"},
+    ])
+
+
+def after_tool_repair_llm():
+    return FakeLLM([
+        {"parsed": {}, "raw_text": '<line emotion="happy"', "fallback_used": True},
+        streamed_reply(UNITS),
+    ])
 
 
 def reply_frame(units=None, *, emotion="happy") -> dict:
@@ -86,17 +118,19 @@ def reply_frame(units=None, *, emotion="happy") -> dict:
 
 
 def streamed_reply(units, *, error="", raw=None):
-    wire = raw if raw is not None else units_json(units)
-    tap = _TopLevelJSONStreamTap()
+    wire = raw if raw is not None else lines_markup(units) + '<meta>{"memory_metadata":{}}</meta>'
+    tap = LineMarkupStream(expect_voice=True)
     events = tap.feed(wire) + tap.finish()
-    parsed = project_speech_units({"emotion": "happy", "utterances": tap._units_stream.snapshot_units()})
-    return {"parsed": parsed, "raw_text": wire, "error": error, "stream_events": events}
+    return {"parsed": tap.to_payload(), "raw_text": wire, "error": error, "stream_events": events,
+            "failure": ModelFailure("connection") if error else None}
 
 
-def recovered_reply():
-    llm = FakeLLM([streamed_reply([UNITS[0]], error="connection reset"), streamed_reply(TAIL_UNITS)])
-    events, frame = run_stream(build_engine(llm))
-    return llm, events, frame
+def merged_reply():
+    """Exercise only canonical merging; a published failed stream cannot resume."""
+    return build_engine(FakeLLM([]))._merge_streamed_reply(
+        reply_frame(TAIL_UNITS), delivered_segments=[UNITS[0]["text"]],
+        delivered_utterances=[UNITS[0]],
+    )
 
 
 class FakeLLM:
@@ -106,6 +140,8 @@ class FakeLLM:
         self.replies = list(replies)
         self.calls: list[dict] = []
         self.text_calls = 0
+        self.stream_calls: list[dict] = []
+        self.nonstream_calls: list[dict] = []
         self.metrics: list[str] = []
 
     @staticmethod
@@ -115,23 +151,31 @@ class FakeLLM:
     def record_metric(self, name: str) -> None:
         self.metrics.append(name)
 
-    def _next(self, kwargs):
+    def _next(self, kwargs, *, stream=False):
+        if len(self.calls) >= len(self.replies):
+            raise AssertionError("unexpected request after scripted replies were consumed")
+        reply = self.replies[len(self.calls)]
         self.calls.append(dict(kwargs))
-        reply = self.replies[min(len(self.calls) - 1, len(self.replies) - 1)]
-        allowed = {field.name for field in fields(ChatJSONResult)}
-        return ChatJSONResult(**{key: value for key, value in reply.items() if key in allowed})
+        (self.stream_calls if stream else self.nonstream_calls).append(dict(kwargs))
+        return reply
+
+    @staticmethod
+    def _result(reply, result_type):
+        allowed = {field.name for field in fields(result_type) if field.init}
+        values = {key: value for key, value in reply.items() if key in allowed}
+        if result_type is ChatJSONStreamResult:
+            values = {"elapsed_ms": 0.0, "error": "", "latest_emotion": "",
+                      "latest_speech": str(reply["parsed"].get("speech") or ""), **values}
+        return result_type(**values)
 
     def call_chat_json_result(self, **kwargs):
-        return self._next(kwargs)
+        return self._result(self._next(kwargs), ChatJSONResult)
 
     def stream_chat_json(self, **kwargs):
-        reply = self.replies[min(len(self.calls), len(self.replies) - 1)]
+        reply = self._next(kwargs, stream=True)
         for event in reply.get("stream_events", ()):
             yield event
-        yield from ()
-        result = self._next(kwargs)
-        # A stream attempt returns the same result object the sync path returns.
-        return result
+        return self._result(reply, ChatJSONStreamResult)
 
     def call_chat_text(self, **_kwargs):
         self.text_calls += 1
@@ -140,9 +184,9 @@ class FakeLLM:
 
 def build_engine(llm, *, context=None, mode=ClientMode.QQ_TEXT) -> AkaneMemoryEngine:
     engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-    engine.llm = llm
+    engine.llm = account_scripted_llm(llm)
     engine.resource_manifest = None
-    engine._prepare_final_response_context = lambda **_kwargs: dict(context or _default_context())
+    engine._prepare_generation_context = lambda **_kwargs: dict(context or _default_context())
     engine._build_memcore_request_observer = lambda **_kwargs: None
     engine._resolve_turn_speaker_identity = lambda *_args, **_kwargs: {"assistant_name": "塞西莉亚"}
     engine._attach_memory_annotation_truth = lambda *_args, **_kwargs: None
@@ -153,13 +197,8 @@ def build_engine(llm, *, context=None, mode=ClientMode.QQ_TEXT) -> AkaneMemoryEn
         capabilities=(*default_capabilities_for_mode(mode), "speech_units_v1"),
     )
     engine._get_persona_card_service = lambda: None
-    engine._get_user_runtime_projection = lambda _profile_user_id: {
-        "extra_bgm_tracks": [],
-        "extra_scene_groups": [],
-        "extra_character_outfits": [],
-    }
     engine._get_output_adapter_registry = lambda: OutputAdapterRegistry()
-    engine._normalize_final_output = AkaneMemoryEngine._normalize_final_output.__get__(
+    engine._normalize_model_output = AkaneMemoryEngine._normalize_model_output.__get__(
         engine, AkaneMemoryEngine
     )
     return engine
@@ -167,35 +206,35 @@ def build_engine(llm, *, context=None, mode=ClientMode.QQ_TEXT) -> AkaneMemoryEn
 
 def run_stream(engine, **overrides):
     return _drain(
-        engine._stream_final_response(
-            session_id="qq_group_shared_87",
-            profile_user_id="qq_group_shared_87",
-            user_message="看看仓库",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=0,
-            **overrides,
+        engine._stream_model_response(
+            inputs=ContextRequest(
+                session_id="qq_group_shared_87",
+                profile_user_id="qq_group_shared_87",
+                user_message="看看仓库",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=0,
+                **overrides,
+            ),
         )
     )
 
 
 def run_nonstream(engine):
-    return engine._build_final_response(
-        session_id="qq_group_shared_87",
-        profile_user_id="qq_group_shared_87",
-        user_message="看看仓库",
-        recent_raw=[],
-        recent_episodic_summaries=[],
-        recent_semantic_summaries=[],
-        confirmed_snippets=[],
-        now_ts=0,
+    return engine._generate_model_response(
+        inputs=ContextRequest(
+            session_id="qq_group_shared_87",
+            profile_user_id="qq_group_shared_87",
+            user_message="看看仓库",
+            recent_raw=[],
+            confirmed_snippets=[],
+            now_ts=0,
+        ),
     )
 
 
-class DamagedJsonClassificationTests(unittest.TestCase):
-    """A damaged document must not be reported as prose around a JSON object."""
+class LegacyJsonClassificationTests(unittest.TestCase):
+    """Fallback still recognizes legacy JSON; it isn't the character wire format."""
 
     def test_unclosed_document_is_not_external_text(self):
         for raw in (
@@ -204,19 +243,18 @@ class DamagedJsonClassificationTests(unittest.TestCase):
             '{"emotion":"normal","speech":"仓库看完了。","tool_call":{"type":"pending"',
         ):
             with self.subTest(raw=raw):
-                self.assertFalse(AkaneMemoryEngine._raw_json_has_external_text(raw))
+                self.assertFalse(json_has_external_text(raw))
 
     def test_plain_object_and_fence_and_real_prose_keep_their_meaning(self):
-        self.assertFalse(AkaneMemoryEngine._raw_json_has_external_text(units_json(UNITS)))
-        self.assertFalse(
-            AkaneMemoryEngine._raw_json_has_external_text("```json\n" + units_json(UNITS) + "\n```")
-        )
+        raw = '{"speech":"正文。","memory_metadata":{}}'
+        self.assertFalse(json_has_external_text(raw))
+        self.assertFalse(json_has_external_text("```json\n" + raw + "\n```"))
 
     def test_large_damaged_object_decodes_only_at_the_root_boundary(self):
-        raw = '{"utterances":[' + ','.join(units_json(UNITS) for _ in range(300))
+        raw = '{"items":[' + ','.join('{"id":1,"metadata":{"tag":"sample"}}' for _ in range(300))
         decoder = json.JSONDecoder.raw_decode
         with patch.object(json.JSONDecoder, "raw_decode", autospec=True, side_effect=decoder) as decode:
-            self.assertFalse(AkaneMemoryEngine._raw_json_has_external_text(raw))
+            self.assertFalse(json_has_external_text(raw))
         self.assertEqual(decode.call_count, 2, "one full parse and one root candidate; no inner-object scans")
 
     def test_tool_examples_and_nested_fields_are_not_pending_calls(self):
@@ -225,38 +263,25 @@ class DamagedJsonClassificationTests(unittest.TestCase):
             '字段示例："tool_call": {"type":"web_search"}。',
             '这里有转义符 \\ 和括号 { [ ] }。',
         ):
-            payload = {"emotion": "happy", "utterances": [{**UNITS[0], "text": example}],
-                       "memory_metadata": {"tool_call": {"example": True}}}
-            wire = json.dumps(payload, ensure_ascii=False)
+            raw = (lines_markup([{**UNITS[0], "text": example}])
+                   + '<meta>{"memory_metadata":{"tool_call":{"example":true}}}</meta>')
             for runner in (run_nonstream, lambda e: run_stream(e)[1]):
                 with self.subTest(example=example, runner=runner):
-                    llm = FakeLLM([{"parsed": payload, "raw_text": wire}])
+                    llm = FakeLLM([streamed_reply([], raw=raw)])
                     frame = runner(build_engine(llm))
                     self.assertEqual(len(llm.calls), 1)
                     self.assertEqual(llm.text_calls, 0)
                     self.assertNotIn("_transient_final_failure", frame)
                     self.assertEqual(frame["utterances"][0]["text"], example)
 
-    def test_truncated_tool_detection_reads_only_root_keys(self):
-        for wire, pending in (
-            ('{"speech":"说明：\\\"tool_call\\\":{示例}","broken":', False),
-            ('{"memory_metadata":{"tool_call":{}},"utterances":[', False),
-            ('{"tool_call":null,"utterances":[', False),
-            ('{"memory_metadata":{"tool_call":null},"tool_call":{', True),
-            ('{"tool_call":{', True),
-            ('{"tool_call":', True),
-            ('{"tool_\\u0063all":{', True),
-            ('```json\n{"tool_call":{', True),
-        ):
-            with self.subTest(wire=wire):
-                self.assertEqual(AkaneMemoryEngine._raw_tool_call_is_pending(wire), pending)
+    def test_document_boundary_recognizes_external_prose(self):
         self.assertTrue(
-            AkaneMemoryEngine._raw_json_has_external_text(
+            json_has_external_text(
                 "验收结论如下。\n" + json.dumps({"emotion": "happy", "speech": "好的"}, ensure_ascii=False)
             )
         )
         self.assertTrue(
-            AkaneMemoryEngine._raw_json_has_external_text(
+            json_has_external_text(
                 json.dumps({"emotion": "happy", "speech": "好的"}, ensure_ascii=False) + "\n另外补一句。"
             )
         )
@@ -265,19 +290,19 @@ class DamagedJsonClassificationTests(unittest.TestCase):
 class RepairKeepsTheClientContractTests(unittest.TestCase):
     """The repair turn must not trade the client's fields away."""
 
-    def test_external_text_retry_asks_for_the_client_fields_not_only_speech(self):
+    def test_legacy_external_text_retry_asks_for_current_markup_and_say(self):
         report = "项目路径：/work/plugin；测试 42/42；端口 8899。"
         llm = FakeLLM([
-            {"parsed": {"speech": "验收通过。"}, "raw_text": report + "\n" + units_json(UNITS)},
-            {"parsed": {"emotion": "happy", "utterances": [dict(unit) for unit in UNITS]},
-             "raw_text": units_json(UNITS)},
+            {"parsed": {"speech": "验收通过。"}, "raw_text": report + '\n{"speech":"验收通过。"}'},
+            streamed_reply(UNITS),
         ])
         frame = run_nonstream(build_engine(llm))
 
         self.assertEqual(len(llm.calls), 2, "one same-context repair turn")
         retry_prompt = llm.calls[1]["user_prompt"]
-        self.assertTrue(retry_prompt.endswith(FINAL_RESPONSE_EXTERNAL_TEXT_FEEDBACK))
-        self.assertIn("沿用当前客户端的字段说明", retry_prompt)
+        self.assertTrue(retry_prompt.endswith(GENERATION_EXTERNAL_TEXT_FEEDBACK))
+        self.assertIn('<line emotion="...">...</line>', retry_prompt)
+        self.assertIn("<say>...</say>", retry_prompt)
         self.assertNotIn("把所有要发给用户的文字都放进 speech", retry_prompt)
 
         self.assertEqual(frame["emotion"], "happy")
@@ -297,111 +322,128 @@ class RepairKeepsTheClientContractTests(unittest.TestCase):
         self.assertEqual(segments[0]["emotion"], "happy")
 
     def test_damaged_units_reply_is_delivered_once_with_its_voice(self):
-        raw = '{"emotion":"happy","utterances":[' + json.dumps(UNITS[0], ensure_ascii=False) + ',{"text":"报告放在工作区里了。","s'
-        llm = FakeLLM([streamed_reply(UNITS, raw=raw)])
+        raw = lines_markup([UNITS[0]]) + '<line>报告放在工作区里了。<sa'
         for label, runner in (("nonstream", run_nonstream), ("stream", lambda e: run_stream(e)[1])):
             with self.subTest(transport=label):
-                llm.calls.clear()
+                llm = FakeLLM([streamed_reply(UNITS, raw=raw)])
                 frame = runner(build_engine(llm))
                 self.assertEqual(len(llm.calls), 1, "no repair turn for a damaged but usable reply")
                 self.assertEqual([unit["say"] for unit in frame["utterances"]], [UNITS[0]["say"], None])
-                self.assertGreaterEqual(len(voice_segments(frame["utterances"])), 1)
+                self.assertEqual(voice_segments(frame["utterances"]), voice_segments([UNITS[0]]))
 
 
 class ToolTailAndPartialDeliveryTests(unittest.TestCase):
     """After tool work and after a partly delivered reply, voice still matches."""
 
     def test_after_tool_tail_reply_keeps_its_speech_units(self):
-        llm = FakeLLM([
-            {"parsed": {"tool_call": None}, "raw_text": '{"speech":"工具都做完了。","tool_call":{"type":"pending"'},
-            {"parsed": {"emotion": "happy", "utterances": [dict(unit) for unit in UNITS]},
-             "raw_text": units_json(UNITS)},
-        ])
-        context = _default_context(
-            post_user_turns=[
-                {"role": "tool", "content": "exec_run finished"},
-                {"role": "user", "content": "工具结果已返回。"},
-            ],
-        )
+        llm = after_tool_repair_llm()
+        context = after_tool_context()
         frame = run_nonstream(build_engine(llm, context=context))
 
         self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(llm.calls[0]["post_user_turns"], context["post_user_turns"])
+        self.assertEqual(llm.calls[1]["post_user_turns"], context["post_user_turns"])
+        self.assertEqual(llm.text_calls, 0)
         self.assertEqual([unit["say"] for unit in frame["utterances"]], [unit["say"] for unit in UNITS])
         self.assertEqual(frame["emotion"], "happy")
         self.assertNotIn("_transient_final_failure", frame)
 
-    def test_partly_delivered_reply_keeps_the_tail_voice_and_does_not_repeat_text(self):
+    def assert_published_partial_stops(self, llm, events, frame):
+        self.assertEqual(len(llm.stream_calls), 1)
+        self.assertEqual(llm.nonstream_calls, [])
+        self.assertEqual(llm.text_calls, 0)
+        self.assertEqual(len(llm.calls), 1, "later scripted replies must remain unconsumed")
+        self.assertEqual(events[-1], {"type": "stream_error", "message": "partial_not_resumable", "partial": {}})
+        self.assertFalse(any(event["type"] in {"speech_reset", "turn_progress"} for event in events))
+        self.assertTrue(frame["_transient_final_failure"])
+        self.assertEqual(frame["_service_failure"]["reason"], "model_response_incomplete")
+        self.assertIsNone(frame["tool_call"])
+
+    def test_published_legacy_partial_stops_without_tail_or_duplicate_text(self):
         llm = FakeLLM([
-            {"parsed": {"speech": "查完了，结论是这样。"}, "raw_text": '{"speech":"查完了，结论是这样。"',
-             "error": "connection reset", "stream_events": [
+            {"parsed": {"speech": "查完了，结论是这样。"}, "raw_text": '查完了，结论是这样。',
+             "error": "connection reset", "failure": ModelFailure("connection"), "stream_events": [
                  {"type": "speech_chunk", "text": "查完了，结论是这样。"},
                  {"type": "speech_segment", "index": 0, "text": "查完了，结论是这样。"},
              ]},
-            {"parsed": {"emotion": "happy", "utterances": [dict(unit) for unit in TAIL_UNITS]},
-             "raw_text": units_json(TAIL_UNITS)},
+            streamed_reply(TAIL_UNITS),
         ])
         events, frame = run_stream(build_engine(llm))
 
-        self.assertEqual(len(llm.calls), 2)
-        self.assertIn("已经提交到本轮交付通道", llm.calls[1]["user_prompt"])
-        self.assertEqual([unit["say"] for unit in frame["utterances"]],
-                         [None, *[unit["say"] for unit in TAIL_UNITS]])
-        self.assertTrue(frame["speech"].startswith("查完了，结论是这样。"))
-        # The already delivered display sentence stays in the canonical body once.
-        self.assertEqual(frame["speech"].count("查完了，结论是这样。"), 1)
+        self.assert_published_partial_stops(llm, events, frame)
+        self.assertNotIn("utterances", frame, "legacy text is not evidence of translated voice")
+        self.assertEqual(frame["speech"], UNITS[0]["text"])
+        self.assertEqual([e["text"] for e in events if e["type"] == "speech_segment"], [UNITS[0]["text"]])
+        self.assertEqual(_filter_unsent_reply_messages([frame["speech"]], [UNITS[0]["text"]]), [])
 
-        reply_messages = list(frame["speech_segments"])
-        unsent = _filter_unsent_reply_messages(reply_messages, ["查完了，结论是这样。"])
-        self.assertNotIn("查完了，结论是这样。", unsent)
-        self.assertTrue(unsent)
-
-    def test_recovery_retains_the_entire_voice_and_freezes_request_prefix(self):
-        llm, events, frame = recovered_reply()
+    def test_unpublished_format_repair_retains_voice_and_freezes_request_prefix(self):
+        llm = FakeLLM([
+            {"parsed": {}, "raw_text": '<line emotion="happy"', "fallback_used": True},
+            streamed_reply(UNITS),
+        ])
+        images = [{"url": "https://example.test/image.png"}]
+        events, frame = run_stream(build_engine(llm), native_user_images=images)
         self.assertEqual(len(llm.calls), 2)
-        self.assertEqual(frame["utterances"], [UNITS[0], {**TAIL_UNITS[0], "emotion": "happy"}])
+        self.assertEqual(len(llm.stream_calls), 2)
+        self.assertEqual(llm.nonstream_calls, [])
+        self.assertEqual(llm.text_calls, 0)
+        self.assertTrue(all(call["markup_output"] and call["expect_voice"] for call in llm.stream_calls))
+        self.assertEqual(frame["utterances"], [UNITS[0], {**UNITS[1], "emotion": "happy"}])
         self.assertEqual("".join(v["text"] for v in voice_segments(frame["utterances"])),
-                         UNITS[0]["say"] + TAIL_UNITS[0]["say"])
+                         "".join(unit["say"] for unit in UNITS))
         self.assertEqual(frame["speech"].count(UNITS[0]["text"]), 1)
-        for key in llm.calls[0].keys() - {"user_prompt", "early_tool_call_validator"}:
+        self.assertEqual(llm.calls[0]["user_images"], images)
+        for key in llm.calls[0].keys() - {"user_prompt"}:
             self.assertEqual(llm.calls[0][key], llm.calls[1][key], key)
         self.assertTrue(llm.calls[1]["user_prompt"].startswith(llm.calls[0]["user_prompt"]))
         self.assertEqual([e["text"] for e in events if e["type"] == "speech_segment"],
-                         [UNITS[0]["text"], TAIL_UNITS[0]["text"]])
+                         [unit["text"] for unit in UNITS])
 
-    def test_retry_that_replays_prefix_does_not_duplicate_voice_or_text(self):
-        llm = FakeLLM([streamed_reply([UNITS[0]], error="connection reset"),
-                       streamed_reply([UNITS[0], *TAIL_UNITS])])
-        _events, frame = run_stream(build_engine(llm))
+    def test_canonical_merge_of_replayed_prefix_does_not_duplicate_voice_or_text(self):
+        # Pure reconciliation helper, not permission to restart a failed stream.
+        engine = build_engine(FakeLLM([]))
+        frame = engine._merge_streamed_reply(
+            reply_frame([UNITS[0], *TAIL_UNITS]), delivered_segments=[UNITS[0]["text"]],
+            delivered_utterances=[UNITS[0]],
+        )
         self.assertEqual([u["text"] for u in frame["utterances"]], [UNITS[0]["text"], TAIL_UNITS[0]["text"]])
         self.assertEqual([u["say"] for u in frame["utterances"]], [UNITS[0]["say"], TAIL_UNITS[0]["say"]])
 
-    def test_multiple_failures_retain_legacy_text_and_each_committed_voice(self):
-        llm = FakeLLM([
-            {"parsed": {"speech": "开头的文字。"}, "raw_text": '{"speech":"开头的文字。"',
-             "error": "connection reset", "stream_events": [{"type": "speech_segment", "text": "开头的文字。"}]},
-            streamed_reply([UNITS[0]], error="connection reset"),
-            streamed_reply(TAIL_UNITS),
-        ])
-        _events, frame = run_stream(build_engine(llm), user_images=[{"url": "https://example.test/image.png"}])
-        self.assertEqual(len(llm.calls), 3)
+    def test_canonical_merge_retains_legacy_text_and_each_committed_voice(self):
+        engine = build_engine(FakeLLM([]))
+        first = engine._merge_streamed_reply(reply_frame([UNITS[0]]), delivered_segments=["开头的文字。"])
+        frame = engine._merge_streamed_reply(reply_frame(TAIL_UNITS),
+            delivered_segments=first["speech_segments"], delivered_utterances=first["utterances"])
         self.assertEqual([u["say"] for u in frame["utterances"]], [None, UNITS[0]["say"], TAIL_UNITS[0]["say"]])
         self.assertEqual(frame["speech"].count("开头的文字。"), 1)
-        self.assertEqual(llm.calls[0]["user_images"], llm.calls[2]["user_images"])
+        self.assertEqual([u["text"] for u in frame["utterances"]],
+                         ["开头的文字。", UNITS[0]["text"], TAIL_UNITS[0]["text"]])
 
-    def test_plain_text_recovery_keeps_available_voice_without_translating_new_text(self):
-        llm = FakeLLM([streamed_reply([UNITS[0]], error="connection reset")])
-        llm.call_chat_text = lambda **_kwargs: ChatTextResult(text="补充说明。", raw_text="补充说明。")
-        _events, frame = run_stream(build_engine(llm))
-        self.assertEqual(len(llm.calls), 3)
+    def test_canonical_merge_keeps_available_voice_without_translating_plain_text(self):
+        engine = build_engine(FakeLLM([]))
+        frame = engine._merge_streamed_reply({"speech": "补充说明。", "emotion": "normal"},
+            delivered_segments=[UNITS[0]["text"]], delivered_utterances=[UNITS[0]])
         self.assertEqual([u["say"] for u in frame["utterances"]], [UNITS[0]["say"], None])
         self.assertEqual(frame["utterances"][-1]["text"], "补充说明。")
 
     def test_interrupted_say_keeps_committed_audio_without_inventing_its_tail(self):
-        raw = '{"utterances":[{"style":"calm","text":"先说这句。","say":"こんにちは。まだ途中'
+        raw = '<line style="calm">先说这句。<say>こんにちは。まだ途中'
         llm = FakeLLM([streamed_reply([], raw=raw, error="connection reset"), streamed_reply(TAIL_UNITS)])
-        _events, frame = run_stream(build_engine(llm))
+        events, frame = run_stream(build_engine(llm))
+        self.assert_published_partial_stops(llm, events, frame)
         self.assertEqual(frame["utterances"][0]["say"], "こんにちは。")
+        self.assertEqual([e["text"] for e in events if e["type"] == "voice_segment"], ["こんにちは。"])
         self.assertNotIn("まだ途中", "".join(v["text"] for v in voice_segments(frame["utterances"])))
+
+    def test_published_units_partial_preserves_voice_without_consuming_replayed_reply(self):
+        llm = FakeLLM([streamed_reply([UNITS[0]], error="connection reset"),
+                       streamed_reply([UNITS[0], *TAIL_UNITS])])
+        events, frame = run_stream(build_engine(llm))
+        self.assert_published_partial_stops(llm, events, frame)
+        self.assertEqual(frame["utterances"], [UNITS[0]])
+        self.assertEqual(frame["speech"], UNITS[0]["text"])
+        self.assertEqual([e["text"] for e in events if e["type"] == "speech_segment"], [UNITS[0]["text"]])
+        self.assertEqual("".join(e["text"] for e in events if e["type"] == "voice_segment"), UNITS[0]["say"])
 
     def test_final_voice_replay_matches_across_attempts_and_preserves_repetition(self):
         replay = VoiceEventReplay()
@@ -492,14 +534,10 @@ class QQDeliveryCorrespondenceTests(unittest.TestCase):
         self.assertEqual(calls[0]["emotion"], "happy")
 
     def test_after_tool_tail_frame_ships_text_voice_and_emotion_once(self):
-        llm = FakeLLM([
-            {"parsed": {"speech": "工具都做完了。"}, "raw_text": '{"speech":"工具都做完了。","tool_call":{"type":"pending"'},
-            {"parsed": {"emotion": "happy", "utterances": [dict(unit) for unit in UNITS]},
-             "raw_text": units_json(UNITS)},
-        ])
-        frame = run_nonstream(build_engine(llm, context=_default_context(post_user_turns=[
-            {"role": "tool", "content": "exec_run finished"},
-        ])))
+        llm = after_tool_repair_llm()
+        frame = run_nonstream(build_engine(llm, context=after_tool_context()))
+        self.assertEqual(len(llm.nonstream_calls), 2)
+        self.assertEqual(llm.text_calls, 0)
         with tempfile.TemporaryDirectory() as directory:
             calls: list[dict] = []
             audio = Path(directory) / "reply.wav"
@@ -518,8 +556,9 @@ class QQDeliveryCorrespondenceTests(unittest.TestCase):
         self.assertEqual([unit["say"] for unit in calls[0]["utterances"]], [unit["say"] for unit in UNITS])
         self.assertEqual(calls[0]["emotion"], frame["emotion"])
 
-    def test_partly_delivered_reply_sends_only_tail_text_but_the_whole_voice(self):
-        _llm, _events, frame = recovered_reply()
+    def test_canonical_merged_frame_sends_only_unsent_text_but_the_whole_voice(self):
+        # Delivery reconciles an existing complete frame; no failed provider is restarted.
+        frame = merged_reply()
         tail_messages = [unit["text"] for unit in TAIL_UNITS]
         with tempfile.TemporaryDirectory() as directory:
             calls: list[dict] = []
@@ -532,7 +571,6 @@ class QQDeliveryCorrespondenceTests(unittest.TestCase):
                         "emotion": kwargs.get("emotion", ""), "tts_profile_user_id": "master"}
 
             gateway = self.Gateway()
-            messages = [unit["text"] for unit in TAIL_UNITS]
             with patch("companion_v01.channels.qq.turns.reply_audio._synthesize_qq_voice_file", side_effect=synthesize):
                 result = _send_qq_delivery(
                     engine=SimpleNamespace(),

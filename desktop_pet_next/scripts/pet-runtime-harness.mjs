@@ -27,7 +27,7 @@ export function mockBackend({ defaultBotId = "test-bot", stream = [], override }
     if (url.pathname === "/api/bots") return json({ bots: [{ botId: defaultBotId, available: true }], defaultBotId });
     if (url.pathname.endsWith("/desktop-pet/health")) return json({ status: "ok", capabilities: [], features: { care: { enabled: false } } });
     if (url.pathname.endsWith("/resource-manifest")) return json({ characters: { outfits: [{ id: "猫娘", emotions: [{ id: "正常", path: "/synthetic.png" }] }] } });
-    if (url.pathname.endsWith("/sessions/ensure")) return json({ session: {} });
+    if (url.pathname.endsWith("/workbench/bootstrap")) return json({ session: {} });
     if (url.pathname.endsWith("/think/stop")) return json({ ok: true });
     if (url.pathname.endsWith("/think")) return new Response(stream.map(event => JSON.stringify(event) + "\n").join(""), { headers: { "Content-Type": "application/x-ndjson" } });
     if (url.pathname.endsWith("/workspace/summary")) return json({ sections: { files: [], outputs: [] } });

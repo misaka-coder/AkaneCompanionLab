@@ -1,4 +1,4 @@
-"""Version continuity belongs to the real invocation scope, not a tool name."""
+"""Current implementations replace idle workers; only actual operations hold use."""
 from __future__ import annotations
 
 import asyncio
@@ -13,43 +13,44 @@ from unittest.mock import AsyncMock, patch
 
 from capcore import InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot, PluginActiveGenerationError
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot, PluginActiveGenerationError
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 from companion_v01.background_tasks import BackgroundTaskRunner
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_generation import PluginGenerationProcess
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.plugins.process.process import PluginGenerationProcess
 from tests.test_host_tool_jobs import _Engine, _context
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_resources import services
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_resources import services
 from tests.test_plugin_active_generation import FakeGeneration
 from tests.test_plugin_capability_revocation import _Process
 from tests.test_turn_mainline_contract import _Harness, _speech_output, _tool_round_output
 
 
 class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_capability_owner_change_does_not_break_frozen_prompt_or_restore_authority(self):
+    async def test_owner_change_revokes_old_binding_but_current_discovery_uses_new_owner(self):
         runtime = ActivePluginGeneration()
         old = _Process("old")
         retained = FakeGeneration(old.plugin_id, "example.revocation.other", "current")
         owner = FakeGeneration("example.new-owner", "example.revocation.check", "moved")
         selection = (PluginSelection(old.plugin_id, True),)
         await runtime.publish(PluginGenerationSnapshot(selection, (old,)))
+        binding = runtime.capture_capability_bindings()["example.revocation.check"]
         try:
-            with runtime.freeze_invocation_scope():
-                await runtime.publish(PluginGenerationSnapshot((*selection, PluginSelection(owner.plugin_id, True)), (retained, owner)))
-                self.assertEqual(runtime.stable_system_prompt_blocks(),
-                    ("prompt:example.revocation:old", "prompt:example.new-owner:moved"))
-                self.assertEqual(runtime.skill_roots(), ())
-                result = await runtime.invoke("example.revocation.check", {}, context=InvocationContext())
-                self.assertEqual(result.reason, "plugin_capability_revoked")
-                old.running = False
-                self.assertEqual(runtime.stable_system_prompt_blocks(), ("prompt:example.new-owner:moved",))
-            await runtime.drain_retired()
+            await runtime.publish(PluginGenerationSnapshot((*selection, PluginSelection(owner.plugin_id, True)), (retained, owner)))
+            self.assertEqual(runtime.stable_system_prompt_blocks(),
+                ("prompt:example.new-owner:moved", "prompt:example.revocation:current"))
+            self.assertEqual(runtime.skill_roots(), ())
+            result = await binding.invoke("example.revocation.check", {}, InvocationContext())
+            self.assertEqual(result.reason, "plugin_capability_revoked")
+            result = await runtime.invoke("example.revocation.check", {}, context=InvocationContext())
+            self.assertEqual(result.content, {"generation": "moved"})
         finally:
             await runtime.stop()
 
@@ -62,20 +63,19 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
         selection = (PluginSelection(old.plugin_id, True),)
         await runtime.publish(PluginGenerationSnapshot(selection, (old,)))
         try:
-            with runtime.freeze_invocation_scope():
-                await runtime.publish(PluginGenerationSnapshot(selection, (new,)))
-                registration = SimpleNamespace(plugin_id=new.plugin_id, generation_id=new.generation_id,
-                    subscription=SimpleNamespace(subscription_id="test"))
-                result = await runtime._invoke_event_registration(registration, None, context=InvocationContext(),
-                    scope_id="", delivery_id="test", origin_context=None)
-                self.assertEqual(result.content, {"generation": "new"})
-                result = await runtime.invoke("example.revocation.check", {}, context=InvocationContext())
-                self.assertEqual(result.content, {"generation": "old"})
+            await runtime.publish(PluginGenerationSnapshot(selection, (new,)))
+            registration = SimpleNamespace(plugin_id=new.plugin_id, generation_id=new.generation_id,
+                subscription=SimpleNamespace(subscription_id="test"))
+            result = await runtime._invoke_event_registration(registration, None, context=InvocationContext(),
+                scope_id="", delivery_id="test", origin_context=None)
+            self.assertEqual(result.content, {"generation": "new"})
+            result = await runtime.invoke("example.revocation.check", {}, context=InvocationContext())
+            self.assertEqual(result.content, {"generation": "new"})
             await runtime.drain_retired()
         finally:
             await runtime.stop()
 
-    async def test_job_keeps_admitted_version_during_store_write_and_releases_duplicate_leases(self):
+    async def test_queued_job_does_not_hold_old_worker_and_uses_current_compatible_implementation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = ActivePluginGeneration()
@@ -107,8 +107,8 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                     pending = asyncio.create_task(asyncio.to_thread(submit))
                     self.assertTrue(await asyncio.to_thread(entered.wait, 2))
                     switched = await runtime.publish(PluginGenerationSnapshot(selection, (new,)))
-                    self.assertEqual(switched["cleanup_status"], "draining")
-                    self.assertEqual(old.stop_count, 0)
+                    self.assertEqual(switched["cleanup_status"], "completed")
+                    self.assertEqual(old.stop_count, 1)
                     release.set()
                     accepted = await pending
                 job_id = accepted.stream_events[0]["job_id"]
@@ -120,8 +120,8 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await asyncio.to_thread(runner.wait_idle, lane="host-jobs", timeout=3))
                 job = store.get(job_id, owner=HostJobOwner("profile-a", "session-a"))
                 self.assertEqual(job.status, "succeeded", job.last_error)
-                self.assertEqual(job.result["capability_result"]["value"], {"generation": "old"})
-                self.assertEqual(new.calls, [])
+                self.assertEqual(job.result["capability_result"]["value"], {"generation": "new"})
+                self.assertEqual(old.calls, [])
                 await asyncio.wait_for(runtime.drain_retired(), 2)
                 self.assertEqual(old.stop_count, 1)
                 self.assertEqual(jobs._admitted_handlers, {})
@@ -133,42 +133,21 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(runner.close)
                 await runtime.stop()
 
-    async def test_multiple_upgrades_and_new_install_keep_existing_workers_until_scope_close(self):
+    async def test_multiple_idle_upgrades_do_not_retain_previous_workers(self):
         runtime = ActivePluginGeneration()
         old, middle, new = (_Process(value) for value in ("old", "middle", "new"))
-        peer = FakeGeneration("example.added", "example.added.read", "added")
         selection = (PluginSelection(old.plugin_id, True),)
         await runtime.publish(PluginGenerationSnapshot(selection, (old,)))
-        first = runtime.freeze_invocation_scope()
-        second = None
+        binding = runtime.capture_capability_bindings()["example.revocation.check"]
         try:
-            await runtime.publish(PluginGenerationSnapshot(selection, (middle,)))
-            second = runtime.freeze_invocation_scope()
-            installed = (*selection, PluginSelection(peer.plugin_id, True))
-            await runtime.publish(PluginGenerationSnapshot(installed, (new, peer)))
-            with self.assertRaisesRegex(PluginActiveGenerationError, "already_retiring"):
-                await runtime.publish(PluginGenerationSnapshot(installed, (old, peer)))
-            for scope, expected in ((first, "old"), (second, "middle")):
-                with scope.activate():
-                    bindings = runtime.capture_capability_bindings()
-                    result = await bindings["example.revocation.check"].invoke("example.revocation.check", {}, InvocationContext())
-                    self.assertEqual(result.content, {"generation": expected})
-                    result = await bindings["example.added.read"].invoke("example.added.read", {}, InvocationContext())
-                    self.assertEqual(result.content, {"generation": "added"})
-                    self.assertIn(f"prompt:example.revocation:{expected}", runtime.stable_system_prompt_blocks())
-            self.assertEqual([item.stop_count for item in (old, middle, new, peer)], [0, 0, 0, 0])
-            first.close()
-            second.close()
-            await asyncio.wait_for(runtime.drain_retired(), 2)
-            self.assertEqual([item.stop_count for item in (old, middle, new, peer)], [1, 1, 0, 0])
-            await runtime.publish(PluginGenerationSnapshot(installed, (new, peer)))
-            self.assertEqual(peer.stop_count, 0)
+            for process in (middle, new):
+                result = await runtime.publish(PluginGenerationSnapshot(selection, (process,)))
+                self.assertEqual(result["cleanup_status"], "completed")
+                value = await binding.invoke("example.revocation.check", {}, InvocationContext())
+                self.assertEqual(value.content, {"generation": process.value})
+            self.assertEqual([item.stop_count for item in (old, middle, new)], [1, 1, 0])
         finally:
-            first.close()
-            if second is not None:
-                second.close()
             await runtime.stop()
-        self.assertEqual([item.stop_count for item in (old, middle, new, peer)], [1, 1, 1, 1])
 
     async def test_stream_close_and_exception_release_context_bound_scope(self):
         for fail in (False, True):
@@ -189,7 +168,7 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     self.assertEqual(await asyncio.to_thread(next, stream), {"type": "scope-open"})
                     switched = await runtime.publish(PluginGenerationSnapshot(selection, (new,)))
-                    self.assertEqual(switched["cleanup_status"], "draining")
+                    self.assertEqual(switched["cleanup_status"], "completed")
                     if fail:
                         with self.assertRaisesRegex(RuntimeError, "test_model_failure"):
                             await asyncio.to_thread(next, stream)
@@ -257,7 +236,7 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
             await runtime.stop()
         self.assertEqual(new.stop_count, 1)
 
-    async def test_real_sdk_background_job_retains_both_workers_after_parent_turn_ends(self):
+    async def test_real_sdk_queued_job_uses_current_workers_and_busy_blocks_an_inflight_update(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = ActivePluginGeneration()
@@ -319,31 +298,38 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                 jobs = HostToolJobRuntime(engine=engine, store=store, background_tasks=runner,
                     conversation_ref_issuer=lambda context: "ref")
                 runtime.bind_capability_revocation_listener(jobs.revoke_capabilities)
-                with bridge.turn_scope():
-                    handler = bridge.build_tool_handlers()[handler.tool_type]
-                    accepted = await asyncio.to_thread(jobs.submit, capability_id=handler.tool_type,
-                        invocation_id="frozen-background", call={"type": handler.tool_type, "arguments": {"directory": str(root)}},
-                        context=_context(), handler=handler)
-                    job_id = accepted.stream_events[0]["job_id"]
-                    new = (await create("caller", "new"), await create("peer", "new"))
-                    switched = await asyncio.wait_for(runtime.publish(PluginGenerationSnapshot(selections, new)), 3)
-                    self.assertEqual(switched["cleanup_status"], "draining")
-                self.assertTrue(all(process.running for process in old))
+                handler = bridge.build_tool_handlers()[handler.tool_type]
+                accepted = await asyncio.to_thread(jobs.submit, capability_id=handler.tool_type,
+                    invocation_id="frozen-background", call={"type": handler.tool_type, "arguments": {"directory": str(root)}},
+                    context=_context(), handler=handler)
+                job_id = accepted.stream_events[0]["job_id"]
+                new = (await create("caller", "new"), await create("peer", "new"))
+                switched = await asyncio.wait_for(runtime.publish(PluginGenerationSnapshot(selections, new)), 3)
+                self.assertEqual(switched["cleanup_status"], "completed")
+                self.assertTrue(all(not process.running for process in old))
                 lane_release.set()
                 async with asyncio.timeout(5):
                     while not (root / "entered").exists():
                         await asyncio.sleep(0.01)
+                attempted = (await create("caller", "third"), await create("peer", "third"))
+                busy = await runtime.publish(PluginGenerationSnapshot(selections, attempted))
+                self.assertEqual(busy["status"], "busy")
+                self.assertFalse(busy["published"])
+                self.assertTrue(all(process.running for process in new))
                 (root / "release").touch()
                 self.assertTrue(await asyncio.to_thread(runner.wait_idle, lane="host-jobs", timeout=5))
                 job = store.get(job_id, owner=HostJobOwner("profile-a", "session-a"))
                 self.assertEqual(job.status, "succeeded", (job.last_error, job.result))
-                self.assertEqual(job.result["capability_result"]["value"], {"caller": "old", "peer": "old"})
+                self.assertEqual(job.result["capability_result"]["value"], {"caller": "new", "peer": "new"})
                 await asyncio.wait_for(runtime.drain_retired(), 3)
                 self.assertTrue(all(not process.running for process in old))
                 self.assertEqual(jobs._admitted_handlers, {})
                 fresh = await runtime.invoke(handler.tool_type, {"directory": str(root)},
                     context=InvocationContext("profile-a", "session-a", "qq_text"))
                 self.assertEqual(fresh.value, {"caller": "new", "peer": "new"}, fresh)
+                retried = await runtime.publish(PluginGenerationSnapshot(selections, attempted))
+                self.assertTrue(retried["ok"])
+                self.assertTrue(all(not process.running for process in new))
             finally:
                 lane_release.set()
                 (root / "release").touch()
@@ -352,7 +338,7 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                 for process in processes:
                     await asyncio.to_thread(process.stop)
 
-    async def test_real_sync_and_stream_turns_keep_versions_across_model_and_tool_rounds(self):
+    async def test_real_sync_and_stream_turns_do_not_pin_workers_between_model_requests(self):
         for stream in (False, True):
             with self.subTest(stream=stream), tempfile.TemporaryDirectory() as directory:
                 old, new = _Process("old"), _Process("new")
@@ -390,7 +376,7 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     self.assertTrue(await asyncio.to_thread(entered.wait, 3))
                     switched = await asyncio.wait_for(runtime.publish(PluginGenerationSnapshot(selections, (new,))), 2)
-                    self.assertEqual(switched["cleanup_status"], "draining")
+                    self.assertEqual(switched["cleanup_status"], "completed")
                     # A concurrent independent turn gets the published version.
                     fresh = _Harness([_tool_round_output("", key, "fresh"), _speech_output("fresh done")])
                     fresh.engine.plugin_capability_source = bridge
@@ -399,7 +385,7 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(observed, [{"generation": "new"}])
                     release.set()
                     await asyncio.wait_for(pending, 3)
-                    self.assertEqual(observed, [{"generation": "new"}, {"generation": "old"}, {"generation": "old"}])
+                    self.assertEqual(observed, [{"generation": "new"}, {"generation": "new"}, {"generation": "new"}])
                     self.assertEqual(len(harness.script.generation_calls), 3)
                     await asyncio.wait_for(runtime.drain_retired(), 2)
                     self.assertEqual(old.stop_count, 1)
@@ -414,17 +400,16 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
         selection = (PluginSelection(old.plugin_id, True),)
         await runtime.publish(PluginGenerationSnapshot(selection, (old,)))
         try:
-            with runtime.freeze_invocation_scope():
-                key = "example.revocation.check"
-                binding = runtime.capture_capability_bindings()[key]
-                await runtime.publish(PluginGenerationSnapshot((), ()))
-                self.assertEqual(old.stop_count, 1)
-                await runtime.publish(PluginGenerationSnapshot(selection, (new,)))
-                rebuilt = runtime.capture_capability_bindings()[key]
-                for caller in (binding, rebuilt):
-                    result = await caller.invoke(key, {}, InvocationContext())
-                    self.assertEqual(result.reason, "plugin_capability_revoked")
-                self.assertEqual(new.calls, [])
+            key = "example.revocation.check"
+            binding = runtime.capture_capability_bindings()[key]
+            await runtime.publish(PluginGenerationSnapshot((), ()))
+            self.assertEqual(old.stop_count, 1)
+            await runtime.publish(PluginGenerationSnapshot(selection, (new,)))
+            rebuilt = runtime.capture_capability_bindings()[key]
+            result = await binding.invoke(key, {}, InvocationContext())
+            self.assertEqual(result.reason, "plugin_capability_revoked")
+            result = await rebuilt.invoke(key, {}, InvocationContext())
+            self.assertEqual(result.content, {"generation": "new"})
         finally:
             await runtime.stop()
 
@@ -436,23 +421,21 @@ class GenerationFreezeTests(unittest.IsolatedAsyncioTestCase):
             await runtime.publish(PluginGenerationSnapshot(selections, (old,)))
             bridge = PluginCapabilityToolBridge(runtime, config_base_dir=Path(directory))
             try:
-                with bridge.turn_scope():
-                    handler = bridge.build_tool_handlers()["example.revocation.check"]
-                    before = await asyncio.to_thread(handler.execute, call={"arguments": {}}, context=_context())
-                    self.assertEqual(before.capability_result.value, {"generation": "old"})
-                    switched = await asyncio.wait_for(runtime.publish(PluginGenerationSnapshot(selections, (new,))), 2)
-                    self.assertTrue(switched["ok"])
-                    self.assertEqual(switched["cleanup_status"], "draining")
-                    self.assertEqual(old.stop_count, 0)
-                    rebuilt = bridge.build_tool_handlers()[handler.tool_type]
-                    after = await asyncio.to_thread(rebuilt.execute, call={"arguments": {}}, context=_context())
-                    self.assertEqual(after.capability_result.value, {"generation": "old"})
-                    self.assertEqual(new.calls, [])
+                handler = bridge.build_tool_handlers()["example.revocation.check"]
+                before = await asyncio.to_thread(handler.execute, call={"arguments": {}}, context=_context())
+                self.assertEqual(before.capability_result.value, {"generation": "old"})
+                switched = await asyncio.wait_for(runtime.publish(PluginGenerationSnapshot(selections, (new,))), 2)
+                self.assertTrue(switched["ok"])
+                self.assertEqual(switched["cleanup_status"], "completed")
+                self.assertEqual(old.stop_count, 1)
+                rebuilt = bridge.build_tool_handlers()[handler.tool_type]
+                after = await asyncio.to_thread(rebuilt.execute, call={"arguments": {}}, context=_context())
+                self.assertEqual(after.capability_result.value, {"generation": "new"})
+                self.assertEqual(len(new.calls), 1)
                 await asyncio.wait_for(runtime.drain_retired(), 2)
                 self.assertEqual(old.stop_count, 1)
-                with bridge.turn_scope():
-                    current = bridge.build_tool_handlers()[handler.tool_type]
-                    result = await asyncio.to_thread(current.execute, call={"arguments": {}}, context=_context())
-                    self.assertEqual(result.capability_result.value, {"generation": "new"})
+                current = bridge.build_tool_handlers()[handler.tool_type]
+                result = await asyncio.to_thread(current.execute, call={"arguments": {}}, context=_context())
+                self.assertEqual(result.capability_result.value, {"generation": "new"})
             finally:
                 await runtime.stop()

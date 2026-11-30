@@ -10,25 +10,57 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from capcore import CapabilityResult
-from companion_v01.bot_runtime_components.completion import _record_host_job_completion
-from companion_v01.client_protocol import ClientMode
+from companion_v01.agent.completions.dispatch import _record_host_job_completion
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.plugin_generation_codec import capability_descriptor_to_wire, capability_descriptor_from_wire
-from companion_v01.turn_coordination import SteeringInput
-from companion_v01.plugin_contribution_policy import _validate_background_semantics
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
-from companion_v01.tool_continuation import can_finish_tool_batch, resolve_followup
-from companion_v01.tool_handlers.core import ToolExecutionResult
-from companion_v01.tool_handlers.qq_onebot import OneBotActionToolHandler
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.plugins.process.codec import capability_descriptor_to_wire, capability_descriptor_from_wire
+from companion_v01.agent.controls.coordinator import SteeringInput
+from companion_v01.plugins.contributions.policy import _validate_background_semantics
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
+from companion_v01.tools.results.continuation import can_finish_tool_batch, resolve_followup
+from companion_v01.tools.contracts import ToolExecutionResult
+from companion_v01.tools.handlers.qq_onebot import OneBotActionToolHandler
+from companion_v01.tools.handlers.agent_messages import AgentMessageToolHandler
+from companion_v01.conversation.agent_messages import AgentMessageScope
+from companion_v01.agent.contracts import AgentSessionScope
 from tests.test_onebot_action_tool import _Port, _tool_context
-from tests.test_plugin_engine_bridge import RecordingAdapter
+from tests.support.plugin_engine import RecordingAdapter
 from tests.test_turn_mainline_contract import _Harness, _speech_output, _tool_round_output
 from tests.test_memcore_retention_anchor_slice import _manager
 
 
 class ToolContinuationTests(unittest.TestCase):
+    def test_agent_handoff_finishes_only_when_explicit_and_successful_in_either_direction(self):
+        from types import SimpleNamespace
+        for child in (False, True):
+            for ok, finish, expected in ((True, True, True), (True, False, False), (False, True, False)):
+                with self.subTest(child=child, ok=ok, finish=finish):
+                    scope = AgentMessageScope(profile_user_id="owner", session_id="qq:group:20001", channel="qq_text")
+                    service = SimpleNamespace(context_scope=lambda _: scope,
+                        send=Mock(return_value={"ok": ok, "status": "accepted" if ok else "failed",
+                                                "reason": "" if ok else "recipient_unavailable"}))
+                    handler = AgentMessageToolHandler(service=service)
+                    context = replace(_tool_context(), invocation_id="send-1", current_user_source_id="input-1",
+                        agent_session=AgentSessionScope("worker", "开发伙伴", "owner", scope.session_id, "cecilia") if child else None)
+                    result = handler.execute(call={"type": "agent_message", "action": "send",
+                        "recipient": "parent_model" if child else "subagent", "agent_id": "" if child else "开发伙伴",
+                        "body": "结果已经核对。", "reply_to": "original-message", "finish_turn": finish}, context=context)
+                    self.assertEqual(can_finish_tool_batch([result]), expected)
+                    request = service.send.call_args.args[0]
+                    self.assertEqual(request.sender, "subagent" if child else "parent_model")
+                    self.assertEqual(request.reply_to, "original-message")
+                    self.assertIn('"status": "accepted"' if ok else '"reason": "recipient_unavailable"', result.followup_context)
+
+    def test_agent_read_or_invalid_finish_flag_cannot_end_the_turn(self):
+        from types import SimpleNamespace
+        handler = AgentMessageToolHandler(service=SimpleNamespace())
+        for action, flag in (("read", True), ("send", "true")):
+            self.assertIsNone(handler.normalize_call({"type": "agent_message", "action": action,
+                "recipient": "parent_model", "body": "结果", "message_id": "msg", "finish_turn": flag}))
+
     def test_onebot_requires_explicit_final_action_and_real_success(self):
         for ok, action, finish, expected in (
             (True, "group_poke", True, True),
@@ -82,6 +114,29 @@ class ToolContinuationTests(unittest.TestCase):
                 self.assertFalse(harness.rec["abort_memcore_input_turn"].calls)
                 self.assertFalse([m for m in harness.store.messages if m["role"] == "assistant"])
 
+    def test_finishing_action_keeps_recorded_preface_and_memcore_failure(self):
+        failure = {"status": "failed", "reason": "input_turn_not_writable", "detail": "probe"}
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                output = _tool_round_output("我戳一下你", "onebot_action", "poke-1")
+                output["_memcore_failure"] = dict(failure)
+                harness = _Harness([output], client_mode=ClientMode.QQ_TEXT)
+                handler = OneBotActionToolHandler(delivery_port=_Port())
+                harness.engine._execute_tool_call = lambda **kw: handler.execute(
+                    call={"action": "group_poke", "params": {}, "finish_turn": True}, context=_tool_context()
+                )
+                if streaming:
+                    result = [e["payload"] for e in harness.run_stream(harness.payload()) if e.get("type") == "final"][0]
+                else:
+                    result = harness.run_sync(harness.payload())
+                self.assertEqual(len(harness.script.generation_calls), 1)
+                self.assertTrue(result["_deliberate_silence"])
+                # The preface was the real visible reply: persisted once and still in the frame.
+                assistant = [m["content"] for m in harness.store.messages if m["role"] == "assistant"]
+                self.assertEqual(assistant, ["我戳一下你"])
+                self.assertIn("我戳一下你", [turn.get("speech") for turn in result["dialogue_turns"]])
+                self.assertEqual(result["_memcore_failure"]["reason"], "input_turn_not_writable")
+
     def test_real_mainline_failure_returns_to_model(self):
         harness = _Harness([_tool_round_output("", "onebot_action", "poke-1"), _speech_output("未成功")])
         handler = OneBotActionToolHandler(delivery_port=_Port({"ok": False, "action": "group_poke"}))
@@ -100,13 +155,18 @@ class ToolContinuationTests(unittest.TestCase):
             pending.append(SteeringInput(source_id="new-input", content="再帮我查一下", timestamp=100, actor_id="user"))
             return ToolExecutionResult("onebot_action", followup=resolve_followup(default="none"))
 
-        def drain(token):
-            steers = list(pending)
-            pending.clear()
+        def drain(token, *, include_steers=True):
+            steers = list(pending) if include_steers else []
+            if include_steers:
+                pending.clear()
             return {"ok": True, "steers": steers, "stop_requested": False}
 
         harness.engine._execute_tool_call = execute
-        harness.engine.turn_coordinator = SimpleNamespace(drain=drain, begin_finalization=drain)
+        harness.engine.turn_coordinator = SimpleNamespace(
+            drain=drain, begin_finalization=drain, mark_tool_activity=lambda token: None,
+            has_pending_controls=lambda token: bool(pending),
+            wait_for_resume=lambda token: None,
+        )
         result = harness.run_sync(harness.payload(_turn_control_id="control"))
         self.assertEqual(result["speech"], "也收到新的要求")
         self.assertEqual(len(harness.script.generation_calls), 2)
@@ -156,7 +216,7 @@ class ToolContinuationTests(unittest.TestCase):
 
     def test_mixed_batch_continues_in_real_mainline(self):
         output = _tool_round_output("", "onebot_action", "poke-1")
-        from companion_v01.tool_invocation import NATIVE_TOOL_CALLS_FIELD
+        from companion_v01.tools.protocol.invocation import NATIVE_TOOL_CALLS_FIELD
 
         output[NATIVE_TOOL_CALLS_FIELD].append({"type": "web_search", "id": "query", "arguments": {}})
         harness = _Harness([output, _speech_output("查到了")])
@@ -184,7 +244,7 @@ class ToolContinuationTests(unittest.TestCase):
                 if policy == "optional":
                     args["finish_turn"] = True
                 call = handler.normalize_call(args)
-                from companion_v01.tool_invocation import TOOL_MODEL_ARGUMENTS_FIELD
+                from companion_v01.tools.protocol.invocation import TOOL_MODEL_ARGUMENTS_FIELD
 
                 native_wire = {**args, TOOL_MODEL_ARGUMENTS_FIELD: {
                     key: value for key, value in args.items() if key != "type"
@@ -237,7 +297,8 @@ class SilentJobMemoryTests(unittest.TestCase):
                 completion_mode="silent",
                 memory_mode="timeline",
             )
-            store.request_cancel(created["job_id"], owner=owner)
+            claim = store.claim(created["job_id"], worker_id="test")
+            store.succeed(created["job_id"], claim_token=claim["claim_token"], result_summary="finished")
             recorder = Mock(side_effect=[{"ok": False, "reason": "busy"}, {"ok": True}])
             engine = SimpleNamespace(record_plugin_timeline_event=recorder)
             runtime = HostToolJobRuntime(
@@ -249,7 +310,7 @@ class SilentJobMemoryTests(unittest.TestCase):
             runtime._publish_terminal(created["job_id"], owner)
             pending = store.pending_completions()[0]
             self.assertEqual(pending.completion_last_error, "busy")
-            self.assertEqual(pending.status, "cancelled")
+            self.assertEqual(pending.status, "succeeded")
             runtime._publish_terminal(created["job_id"], owner)
             runtime._publish_terminal(created["job_id"], owner)
             self.assertEqual(recorder.call_count, 2)

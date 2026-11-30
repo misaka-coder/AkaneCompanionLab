@@ -1,0 +1,44 @@
+/* V10 imports markdown.css (V7 reading styles): .md-code/header/pre/code.
+   Map to CodeBlock and Markdown's safe fence DOM. Shared rules keep the real
+   independent line-number column aligned; no source text or copy data changes. */
+.rich-text .code-block {
+  margin: 16px 0; background: var(--md-code-bg, var(--code-bg, var(--soft)));
+  border: 1px solid var(--line-strong, var(--line)); border-radius: 10px;
+  overflow: hidden; min-width: 0;
+}
+.rich-text .code-toolbar {
+  display: flex; align-items: center; justify-content: flex-end; padding: 6px 12px;
+  border-bottom: 1px solid var(--line); font: 12px var(--mono, Consolas, monospace); color: var(--muted);
+}
+.rich-text .code-copy, .rich-text .math-copy {
+  border: 0; background: transparent; color: var(--muted); padding: 4px 7px;
+  font: 11px var(--font, system-ui); cursor: pointer; border-radius: 5px;
+}
+.rich-text .code-copy:hover, .rich-text .math-copy:hover { background: var(--accent-soft); color: var(--text); }
+.source-code, .rich-text .source-code {
+  display: flex; overflow: auto; min-width: 0; max-width: 100%;
+  background: var(--md-code-bg, var(--code-bg, var(--soft))); color: var(--text); border-radius: 10px;
+}
+.rich-text .code-block .source-code { background: transparent; border-radius: 0; max-height: 300px; }
+.source-code > pre, .rich-text .source-code > pre {
+  margin: 0; padding: 14px 16px; border: 0; border-radius: 0; overflow: visible;
+  white-space: pre; overflow-wrap: normal; font: 12px/1.65 var(--mono, Consolas, monospace);
+  flex: 1; color: inherit; background: transparent;
+}
+.source-code > .code-line-numbers, .rich-text .source-code > .code-line-numbers {
+  flex: none; padding-right: 12px; color: var(--faint, var(--dim));
+  border-right: 1px solid var(--line); user-select: none; text-align: right;
+}
+.source-code code, .rich-text .source-code code { font: inherit; color: inherit; background: none; padding: 0; }
+.resource-content > .source-code { margin: 0; min-height: 100%; border-radius: 0; }
+/* Real explicit-language highlighting is retained; tokens are local to code. */
+.source-code .hljs-keyword, .source-code .hljs-selector-tag, .source-code .hljs-literal { color: var(--syntax-keyword); }
+.source-code .hljs-string, .source-code .hljs-regexp, .source-code .hljs-attr { color: var(--syntax-string); }
+.source-code .hljs-title, .source-code .hljs-built_in, .source-code .hljs-type, .source-code .hljs-selector-class { color: var(--syntax-title); }
+.source-code .hljs-number, .source-code .hljs-symbol, .source-code .hljs-variable, .source-code .hljs-meta { color: var(--syntax-number); }
+.source-code .hljs-comment, .source-code .hljs-quote { color: var(--syntax-comment); font-style: italic; }
+.source-code .hljs-tag, .source-code .hljs-name, .source-code .hljs-attribute { color: var(--syntax-tag); }
+.source-code .hljs-addition { color: inherit; background: var(--add-bg); }
+.source-code .hljs-deletion { color: inherit; background: var(--del-bg, var(--remove-bg)); }
+.source-code .hljs-emphasis { font-style: italic; }
+.source-code .hljs-strong { font-weight: 600; }

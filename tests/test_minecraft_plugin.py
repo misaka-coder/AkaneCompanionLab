@@ -16,9 +16,9 @@ from akane_plugin import PluginInvocationContext
 from akane_minecraft.bridge import MinecraftBridge, EventBatch
 from akane_minecraft.plugin import create_plugin
 from akane_minecraft.transport import GameConnection, MinecraftError, NumenClient, active_task
-from companion_v01.plugin_generation_codec import invocation_context_from_wire, invocation_context_to_wire
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
-from companion_v01.tool_handlers.core import ToolExecutionContext
+from companion_v01.plugins.process.codec import invocation_context_from_wire, invocation_context_to_wire
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 VALUES = dict(endpoint="http://127.0.0.1:8765/mcp", token="test-secret-token", companion="Reimu",

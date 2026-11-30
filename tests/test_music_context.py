@@ -7,21 +7,12 @@ import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from companion_v01 import co_listen_store
-from companion_v01.music_context import (
-    LyricConfidence,
-    ListeningPattern,
-    MusicContext,
-    MusicContextAssembler,
-    MusicControl,
-    MusicSource,
-    TrackIdentity,
-    build_co_listen_memory_prompt,
-    infer_music_source,
-    normalize_artist,
-    normalize_title,
-    strip_artist_suffix,
-)
+from companion_v01.music.listening import repository as co_listen_store
+from companion_v01.music.models import LyricConfidence, ListeningPattern, MusicContext, MusicControl, MusicSource, TrackIdentity
+from companion_v01.music.context import MusicContextAssembler
+from companion_v01.prompts.context.music import build_co_listen_memory_prompt
+from companion_v01.music.activity import infer_music_source
+from companion_v01.music.tracks import normalize_artist, normalize_title, strip_artist_suffix
 
 
 # ---------------------------------------------------------------------------

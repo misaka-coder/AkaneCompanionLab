@@ -4,11 +4,9 @@ from types import SimpleNamespace
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from companion_v01.deployment_security import AdminWriteAuth
-from companion_v01.desktop_conversation_auth import (
-    DESKTOP_CHAT_HEADER, DESKTOP_CHAT_PROTOCOL_PREFIX, DesktopConversationAuth,
-    build_desktop_conversation_auth_router,
-)
+from companion_v01.host.security.deployment import AdminWriteAuth
+from companion_v01.channels.desktop.auth import DESKTOP_CHAT_HEADER, DESKTOP_CHAT_PROTOCOL_PREFIX, DesktopConversationAuth
+from companion_v01.routes.desktop_auth import build_desktop_conversation_auth_router
 
 
 class DesktopConversationAuthTests(unittest.TestCase):

@@ -70,6 +70,9 @@ Evidence (audit snapshot 2026-07-09, updated same day after LD-001 slice):
   `MemoryCompactionService` are **not initialized**. (commits 0adfaf7, ae86fde)
 - Legacy Chroma vector writes are **suppressed** — `_upsert_raw_record` sets
   `index_in_vector=False` instead of writing to `vector_store`. (commit 4ffb91b)
+  Update: the host Chroma implementation and this upsert path are now retired;
+  new chat records set the historical flag at insertion. See the current
+  [embedding service map](../companion_v01/embeddings/README.md).
 - `_load_turn_visible_memory` returns only the current user record in memcore
   mode — no legacy store queries. (commit 44cc7f7)
 - `_schedule_summary_cycle` (legacy compaction scheduling) is a no-op in
@@ -150,7 +153,7 @@ Files:
 - `companion_v01/tool_orchestration_engine.py`
 - `companion_v01/native_tool_schema.py`
 - `tests/test_tool_decision_eval.py`
-- `docs/tool_system_decoupling_v1.md`
+- [工具解耦历史设计](archive/tool_protocol_evolution/tool_system_decoupling_v1.md)
 
 Evidence at audit time:
 
@@ -166,7 +169,7 @@ Evidence at audit time:
   back into Akane tool ids.
 - Tests intentionally run legacy and native decision suites in parallel and
   assert parity.
-- `docs/tool_system_decoupling_v1.md` documented the intended native-first
+- The [historical tool decoupling design](archive/tool_protocol_evolution/tool_system_decoupling_v1.md) documented the intended native-first
   direction, but the default production setting still kept legacy JSON as the
   main path unless enabled by config.
 

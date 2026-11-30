@@ -3,9 +3,16 @@ use windows::{
     Media::Control::{
         GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     },
+    Storage::Streams::DataReader,
 };
 
-use crate::native_system::media::models::{SystemMediaControlResult, SystemMediaSnapshot};
+use crate::native_system::media::cover::{
+    build_system_media_cover_payload, get_cached_cover, lookup_cached_cover_key,
+    store_cached_cover, system_media_cover_failure, MAX_SYSTEM_MEDIA_COVER_BYTES,
+};
+use crate::native_system::media::models::{
+    SystemMediaControlResult, SystemMediaCoverResult, SystemMediaSnapshot,
+};
 use crate::native_system::media::outcomes::{
     system_media_control_early_outcome, system_media_control_from_snapshot,
     system_media_control_post_send_outcome, system_media_control_unavailable,
@@ -181,7 +188,13 @@ pub(crate) fn poll_system_media_control_confirmation(
     before: Option<&SystemMediaSnapshot>,
 ) -> Option<SystemMediaSnapshot> {
     let mut last: Option<SystemMediaSnapshot> = None;
-    for _ in 0..SYSTEM_MEDIA_POLL_ATTEMPTS {
+    for (attempt, delay_ms) in std::iter::once(&0u64)
+        .chain(SYSTEM_MEDIA_POLL_DELAYS_MILLIS.iter())
+        .enumerate()
+    {
+        if attempt > 0 && *delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(*delay_ms));
+        }
         match read_system_media_session(session) {
             Ok(snapshot) => {
                 let confirmed = system_media_target_confirmed(action, before, Some(&snapshot));
@@ -192,9 +205,6 @@ pub(crate) fn poll_system_media_control_confirmation(
             }
             Err(_) => {}
         }
-        std::thread::sleep(std::time::Duration::from_millis(
-            SYSTEM_MEDIA_POLL_DELAY_MILLIS,
-        ));
     }
     last
 }
@@ -278,6 +288,12 @@ pub(crate) fn read_system_media_session(
     );
     let track_key = build_system_media_track_key(&source_app, &title, &artist, &album);
     let has_track = !title.trim().is_empty() || !artist.trim().is_empty();
+    let has_cover = has_track && media.Thumbnail().is_ok();
+    let cover_key = if has_cover {
+        lookup_cached_cover_key(&track_key).unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     Ok(SystemMediaSnapshot {
         ok: has_track,
@@ -297,9 +313,134 @@ pub(crate) fn read_system_media_session(
         media_type,
         timeline_updated_at,
         playback_rate,
+        has_cover,
+        cover_key,
     })
 }
 
-pub(crate) const SYSTEM_MEDIA_POLL_ATTEMPTS: usize = 6;
+#[cfg(windows)]
+pub(crate) fn read_current_system_media_cover_windows(
+    expected_track_key: Option<&str>,
+) -> Result<SystemMediaCoverResult, String> {
+    let expected = expected_track_key
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (session, snapshot) = match select_system_media_session_windows() {
+        Ok(value) => value,
+        Err("no_active_session") => {
+            return Ok(system_media_cover_failure(
+                expected.unwrap_or(""),
+                "empty",
+                "no_active_session",
+                0,
+            ))
+        }
+        Err(reason) => {
+            return Ok(system_media_cover_failure(
+                expected.unwrap_or(""),
+                "unavailable",
+                reason,
+                0,
+            ))
+        }
+    };
+    if !snapshot.ok || snapshot.track_key.is_empty() {
+        return Ok(system_media_cover_failure(
+            expected.unwrap_or(""),
+            "empty",
+            "no_active_track",
+            0,
+        ));
+    }
+    if let Some(expected_key) = expected {
+        if snapshot.track_key != expected_key {
+            return Ok(system_media_cover_failure(
+                &snapshot.track_key,
+                "track_mismatch",
+                "track_changed",
+                0,
+            ));
+        }
+    }
+    if let Some(cached) = get_cached_cover(&snapshot.track_key) {
+        return Ok(cached);
+    }
 
-pub(crate) const SYSTEM_MEDIA_POLL_DELAY_MILLIS: u64 = 150;
+    let media = session
+        .TryGetMediaPropertiesAsync()
+        .map_err(|error| error.to_string())?
+        .get()
+        .map_err(|error| error.to_string())?;
+    let Ok(thumbnail) = media.Thumbnail() else {
+        return Ok(system_media_cover_failure(
+            &snapshot.track_key,
+            "empty",
+            "no_thumbnail",
+            0,
+        ));
+    };
+    let stream = thumbnail
+        .OpenReadAsync()
+        .map_err(|error| error.to_string())?
+        .get()
+        .map_err(|error| error.to_string())?;
+    let reported_size = stream.Size().map_err(|error| error.to_string())?;
+    if reported_size == 0 {
+        return Ok(system_media_cover_failure(
+            &snapshot.track_key,
+            "empty",
+            "empty_cover_stream",
+            0,
+        ));
+    }
+    if reported_size > MAX_SYSTEM_MEDIA_COVER_BYTES as u64 {
+        return Ok(system_media_cover_failure(
+            &snapshot.track_key,
+            "too_large",
+            "cover_exceeds_size_limit",
+            reported_size.min(usize::MAX as u64) as usize,
+        ));
+    }
+
+    let input = stream
+        .GetInputStreamAt(0)
+        .map_err(|error| error.to_string())?;
+    let reader = DataReader::CreateDataReader(&input).map_err(|error| error.to_string())?;
+    let target_len = reported_size as usize;
+    let mut bytes = Vec::with_capacity(target_len);
+    while bytes.len() < target_len {
+        let remaining = (target_len - bytes.len()).min(64 * 1024) as u32;
+        let loaded = reader
+            .LoadAsync(remaining)
+            .map_err(|error| error.to_string())?
+            .get()
+            .map_err(|error| error.to_string())? as usize;
+        if loaded == 0 {
+            break;
+        }
+        if bytes.len() + loaded > MAX_SYSTEM_MEDIA_COVER_BYTES {
+            return Ok(system_media_cover_failure(
+                &snapshot.track_key,
+                "too_large",
+                "cover_exceeds_size_limit",
+                bytes.len() + loaded,
+            ));
+        }
+        let mut chunk = vec![0u8; loaded];
+        reader
+            .ReadBytes(&mut chunk)
+            .map_err(|error| error.to_string())?;
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let result = build_system_media_cover_payload(&snapshot.track_key, &bytes);
+    if result.ok {
+        store_cached_cover(&result);
+    }
+    Ok(result)
+}
+
+// Progressive schedule (~1.69s total) catches fast players in 50ms while
+// waiting long enough for fade-out/fade-in players such as QQ Music to update SMTC.
+pub(crate) const SYSTEM_MEDIA_POLL_DELAYS_MILLIS: &[u64] =
+    &[50, 70, 90, 110, 130, 150, 170, 200, 220, 250, 250];

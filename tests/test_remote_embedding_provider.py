@@ -6,10 +6,10 @@ from unittest.mock import patch
 import config
 from memcore import HTTPEmbeddingProvider
 
-from companion_v01.embedding_provider import BaseEmbeddingProvider
+from companion_v01.embeddings.base import BaseEmbeddingProvider
 from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.memcore_integration.adapters import build_akane_embedding_provider
-from companion_v01.remote_embedding_provider import RemoteEmbeddingProvider
+from companion_v01.embeddings.providers.remote import RemoteEmbeddingProvider
 
 
 def _vector(index: int) -> list[float]:
@@ -178,7 +178,7 @@ class RemoteEmbeddingProviderTests(unittest.TestCase):
             patch.object(config, "EMBEDDING_BASE_URL", "https://api.siliconflow.cn/v1"),
             patch.object(config, "EMBEDDING_DIMENSION", 1024),
             patch.object(config, "EMBEDDING_TIMEOUT_SECONDS", 20.0),
-            patch("companion_v01.engine_services.service_factories.RemoteEmbeddingProvider", StubRemoteProvider),
+            patch("companion_v01.embeddings.assembly.RemoteEmbeddingProvider", StubRemoteProvider),
         ):
             provider = engine._build_embedding_provider()
 

@@ -2,8 +2,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from companion_v01.bot_profile import bot_config_from_instance_context
-from companion_v01.deployment_security import QQChannelRuntimeConfig
+from companion_v01.instances.profiles import bot_config_from_instance_context
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 
 

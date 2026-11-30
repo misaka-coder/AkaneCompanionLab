@@ -1,5 +1,7 @@
 # Akane Lean-Down LD-009 Charpack Private Imports
 
+> 现行角色实现见 [角色开发地图](../companion_v01/characters/README.md)：基础配置、人格卡与宿主声明解释归 characters；通用角色包、资料库与资源清单直接使用 charpack_core。下文保留当时的路径与设计记录，当前可达入口以开发地图为准。
+
 Status: implemented
 Date: 2026-07-09
 

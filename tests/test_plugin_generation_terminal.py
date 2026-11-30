@@ -10,18 +10,19 @@ import unittest
 from types import SimpleNamespace
 
 from capcore import InvocationContext
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_resources import GeneratedFileResourceProvider
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.host_services.resources import GeneratedFileResourceProvider
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_registry import ExecutorBroker
+from companion_v01.execution.broker.service import ExecutorBroker
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.contracts import ToolExecutionContext
 from tests.test_host_tool_jobs import _Engine
-from tests.test_plugin_resources import services, add_attachment
+from tests.support.plugin_resources import services, add_attachment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +37,7 @@ def write_terminal_plugin(root):
         textwrap.dedent("""
         import asyncio
         from capcore import CapabilityDescriptor, CapabilityIOSlot, CapabilityResult, HealthStatus
-        from companion_v01.plugin_api import PluginManifest, ManagedArtifactPayload, ManagedArtifactDraft
+        from akane_plugin import PluginManifest, ManagedArtifactPayload, ManagedArtifactDraft
         class Adapter:
             provider_id = "provider.test.terminal"
             def __init__(self, resources): self.resources = resources

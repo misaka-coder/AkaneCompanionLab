@@ -11,18 +11,16 @@ from capcore import CapabilityIOSlot
 from capcore_adapter_python import PythonCapabilityAdapter, PythonCapabilitySpec
 from channelcore_onebot import build_message_action, normalize_action_response, normalize_inbound_event
 
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.tool_invocation import (
-    NATIVE_OPENAI,
-    TOOL_INVOCATION_ID_FIELD,
-    TOOL_MODEL_NAME_FIELD,
-    TOOL_SOURCE_FIELD,
-)
-from companion_v01.tool_runtime import AdapterCapabilityToolHandler, ToolExecutionContext
+from companion_v01.tools.protocol.invocation import NATIVE_OPENAI
+from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from tests.memcore_historical_projection_fixture import seed_historical_settlement
 
 
 BOT_ID = "10000001"
@@ -101,10 +99,6 @@ class ThreeCoreProductionSliceTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as temp_dir,
             patch("config.DATA_DIR", temp_dir),
-            patch(
-                "config.MEMCORE_OPERATION_PROJECTION_POLICY",
-                "compact_after_terminal",
-            ),
         ):
             handler = AdapterCapabilityToolHandler(
                 capability_id=descriptor.id,
@@ -166,13 +160,14 @@ class ThreeCoreProductionSliceTests(unittest.TestCase):
                     )
 
                 engine._execute_tool_call = execute_tool
-                native_call = {
-                    "type": descriptor.id,
-                    "arguments": {"local_path": LOCAL_PATH},
-                    TOOL_SOURCE_FIELD: NATIVE_OPENAI,
-                    TOOL_INVOCATION_ID_FIELD: "call_three_core_production_1",
-                    TOOL_MODEL_NAME_FIELD: model_name,
-                }
+                # Offline OpenAI response: the actual extraction boundary gives
+                # this wire call its native source and preserves the alias/pair ID.
+                response = {"choices": [{"message": {"tool_calls": [{
+                    "id": "call_three_core_production_1", "type": "function",
+                    "function": {"name": model_name, "arguments": json.dumps({"local_path": LOCAL_PATH})},
+                }]}}]}
+                native_call = LLMRuntime.__new__(LLMRuntime)._extract_native_tool_call(response, native_tools=native_tools)
+                self.assertIsNotNone(native_call)
                 history: list[dict[str, object]] = []
                 excluded_source_ids: list[str] = []
                 results, _events = engine._execute_and_record_tool_batch(
@@ -224,13 +219,19 @@ class ThreeCoreProductionSliceTests(unittest.TestCase):
                     provider_projection={"role": "assistant", "content": "检查完成。"},
                 )
                 self.assertTrue(completed["ok"], completed)
-                settled = manager.build_context_projection(
+                system = manager._get_system(
+                    profile_user_id=f"qq_group_shared_{GROUP_ID}",
+                    session_id=f"qq_group_shared_{GROUP_ID}",
+                    character_pack_id="reimu",
+                )
+                seed_historical_settlement(system, turn_id=turn_id)
+                historical = manager.build_context_projection(
                     provider_profile=NATIVE_OPENAI,
                     profile_user_id=f"qq_group_shared_{GROUP_ID}",
                     session_id=f"qq_group_shared_{GROUP_ID}",
                     character_pack_id="reimu",
                 )
-                tool_payload = next(payload for payload in settled["payloads"] if payload.get("role") == "tool")
+                tool_payload = next(payload for payload in historical["payloads"] if payload.get("role") == "tool")
                 self.assertIn("[compact_reloadable]", tool_payload["content"])
                 observation_source_id = excluded_source_ids[1]
                 self.assertIn(f"source_id: {observation_source_id}", tool_payload["content"])

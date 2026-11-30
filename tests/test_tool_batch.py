@@ -4,17 +4,18 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from companion_v01.tool_batch import execute_tool_batch
-from companion_v01.tool_handlers.core import ToolExecutionResult, ToolMetadata
-from companion_v01.tool_handlers.execution import ExecRunToolHandler
-from companion_v01.tool_invocation import TOOL_INVOCATION_ID_FIELD
+from companion_v01.tools.scheduling.batch import execute_tool_batch
+from companion_v01.tools.contracts import ToolExecutionResult, ToolMetadata
+from companion_v01.tools.handlers.execution import ExecRunToolHandler
+from companion_v01.tools.protocol.invocation import TOOL_INVOCATION_ID_FIELD
 
 
 class ToolBatchTests(unittest.TestCase):
     def handler(self, call):
         if call["type"] == "unknown":
             return None
-        return SimpleNamespace(tool_metadata=lambda: ToolMetadata(operation=call["type"]))
+        return SimpleNamespace(tool_spec=lambda: SimpleNamespace(
+            idempotency="read_only" if call["type"] == "read" else "effectful"))
 
     def test_reads_overlap_inherit_context_and_keep_original_order(self):
         barrier = threading.Barrier(2)
@@ -43,6 +44,16 @@ class ToolBatchTests(unittest.TestCase):
         results = execute_tool_batch(calls, execute=execute, handler_for=self.handler)
         self.assertEqual(order, list(range(6)))
         self.assertEqual(len(results), 6)
+
+    def test_malformed_timing_does_not_drop_executed_results(self):
+        def execute(call):
+            result = ToolExecutionResult(tool_type=call["type"], followup_context=str(call["id"]))
+            result.execution_timing = None
+            return result
+        calls = [{"type": "write", "id": n} for n in range(2)]
+        results = execute_tool_batch(calls, execute=execute, handler_for=self.handler)
+        self.assertEqual([r.followup_context for r in results], ["0", "1"])
+        self.assertTrue(all(r.execution_timing["duration_ms"] >= 0 for r in results))
 
     def test_failure_does_not_discard_other_results_or_expose_error_text(self):
         def execute(call):
@@ -76,7 +87,7 @@ class ToolBatchTests(unittest.TestCase):
 
     def test_diagnostics_failure_preserves_outcome_and_cached_receipt(self):
         receipt = ToolExecutionResult(tool_type="write", followup_context="written")
-        with patch("companion_v01.tool_batch.logger.info", side_effect=OSError("log disk unavailable")):
+        with patch('companion_v01.tools.scheduling.batch.logger.info', side_effect=OSError("log disk unavailable")):
             results = execute_tool_batch([{"type": "write"}], handler_for=self.handler,
                                          execute=lambda call: receipt)
         self.assertEqual(results[0].followup_context, "written")
@@ -102,9 +113,9 @@ class ToolBatchTests(unittest.TestCase):
             return ToolExecutionResult(tool_type=call["type"], followup_context="fact",
                 state_updates={"capability_execution": {"status": "running" if call["type"] == "write" else "cancelled",
                                                        "run_id": "run-a"}})
-        calls = [{"type": kind} for kind in ("write", "exec_status", "exec_cancel", "write")]
+        calls = [{"type": kind} for kind in ("write", "read_task_output", "cancel_task", "write")]
         results = execute_tool_batch(calls, handler_for=self.handler, execute=execute)
-        self.assertEqual(executed, ["write", "exec_status", "exec_cancel", "write"])
+        self.assertEqual(executed, ["write", "read_task_output", "cancel_task", "write"])
         self.assertEqual(len(results), 4)
         self.assertEqual(results[-1].followup_context, "fact")
 
@@ -118,10 +129,10 @@ class ToolBatchTests(unittest.TestCase):
         def execute(call):
             self.assertEqual(scope.get(), "original-turn")
             barrier.wait(timeout=3)
-            return ToolExecutionResult(tool_type="exec_run", followup_context=str(call["id"]))
+            return ToolExecutionResult(tool_type="run_command", followup_context=str(call["id"]))
 
-        with patch("companion_v01.tool_batch.tool_parallel_limit", return_value=10):
-            results = execute_tool_batch([{"type": "exec_run", "id": n} for n in range(10)],
+        with patch('companion_v01.tools.scheduling.batch.tool_parallel_limit', return_value=10):
+            results = execute_tool_batch([{"type": "run_command", "id": n} for n in range(10)],
                 execute=execute, handler_for=lambda call: handler)
         self.assertEqual([result.followup_context for result in results], [str(n) for n in range(10)])
 
@@ -132,12 +143,12 @@ class ToolBatchTests(unittest.TestCase):
         def execute(call):
             barrier.wait(timeout=3)
             if call["id"] == 0:
-                return ToolExecutionResult(tool_type="exec_run", followup_context="run-a",
+                return ToolExecutionResult(tool_type="run_command", followup_context="run-a",
                     state_updates={"capability_execution": {"status": "running", "run_id": "run-a"}})
-            return ToolExecutionResult(tool_type="exec_run", followup_context="complete")
+            return ToolExecutionResult(tool_type="run_command", followup_context="complete")
 
-        with patch("companion_v01.tool_batch.tool_parallel_limit", return_value=2):
-            results = execute_tool_batch([{"type": "exec_run", "id": n} for n in range(2)],
+        with patch('companion_v01.tools.scheduling.batch.tool_parallel_limit', return_value=2):
+            results = execute_tool_batch([{"type": "run_command", "id": n} for n in range(2)],
                 execute=execute, handler_for=lambda call: handler)
         self.assertEqual([result.followup_context for result in results], ["run-a", "complete"])
         self.assertEqual(results[0].state_updates["capability_execution"]["run_id"], "run-a")

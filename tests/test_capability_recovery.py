@@ -6,14 +6,14 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.capability_contracts import contract_failure
-from companion_v01.capability_discovery import CapabilityDiscoveryCatalog
-from companion_v01.capability_exposure import route_invocation
-from companion_v01.capability_exposure_config import save_preferences
-from companion_v01.engine_services.tool_rounds import resolve_capability_selection
-from companion_v01.tool_orchestration_engine import (
-    execute_tool_invocation, normalize_tool_invocation, validate_tool_invocation,
-)
+from companion_v01.tools.exposure.contracts import contract_failure
+from companion_v01.tools.exposure.discovery import CapabilityDiscoveryCatalog
+from companion_v01.tools.exposure.projection import route_invocation
+from companion_v01.tools.exposure.resolution import resolve_capability_selection
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+from companion_v01.tools.protocol.invocation import ToolInvocation, invocation_from_call
+from companion_v01.tools.execution.preparation import validate_tool_invocation
 from tests.test_capability_exposure import CountingTool
 from tests.test_capability_adapter_python_orchestration import build_python_handler, execution_context
 
@@ -41,27 +41,39 @@ class CapabilityRecoveryTests(unittest.TestCase):
         self.tool = CountingTool("demo.alpha")
         self.engine = SimpleNamespace(tool_handlers={self.tool.tool_type: self.tool}, capability_config_base_dir=self.root)
         self.engine._resolve_tool_handlers = lambda capability_selection=None, **_: dict(capability_selection.resolved_handlers)
-        save_preferences(base_dir=self.root, profile_user_id="alice",
-                         payload={"revision": 0, "toolModes": {"demo.alpha": "on_demand"}})
         self.selection = resolve_capability_selection(self.engine, profile_user_id="alice", session_id="s")
 
     def execute(self, call):
         selection = self.selection
         if call["type"] == "capability_invoke":
             call, selection = route_invocation(call, selection)
-        invocation = normalize_tool_invocation(self.engine, call, profile_user_id="alice", session_id="s", capability_selection=selection)
+        # This is an internal business mapping, not a provider wire response.
+        invocation = invocation_from_call(call, source="", capability_selection=selection)
+        invocation = normalize_tool_invocation(self.engine, invocation, profile_user_id="alice", session_id="s", capability_selection=selection)
+        self.assertIsInstance(invocation, ToolInvocation)
+        self.assertEqual(invocation.source, "")
         return execute_tool_invocation(self.engine, invocation=invocation, profile_user_id="alice", session_id="s",
                                        visual_payload={}, now_ts=1)[0]
 
-    def test_mixed_load_preserves_usable_contract_and_can_execute_immediately(self):
-        result = self.execute({"type": "capability_load", "capability_ids": ["removed.tool", "demo.alpha", "demo.alpha"]})
-        payload = json.loads(result.followup_context.split("\n", 1)[1])
-        self.assertEqual(payload["status"], "partial")
-        self.assertEqual(result.stream_events[0]["status"], "partial")
-        self.assertEqual(payload["missing_capability_ids"], ["removed.tool"])
-        self.assertEqual(len(payload["capabilities"]), 1)
+    def test_mixed_load_rejects_atomically_and_valid_dedup_can_execute_immediately(self):
+        rejected = self.execute({"type": "capability_load", "capability_ids": ["removed.tool", "demo.alpha", "demo.alpha"]})
+        rejected_payload = json.loads(rejected.followup_context)
+        self.assertEqual(rejected_payload["status"], "rejected")
+        self.assertEqual(rejected.stream_events[0]["status"], "failed")
+        self.assertEqual(rejected_payload["missing_capability_ids"], ["removed.tool"])
+        self.assertEqual(rejected_payload["accepted_ids"], [])
+        self.assertEqual(rejected.tool_instruction_documents, [])
         self.assertFalse(self.tool.calls)
-        contract = payload["capabilities"][0]
+
+        result = self.execute({"type": "capability_load", "capability_ids": ["demo.alpha", "demo.alpha"]})
+        payload = json.loads(result.followup_context.split("\n", 1)[1])
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(result.stream_events[0]["status"], "succeeded")
+        self.assertEqual(payload["accepted_ids"], ["demo.alpha"])
+        self.assertEqual(len(result.tool_instruction_documents), 1)
+        bundle = result.tool_instruction_documents[0]
+        self.assertEqual(bundle["kind"], "capability_bundle")
+        self.assertEqual([m["id"] for m in bundle["members"]], ["demo.alpha"])
         value = self.execute({"type": "capability_invoke", "capability_id": "demo.alpha",
                               "arguments": {"text": "recovered"}})
         self.assertEqual(value.followup_context, "recovered")
@@ -69,7 +81,7 @@ class CapabilityRecoveryTests(unittest.TestCase):
         self.assertNotIn("demo.alpha", self.selection.schema_tool_names)
 
     def test_unknown_tool_feedback_does_not_advertise_deferred_ids_as_declared(self):
-        invocation = normalize_tool_invocation(self.engine, {"type": "missing.tool"},
+        invocation = normalize_tool_invocation(self.engine, ToolInvocation(name="missing.tool", id="probe-missing"),
                                               capability_selection=self.selection)
         result = validate_tool_invocation(self.engine, invocation)
         self.assertFalse(result.ok)
@@ -77,17 +89,22 @@ class CapabilityRecoveryTests(unittest.TestCase):
         self.assertNotIn("demo.alpha", result.message)
         self.assertIn('"executed":false', result.message)
         self.assertFalse(self.tool.calls)
-        from companion_v01.tool_orchestration_engine import _unknown_tool_recovery_message
+        from companion_v01.tools.execution.preparation import _unknown_tool_recovery_message
         legacy = _unknown_tool_recovery_message("missing.tool", self.selection.resolved_handlers, None)
         self.assertNotIn("demo.alpha", legacy)
         self.assertIn("capability_load", legacy)
 
-    def test_restricted_catalog_cannot_load_hidden_ids_in_partial_batch(self):
+    def test_restricted_catalog_cannot_load_hidden_ids_in_atomic_batch(self):
         catalog = CapabilityDiscoveryCatalog({"demo.alpha": self.tool, "hidden.tool": CountingTool("hidden.tool")},
                                              profile_user_id="alice", session_id="s").restricted({"demo.alpha"})
-        payload = catalog.current().load(["hidden.tool", "demo.alpha"])
-        self.assertEqual([c["capability_id"] for c in payload["capabilities"]], ["demo.alpha"])
-        self.assertEqual(payload["missing_capability_ids"], ["hidden.tool"])
+        rejected = catalog.current().load(["hidden.tool", "demo.alpha"])
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(rejected["documents"], [])
+        self.assertEqual(rejected["accepted_ids"], [])
+        self.assertEqual(rejected["missing_capability_ids"], ["hidden.tool"])
+        allowed = catalog.current().load(["demo.alpha"])
+        self.assertEqual(allowed["status"], "ok")
+        self.assertEqual([m["id"] for m in allowed["documents"][0]["members"]], ["demo.alpha"])
 
     def test_search_miss_and_stale_cursor_supply_recovery_without_changing_search(self):
         catalog = CapabilityDiscoveryCatalog({"demo.alpha": self.tool, "demo.beta": CountingTool("demo.beta")},
@@ -130,7 +147,8 @@ class CapabilityRecoveryTests(unittest.TestCase):
         original = RetainableTool("demo.alpha")
         self.engine.tool_handlers["demo.alpha"] = original
         current = resolve_capability_selection(self.engine, profile_user_id="alice", session_id="s")
-        contract = current.capability_catalog.load(["demo.alpha"])["capabilities"][0]
+        bundle = current.capability_catalog.load(["demo.alpha"])["documents"][0]
+        self.assertEqual(bundle["members"][0]["id"], "demo.alpha")
         _, routed = route_invocation({"type": "capability_invoke", "capability_id": "demo.alpha",
             "arguments": {"text": "old"}}, current)
         binding = routed.resolved_handlers["demo.alpha"]
@@ -156,7 +174,8 @@ class CapabilityRecoveryTests(unittest.TestCase):
         original = RetainableTool("demo.alpha")
         self.engine.tool_handlers["demo.alpha"] = original
         current = resolve_capability_selection(self.engine, profile_user_id="alice", session_id="s")
-        contract = current.capability_catalog.load(["demo.alpha"])["capabilities"][0]
+        bundle = current.capability_catalog.load(["demo.alpha"])["documents"][0]
+        self.assertEqual(bundle["members"][0]["id"], "demo.alpha")
         _, routed = route_invocation({"type": "capability_invoke", "capability_id": "demo.alpha",
             "arguments": {"text": "old"}}, current)
         retained = routed.resolved_handlers["demo.alpha"].retain_invocation()

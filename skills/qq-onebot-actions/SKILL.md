@@ -1,6 +1,9 @@
 ---
 name: qq-onebot-actions
 description: 规划复杂 QQ OneBot 工作流：读取历史、构造或转发多条消息、跨群投递、戳一戳、表情回应、点赞与撤回。简单动作直接使用 onebot_action，不需要加载本 Skill；涉及多来源、多目标或消息 node 结构时再加载。
+metadata:
+  required_tools:
+    - onebot_action
 ---
 
 # QQ OneBot 复杂工作流
@@ -20,7 +23,7 @@ description: 规划复杂 QQ OneBot 工作流：读取历史、构造或转发�
 3. 调用实际动作，如 `send_group_forward_msg`、`send_group_msg`、`group_poke`、`delete_msg`。
 4. 只有该动作返回 `ok=true`，才可以说“已发送/已完成”。
 
-失败或超时必须保留工具给出的 `status/reason/code`，不得根据查询成功或自己的计划猜测成功。互不依赖的动作可以在同一模型响应中并行调用；有数据依赖的动作按结果顺序执行。
+失败或超时保留 `status/reason/code`。参数已知、互不依赖且无顺序或资源冲突的动作应同轮提交，包括多次 `onebot_action`；依赖前一步结果的动作顺序执行。
 
 ## 合并转发
 

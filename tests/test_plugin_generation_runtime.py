@@ -7,10 +7,10 @@ from typing import Any, Mapping
 
 from capcore import CapabilityDescriptor, CapabilityResult, InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import PluginGenerationSnapshot
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateError
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateError
+from companion_v01.plugins.runtime import PluginGenerationRuntime
 
 
 PLUGIN_ID = "akane.test.generation-runtime"
@@ -46,6 +46,12 @@ class _Process:
         self.registered_hook_types = ()
         self.registered_background_service_ids = ()
         self.registered_qq_commands = ()
+
+    def reserve_update(self):
+        return True
+
+    def release_update(self):
+        pass
 
     def public_status_snapshot(self) -> dict[str, Any]:
         return {

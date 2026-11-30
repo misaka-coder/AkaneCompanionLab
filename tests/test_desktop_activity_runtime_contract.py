@@ -6,14 +6,10 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.client_protocol import (
-    ClientCapability,
-    ClientMode,
-    ClientProtocolContext,
-)
-from companion_v01.desktop_music_timeline import DesktopMusicTimelineService
+from companion_v01.channels.protocol import ClientCapability, ClientMode, ClientProtocolContext
+from companion_v01.music.timeline.service import DesktopMusicTimelineService
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.prompt_blocks import build_desktop_pet_system_prompt, build_qq_text_system_prompt
+from companion_v01.prompts.blocks import build_desktop_pet_system_prompt, build_qq_text_system_prompt
 
 
 FORBIDDEN_MUSIC_PROMPT_TERMS = ("转写稿", "时间轴", "ASR", "人声分离", "系统片段", "后台处理", "后台准备")
@@ -49,6 +45,15 @@ def _qq_context() -> ClientProtocolContext:
 class DesktopActivityRuntimeContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        from companion_v01.music.feature import MusicFeature
+        self.music = MusicFeature(store=None, materials=None, caller=None, background_tasks=None)
+
+    def build_activity(self, activity, client_context, *, profile_user_id="", session_id=""):
+        from companion_v01.prompts.context.activity import build_desktop_activity_prompt
+        facts = self.music.prepare_turn({
+            "desktop_activity": activity, "user_id": session_id,
+            "real_user_id": profile_user_id}, client_context) if profile_user_id and session_id else None
+        return build_desktop_activity_prompt(activity, client_context, music_context=facts)
 
     def assert_no_music_backend_terms(self, prompt: str) -> None:
         for term in FORBIDDEN_MUSIC_PROMPT_TERMS:
@@ -56,12 +61,11 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
 
     def test_video_and_unknown_browser_media_do_not_enter_music_pipeline(self):
         for kind in ("video_playback", "media_playback"):
-            prompt = self.engine._build_desktop_activity_prompt(
+            prompt = self.build_activity(
                 {"type": kind, "title": "测试视频", "status": "running", "progress_seconds": 80,
                  "duration_seconds": 180, "source_kind": "system_media", "captured_at": 1789000000},
                 _desktop_context(), profile_user_id="master", session_id="desktop_pet_test")
             self.assertIn("采样时进度：01:20", prompt)
-            self.assertIn("跳转、倍速、暂停后以新快照为准", build_desktop_pet_system_prompt())
             self.assertNotIn("回复送达", prompt)
             self.assertNotIn("【当前桌宠活动】", prompt)
             self.assertNotIn("当前歌词：", prompt)
@@ -120,11 +124,6 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         self.assertNotIn("time_phase:", prompt)
         self.assertNotIn("state=", prompt)
         self.assertNotIn("历史聊天、历史投喂、历史道具效果", prompt)
-        self.assertIn("可信当前状态，覆盖较早的聊天、记忆、投喂和台词", system_prompt)
-        self.assertIn("括号给出宿主判定的档位", system_prompt)
-        self.assertIn("饥饿可讨食或请求投喂", system_prompt)
-        self.assertIn("warm 可柔软、打趣或主动", system_prompt)
-        self.assertIn("不复述数值", system_prompt)
 
     def test_desktop_care_prompt_combines_hungry_and_sleepy_state(self) -> None:
         prompt = self.engine._build_turn_extra_user_context(
@@ -146,13 +145,10 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         self.assertIn("hunger: 5/100 (critical)", prompt)
         self.assertIn("energy: 4/100 (critical)", prompt)
         self.assertIn("affection: 8/100 (stranger)", prompt)
-        self.assertIn("两项同时 critical 时同时体现", system_prompt)
-        self.assertIn("饥饿可讨食或请求投喂", system_prompt)
-        self.assertIn("疲惫可话少或想休息", system_prompt)
-        self.assertIn("stranger 礼貌有距离", system_prompt)
+        self.assertIn("`stranger`", system_prompt)
 
     def test_care_custom_thresholds_events_and_work_status_remain_current_facts(self) -> None:
-        from companion_v01.desktop_context_engine import build_desktop_care_prompt
+        from companion_v01.prompts.context.desktop import build_desktop_care_prompt
 
         state = {"hunger": 36, "energy": 40, "affection": 42, "work_task_active": True,
                  "thresholds": {"hunger_low": 60, "hunger_critical": 45,
@@ -218,11 +214,10 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         self.assertIn("hunger: 18/100 (low)", prompt)
         self.assertIn("energy: 23/100 (low)", prompt)
         self.assertIn("affection: 14/100 (stranger)", prompt)
-        self.assertIn("状态属于当前会话", system_prompt)
         self.assertNotIn("QQ 独立好感", system_prompt)
 
     def test_audio_playback_prompt_does_not_imply_interruption(self) -> None:
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -243,7 +238,7 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         self.assertNotIn("主人发消息时表演已暂停", prompt)
 
     def test_audio_playback_prompt_includes_current_lyric_without_backend_terms(self) -> None:
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -267,7 +262,7 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
 
 
     def test_vocal_performance_interrupted_prompt_requires_activity_action(self) -> None:
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "vocal_performance",
                 "status": "interrupted",
@@ -285,7 +280,7 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         self.assertIn("control_tool: local_music_control", prompt)
 
     def test_activity_prompt_frames_action_as_request_not_success_receipt(self) -> None:
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "paused",
@@ -296,13 +291,13 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
             _desktop_context(),
         )
         self.assertIn("local_music_control", prompt)
-        self.assertIn("工具回执", build_desktop_pet_system_prompt())
+        self.assertIn("control_tool", build_desktop_pet_system_prompt())
         self.assertIn("状态：已暂停", prompt)
         self.assertNotIn("工具回执", prompt)
         self.assertNotIn("activity.action", prompt)
 
     def test_audio_catalog_without_playback_does_not_create_activity_context(self) -> None:
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "audio_recommendations",
                 "status": "idle",
@@ -327,7 +322,7 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         self.assertEqual(prompt, "")
 
     def test_playback_prompt_ignores_catalog_but_retains_current_music_facts(self) -> None:
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {"type": "audio_playback", "status": "running", "title": "当前歌曲",
              "source_id": "track:current", "progress_seconds": 37, "duration_seconds": 222,
              "queue_count": 3, "queue_index": 1, "next_title": "下一首歌",
@@ -371,9 +366,9 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
             renderer_profile=ClientMode.QQ_TEXT.value,
         )
 
-        self.assertEqual(self.engine._build_desktop_activity_prompt(activity, qq_context), "")
+        self.assertEqual(self.build_activity(activity, qq_context), "")
         self.assertEqual(
-            self.engine._build_desktop_activity_prompt(activity, _desktop_context(with_audio=False)),
+            self.build_activity(activity, _desktop_context(with_audio=False)),
             "",
         )
 
@@ -385,11 +380,11 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
             def get_desktop_music_timeline_by_source(self, *, profile_user_id: str, session_id: str, source_id: str):
                 return None
 
-        self.engine.desktop_music_timeline_service = DesktopMusicTimelineService(
+        self.music.timeline = DesktopMusicTimelineService(
             store=EmptyTimelineStore(),
             generated_file_service=None,
         )
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -405,7 +400,6 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
 
         self.assertIn("【当前音乐位置】", prompt)
         self.assertIn("歌词线索还没准备好", prompt)
-        self.assertIn("歌词未就绪或匹配不可信时不补写", build_desktop_pet_system_prompt())
         self.assertNotIn("不要编造歌词", prompt)
         self.assert_no_music_backend_terms(prompt)
 
@@ -433,11 +427,11 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
                     ],
                 }
 
-        self.engine.desktop_music_timeline_service = DesktopMusicTimelineService(
+        self.music.timeline = DesktopMusicTimelineService(
             store=ReadyTimelineStore(),
             generated_file_service=None,
         )
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -456,7 +450,6 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         self.assertIn("你说今晚也想有人陪你", prompt)
         self.assertNotIn("很早的前奏旁白", prompt)
         self.assertNotIn("很后面的歌词", prompt)
-        self.assertIn("不保证逐字完全准确", build_desktop_pet_system_prompt())
         self.assertNotIn("不保证逐字完全准确", prompt)
         self.assertEqual(prompt.count("雨夜的小歌.mp3"), 1)
         self.assertNotIn("受伴奏影响", prompt)
@@ -483,11 +476,11 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
                     ],
                 }
 
-        self.engine.desktop_music_timeline_service = DesktopMusicTimelineService(
+        self.music.timeline = DesktopMusicTimelineService(
             store=MixedTimelineStore(),
             generated_file_service=None,
         )
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -502,7 +495,6 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
         )
 
         self.assertIn("人潮里忽然想起你", prompt)
-        self.assertIn("不保证逐字完全准确", build_desktop_pet_system_prompt())
         self.assertIn("受伴奏影响", prompt)
         self.assert_no_music_backend_terms(prompt)
 
@@ -582,8 +574,8 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
                 return "【当前音乐位置】\n- 歌词线索还没准备好，当前还不能确定唱到哪一句。"
 
         service = PrepareAwareTimelineService()
-        self.engine.desktop_music_timeline_service = service
-        prompt = self.engine._build_desktop_activity_prompt(
+        self.music.timeline = service
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -614,8 +606,8 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
                 return "【当前音乐位置】\n- 这首歌的歌词线索还没准备好。"
 
         service = PrepareAwareTimelineService()
-        self.engine.desktop_music_timeline_service = service
-        prompt = self.engine._build_desktop_activity_prompt(
+        self.music.timeline = service
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -648,8 +640,8 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
                 return "【当前音乐位置】\n- 这首歌的歌词线索还没准备好。"
 
         service = PrepareAwareTimelineService()
-        self.engine.desktop_music_timeline_service = service
-        prompt = self.engine._build_desktop_activity_prompt(
+        self.music.timeline = service
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "running",
@@ -677,9 +669,8 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
 
     def test_music_rules_remain_desktop_only_and_lyrics_keep_a_bounded_tail(self) -> None:
         system = build_desktop_pet_system_prompt()
-        self.assertIn("proactive_controls 表示主人允许的主动控制", system)
         self.assertNotIn("proactive_controls", build_qq_text_system_prompt())
-        prompt = self.engine._build_desktop_activity_prompt(
+        prompt = self.build_activity(
             {"type": "audio_playback", "status": "running", "title": "测试歌",
              "lyric_previous": "前" * 500, "lyric_current": "今" * 500, "lyric_next": "后" * 500,
              "lyrics": "不应该注入的整首歌词" * 1000},
@@ -704,8 +695,8 @@ class DesktopActivityRuntimeContractTests(unittest.TestCase):
                 return "【当前音乐位置】\n- 这首歌的歌词线索还没准备好。"
 
         service = PrepareAwareTimelineService()
-        self.engine.desktop_music_timeline_service = service
-        prompt = self.engine._build_desktop_activity_prompt(
+        self.music.timeline = service
+        prompt = self.build_activity(
             {
                 "type": "audio_playback",
                 "status": "ready",

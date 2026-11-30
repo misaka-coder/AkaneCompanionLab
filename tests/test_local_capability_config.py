@@ -3,26 +3,34 @@ from __future__ import annotations
 import tempfile
 import unittest
 
-from companion_v01.local_capability_config import (
+from companion_v01.capabilities.configuration.definitions import (
     APPROVAL_MODE_ASK_EACH_TIME,
     APPROVAL_MODE_DISABLED,
     APPROVAL_MODE_TRUSTED_AUTO_ALLOW,
     CONFIGURABLE_PROVIDER_BY_ID,
     CONFIGURABLE_WORKFLOW_BY_ID,
+)
+from companion_v01.capabilities.configuration.approval_policy import (
     apply_approval_policy_to_entry,
     approval_mode_for_capability,
     build_approval_policy_entry,
+    capability_approval_mode,
+    project_capcore_catalog_fields,
+    with_capability_approval_metadata,
+)
+from companion_v01.capabilities.configuration.mcp import (
     build_mcp_server_config_entry,
     build_mcp_tool_config_entry,
-    build_provider_config_entry,
-    build_workflow_config_entry,
-    capability_approval_mode,
+)
+from companion_v01.capabilities.configuration.providers import build_provider_config_entry
+from companion_v01.capabilities.configuration.workflows import build_workflow_config_entry
+from companion_v01.capabilities.configuration.mcp_validation import (
     normalize_mcp_server_config_payload,
     normalize_mcp_tool_discovery_payload,
-    project_capcore_catalog_fields,
+)
+from companion_v01.capabilities.configuration.approval import (
     save_capability_approval_mode,
     save_capability_approval_modes,
-    with_capability_approval_metadata,
 )
 
 
@@ -32,7 +40,7 @@ class LocalCapabilityApprovalTests(unittest.TestCase):
             "capabilityModes": {
                 "ops": APPROVAL_MODE_TRUSTED_AUTO_ALLOW,
                 "extensions": APPROVAL_MODE_DISABLED,
-                "exec_run": APPROVAL_MODE_ASK_EACH_TIME,
+                "run_command": APPROVAL_MODE_ASK_EACH_TIME,
             },
         }
 
@@ -45,7 +53,7 @@ class LocalCapabilityApprovalTests(unittest.TestCase):
             APPROVAL_MODE_DISABLED,
         )
         self.assertEqual(
-            approval_mode_for_capability(policy, "exec_run", family_id="ops"),
+            approval_mode_for_capability(policy, "run_command", family_id="ops"),
             APPROVAL_MODE_ASK_EACH_TIME,
         )
         entry = build_approval_policy_entry(policy)
@@ -58,7 +66,7 @@ class LocalCapabilityApprovalTests(unittest.TestCase):
             result = save_capability_approval_mode(
                 base_dir=temp_dir,
                 profile_user_id="master",
-                capability_id="exec_run",
+                capability_id="run_command",
                 mode=APPROVAL_MODE_DISABLED,
             )
             self.assertTrue(result["ok"])
@@ -73,8 +81,8 @@ class LocalCapabilityApprovalTests(unittest.TestCase):
         self.assertEqual(family_modes["ops"], APPROVAL_MODE_TRUSTED_AUTO_ALLOW)
         self.assertEqual(
             approval_mode_for_capability(
-                {"capabilityModes": {"ops": APPROVAL_MODE_TRUSTED_AUTO_ALLOW, "exec_run": APPROVAL_MODE_DISABLED}},
-                "exec_run",
+                {"capabilityModes": {"ops": APPROVAL_MODE_TRUSTED_AUTO_ALLOW, "run_command": APPROVAL_MODE_DISABLED}},
+                "run_command",
                 family_id="ops",
             ),
             APPROVAL_MODE_DISABLED,
@@ -320,7 +328,7 @@ class LocalCapabilityApprovalTests(unittest.TestCase):
             APPROVAL_MODE_TRUSTED_AUTO_ALLOW,
         )
         self.assertEqual(
-            approval_mode_for_capability(policy, "exec_run"),
+            approval_mode_for_capability(policy, "run_command"),
             APPROVAL_MODE_ASK_EACH_TIME,
         )
 

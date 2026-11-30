@@ -16,17 +16,17 @@ import httpx
 from fastapi import FastAPI
 from akane_plugin import EventSubscription, GROUP_CONVERSATION_EVENT, PluginInvocationContext
 from companion_v01.async_task_supervisor import AsyncTaskSupervisor
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.plugin_events import PluginEventBroker, _PluginEventRegistration
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.plugin_turn_requests import HostTurnRequests
-from companion_v01.plugin_turn_intents import PluginTurnError
+from companion_v01.plugins.contributions.events import PluginEventBroker, _PluginEventRegistration
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.conversation.requests import HostTurnRequests
+from companion_v01.conversation.intents import HostTurnError
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.routes.qq import build_qq_router
-from companion_v01.session_inbox import SessionInboxStore
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 from tests.test_plugin_events import _Recorder
 from tests.test_plugin_events import _Response, _RouteEngine, _Metrics
 
@@ -37,7 +37,7 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.refs = PluginConversationReferenceAuthority(root / "refs.key", instance_id="test")
+        self.refs = ConversationReferenceAuthority(root / "refs.key", instance_id="test")
         self.store = SessionInboxStore(root / "inbox.db")
         self.queue = DurableSessionWorkQueue(self.store)
         self.coordinator = TurnCoordinator()
@@ -50,6 +50,7 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
         self.reject_steers = False
         self.model_error = False
         self.tools_started = False
+        self.returns_tools = False
 
         async def execute(_registration, event, **_kwargs):
             return CapabilityResult(is_error=False, status="ok", content=event.data)
@@ -91,7 +92,10 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
             self.entered.set()
             if not self.release.wait(5):
                 raise RuntimeError("test_model_timeout")
-            control = self.coordinator.drain(payload["_turn_control_id"])
+            if self.returns_tools:
+                self.coordinator.mark_tool_activity(payload["_turn_control_id"])
+            control = self.coordinator.drain(payload["_turn_control_id"],
+                include_steers=self.tools_started or self.returns_tools)
             steers = control.get("steers", [])
             self.steers.extend(steers)
             applied = [] if self.reject_steers else [item.source_id for item in steers]
@@ -104,6 +108,7 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
             )
             if self.model_error:
                 raise RuntimeError("test_model_failed")
+            self.coordinator.begin_finalization(payload["_turn_control_id"], include_steers=False)
             self.prompts.append(
                 self.turns.prompt_context(
                     profile_user_id=payload["real_user_id"],
@@ -170,6 +175,38 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
 
         self.addAsyncCleanup(close)
 
+    async def test_manual_bilibili_reminder_keeps_options_and_waits_for_the_original_private_turn(self):
+        from companion_v01.conversation.intents import HostJobTurnIntent
+        from unittest.mock import Mock
+        self.engine.initiative_wake_is_current = Mock(return_value={"ok": True, "applicable": False})
+        self.engine._note_initiative_turn_outcome = Mock(return_value={})
+        with patch("config.MASTER_QQ", "300"):
+            session_id, profile = self.gateway.resolve_identity(user_id=300, group_id=0)
+            reference = self.refs.issue_qq(profile_user_id=profile, session_id=session_id,
+                                          character_pack_id="cecilia", user_id=300)
+            fire = {"target": "bilibili_browse", "options": {"read_only": True, "wrap_up_after_minutes": 2}}
+            intent = HostJobTurnIntent(message="想去 B站逛逛，也可以继续聊天。", data={"target": "bilibili_browse"},
+                source="host.initiative", event_type="host.initiative.manual", conversation_ref=reference,
+                trace_id="manual-browsing", idempotency_key="manual-browsing", requires_queue=True,
+                memory_mode="current_turn", turn_kind="qq_initiative", initiative_fire=fire)
+            async with self.coordinator.hold(profile, session_id, actor_id="qq:300", channel="qq_text", turn_kind="chat"):
+                receipt = await self.turns.submit(intent)
+                self.assertTrue(receipt.ok, receipt)
+                self.assertEqual(self.engine.turns, [])
+            async def completed():
+                while not self.engine.turns:
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(completed(), 5)
+            await asyncio.wait_for(asyncio.gather(*list(self.queue._workers.values())), 5)
+        payload = self.engine.turns[-1]
+        self.assertEqual(payload["user_id"], session_id)
+        self.assertEqual(payload["real_user_id"], profile)
+        self.assertEqual(payload["character_pack_id"], "cecilia")
+        self.assertEqual(payload["initiative_rule_id"], "")
+        self.assertEqual(payload["initiative_fire"], fire)
+        self.assertEqual(payload["turn_kind"], "qq_initiative")
+        self.assertEqual(self.steers, [])
+
     async def test_verified_bot_quote_keeps_independent_admission_after_queueing(self):
         event = {
             "post_type": "message", "message_type": "group", "self_id": 100,
@@ -213,7 +250,7 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
     async def test_plugin_only_admission_still_requires_a_live_request(self):
         context = PluginInvocationContext("profile", "session", "qq", character_pack_id="reimu")
         with self.turns.inbound(context, required=True) as inbound:
-            with self.assertRaisesRegex(PluginTurnError, "agent_turn_scope_expired"):
+            with self.assertRaisesRegex(HostTurnError, "agent_turn_scope_expired"):
                 with self.turns.processing_inbound(inbound, "turn-token"):
                     self.fail("An unrequested passive input must not run a model.")
 
@@ -227,7 +264,7 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
                         {"type": "text", "data": {"text": text}}],
         }
 
-    async def test_ordinary_group_chat_keeps_owner_and_same_actor_messages_in_fifo(self):
+    async def test_normal_reply_returns_owner_and_starter_inputs_to_fifo(self):
         event = self._group_message
         self.release.clear()
         with patch("config.MASTER_QQ", "300"):
@@ -241,7 +278,8 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
                         (200, 873004, "发起者的第二个问题"),
                     ):
                         result = (await client.post("/api/qq/napcat/event", json=event(actor, message_id, text))).json()
-                        self.assertEqual(result["send_result"]["status"], "queued", result)
+                        self.assertEqual(result["send_result"]["status"],
+                                         "queued" if actor == 400 else "suppressed", result)
                     duplicate = (await client.post("/api/qq/napcat/event", json=event(300, 873003, "主人的普通问题"))).json()
                     self.assertEqual(duplicate["reason"], "duplicate_event", duplicate)
                     self.assertEqual(len(self.engine.turns), 1)
@@ -259,10 +297,35 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
             "【user-300】主人的普通问题", "【user-200】发起者的第二个问题",
         ])
         queued = [data for name, data in self.logs if name == "qq_group_turn_queued"]
-        self.assertEqual(len(queued), 3)
+        self.assertEqual(len(queued), 1)
         self.assertEqual([data["queue_sequence"] for data in queued], sorted(
             data["queue_sequence"] for data in queued
         ))
+        self.assertEqual(self.store.pending_count("qq_group_shared_87\0qq_group_shared_87"), 0)
+
+    async def test_inputs_during_first_request_follow_source_rules_before_any_tool(self):
+        self.returns_tools = True
+        self.release.clear()
+        with patch("config.MASTER_QQ", "300"):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test") as client:
+                first = asyncio.create_task(client.post("/api/qq/napcat/event",
+                    json=self._group_message(200, 876001, "电脑卡住了")))
+                try:
+                    self.assertTrue(await asyncio.to_thread(self.entered.wait, 3))
+                    for actor, identifier, text in ((400, 876002, "我的问题"),
+                            (200, 876003, "好了好了"), (300, 876004, "先核对现状")):
+                        result = (await client.post("/api/qq/napcat/event",
+                            json=self._group_message(actor, identifier, text))).json()
+                        self.assertEqual(result["send_result"]["status"],
+                            "queued" if actor == 400 else "suppressed", result)
+                    self.assertEqual(self.steers, [])
+                finally:
+                    self.release.set()
+                    await first
+                await asyncio.wait_for(asyncio.gather(*list(self.queue._workers.values())), 5)
+        self.assertEqual([item.actor_id for item in self.steers], ["qq:200", "qq:300"])
+        self.assertEqual([payload["message"] for payload in self.engine.turns],
+            ["【user-200】电脑卡住了", "【user-400】我的问题"])
         self.assertEqual(self.store.pending_count("qq_group_shared_87\0qq_group_shared_87"), 0)
 
     async def test_owner_message_during_a_dequeued_ordinary_reply_starts_its_own_turn(self):
@@ -278,7 +341,7 @@ class QQInboundTurnsTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     self.assertTrue(await asyncio.to_thread(self.entered.wait, 3), self.logs)
                     result = (await client.post("/api/qq/napcat/event", json=event(300, 874002, "主人还有一个问题"))).json()
-                    self.assertEqual(result["send_result"]["status"], "queued", result)
+                    self.assertEqual(result["send_result"]["status"], "suppressed", result)
                     self.assertEqual(len(self.engine.turns), 1)
                 finally:
                     self.release.set()

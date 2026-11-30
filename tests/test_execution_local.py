@@ -12,9 +12,12 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.execution_local import ExecutionPathError, TrustedLocalExecutor, _SecretStreamRedactor
-from companion_v01.execution_run import ExecutionRunOwner, make_cursor
-from companion_v01.execution_specs import (
+from companion_v01.execution.local.paths import ExecutionPathError
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.local.output import _SecretStreamRedactor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.execution.runs.output import make_cursor
+from companion_v01.execution.contracts import (
     EXEC_STATUS_CANCELLED,
     EXEC_STATUS_COMPLETED,
     EXEC_STATUS_EXECUTION_UNKNOWN,
@@ -23,7 +26,7 @@ from companion_v01.execution_specs import (
     EXEC_STATUS_TIMED_OUT,
     EXEC_STATUS_UNKNOWN,
 )
-from companion_v01.execution_specs import EXEC_REASON_OUTPUT_OPEN_AFTER_EXIT
+from companion_v01.execution.contracts import EXEC_REASON_OUTPUT_OPEN_AFTER_EXIT
 
 
 def _python_command(code: str) -> str:
@@ -181,7 +184,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         self.assertEqual(start.status, EXEC_STATUS_FAILED)
         self.assertEqual(start.exit_code, 2)
 
-        from companion_v01.execution_run import map_exec_run_outcome
+        from companion_v01.execution.runs.mapping import map_exec_run_outcome
 
         mapped = map_exec_run_outcome(start)
         self.assertIn("[exit code: 2", mapped.model_feedback)
@@ -202,7 +205,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         self.assertEqual(start.exit_code, 7)
 
     def test_wrapped_child_failure_preserves_outer_exit_code_and_child_output(self) -> None:
-        from companion_v01.execution_runtime.mapping import map_exec_run_outcome
+        from companion_v01.execution.runs.mapping import map_exec_run_outcome
 
         executor = self._executor()
         child = "import sys; print('child_failed', flush=True); sys.exit(7)"
@@ -274,6 +277,52 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         self.assertEqual(start.exit_code, 0)
         self.assertIn("powershell-default", start.stdout)
         self.assertEqual((self.workspace / "default-shell.txt").read_text(encoding="utf-8-sig").strip(), "powershell-default")
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell formatting-source regression")
+    def test_windows_default_formatting_and_search_do_not_emit_ansi(self) -> None:
+        (self.workspace / "color-probe.txt").write_text("needle\nother\n", encoding="utf-8")
+        executor = self._executor()
+        classic = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        for shell in dict.fromkeys((executor.windows_shell_path, str(classic))):
+            with self.subTest(shell=shell):
+                executor.windows_shell_path = shell
+                start = executor.run(
+                    owner=self.owner,
+                    command="Get-ChildItem -File | Format-List Name,Length; Select-String -Path color-probe.txt -Pattern needle -Context 0,1",
+                    initial_wait_seconds=10,
+                )
+                self.assertEqual(start.status, EXEC_STATUS_COMPLETED, start)
+                self.assertEqual(start.exit_code, 0)
+                self.assertIn("Name", start.stdout)
+                self.assertIn("color-probe.txt", start.stdout)
+                self.assertIn("needle", start.stdout)
+                self.assertIn("other", start.stdout)
+                self.assertNotIn("\x1b[", start.stdout + start.stderr)
+                log = (self.run_log_dir / f"{start.run_id}.log").read_bytes()
+                self.assertEqual(log, start.stdout.encode("utf-8"))
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell native-output preservation regression")
+    def test_windows_native_ansi_remains_in_streams_logs_and_output_views(self) -> None:
+        executor = self._executor()
+        stdout = "native:" + "\x1b[31mred\x1b[0m"
+        stderr = "stderr:" + "\x1b[32mgreen\x1b[0m"
+        code = ("import sys; "
+                "print('native:' + chr(27) + '[31mred' + chr(27) + '[0m', flush=True); "
+                "print('stderr:' + chr(27) + '[32mgreen' + chr(27) + '[0m', file=sys.stderr, flush=True)")
+        start = executor.run(owner=self.owner, command=_python_command(code), initial_wait_seconds=10)
+        self.assertEqual(start.status, EXEC_STATUS_COMPLETED, start)
+        self.assertEqual(start.exit_code, 0)
+        self.assertIn(stdout, start.stdout)
+        self.assertIn(stderr, start.stderr)
+        raw_log = (self.run_log_dir / f"{start.run_id}.log").read_bytes()
+        self.assertIn(stdout.encode("utf-8"), raw_log)
+        self.assertIn(stderr.encode("utf-8"), raw_log)
+        page = executor.read_output(owner=self.owner, run_id=start.run_id, output_view="head_tail")
+        self.assertTrue(page["ok"], page)
+        self.assertEqual(page["total_log_lines"], 2)
+        self.assertEqual(page["shown_log_lines"], [[1, 2]])
+        self.assertIn(stdout, page["output"])
+        self.assertIn(stderr, page["output"])
 
     @unittest.skipUnless(os.name == "nt", "Windows explicit cmd compatibility")
     def test_windows_cmd_remains_explicitly_available(self) -> None:
@@ -352,8 +401,8 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         executor = self._executor()
         for platform_name, expected in (("linux", "linux"), ("darwin", "macos")):
             with self.subTest(platform_name=platform_name):
-                with patch("companion_v01.execution_local.os.name", "posix"), patch(
-                    "companion_v01.execution_local.sys.platform", platform_name
+                with patch("companion_v01.execution.local.environment.os.name", "posix"), patch(
+                    "companion_v01.execution.local.environment.sys.platform", platform_name
                 ):
                     environment = executor.model_environment()
                 self.assertEqual(environment["platform"], expected)
@@ -368,7 +417,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
     # -- long task / status / cancel / timeout ---------------------------------------
 
     def test_foreground_and_background_outlive_legacy_execution_deadline(self) -> None:
-        from companion_v01.execution_run import execute_exec_status
+        from companion_v01.execution.runs.commands import execute_exec_status
 
         cases = (
             ("foreground-default", False, {}),
@@ -388,7 +437,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
                     f"while not Path('{gate.name}').exists(): time.sleep(.02)",
                     "print('task-completed', flush=True)",
                 )))
-                with patch("companion_v01.local_execution_runtime.process.time", clock):
+                with patch("companion_v01.execution.local.process.time", clock):
                     start = executor.run(owner=self.owner, command=command, background=background,
                                          initial_wait_seconds=1, **kwargs)
                     self.assertEqual(start.status, EXEC_STATUS_RUNNING)
@@ -428,7 +477,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_explicit_background_deadline_still_terminates_the_process(self) -> None:
-        from companion_v01.execution_run import execute_exec_status
+        from companion_v01.execution.runs.commands import execute_exec_status
 
         executor = self._executor()
         start = executor.run(owner=self.owner, command=_sleep_command(30),
@@ -440,7 +489,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         self.assertIsNotNone(proc.poll())
 
     def test_flushed_progress_is_incremental_before_process_exit(self) -> None:
-        from companion_v01.execution_run import execute_exec_status
+        from companion_v01.execution.runs.commands import execute_exec_status
 
         executor = self._executor()
         command = _python_command("\n".join((
@@ -487,11 +536,11 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         start = executor.run(owner=self.owner, command=_sleep_command(30), initial_wait_seconds=1)
         self.assertEqual(start.status, EXEC_STATUS_RUNNING)
         self.assertTrue(start.next_cursor)
-        from companion_v01.execution_run import map_exec_run_outcome
+        from companion_v01.execution.runs.mapping import map_exec_run_outcome
 
         mapped = map_exec_run_outcome(start)
         self.assertIn("[running:", mapped.model_feedback)
-        self.assertIn("[progress: exec_status", mapped.model_feedback)
+        self.assertIn("[status query available: read_task_output", mapped.model_feedback)
         status = executor.status(owner=self.owner, run_id=start.run_id)
         self.assertEqual(status.status, EXEC_STATUS_RUNNING)
         executor.cancel(owner=self.owner, run_id=start.run_id)
@@ -520,7 +569,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
             start = executor._window(start.run_id, self.owner)
         self.assertEqual(start.status, EXEC_STATUS_TIMED_OUT)
         self.assertIn("execution_timeout", start.reason)
-        from companion_v01.execution_run import map_exec_run_outcome
+        from companion_v01.execution.runs.mapping import map_exec_run_outcome
 
         mapped = map_exec_run_outcome(start)
         self.assertIn("[timed out;", mapped.model_feedback)
@@ -563,7 +612,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         self.assertEqual(start.status, EXEC_STATUS_FAILED)
         self.assertIn("cwd_not_found", start.reason)
 
-        from companion_v01.execution_run import execute_exec_run
+        from companion_v01.execution.runs.commands import execute_exec_run
 
         mapped = execute_exec_run(
             executor, owner=self.owner, command="echo hi", cwd="does_not_exist", initial_wait_seconds=1,
@@ -914,7 +963,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         self.assertIn(start.run_id, executor._detached_readers)
 
     def test_open_output_stream_is_visible_in_the_model_receipt(self) -> None:
-        from companion_v01.execution_run import map_exec_run_outcome
+        from companion_v01.execution.runs.mapping import map_exec_run_outcome
 
         executor = self._executor()
         start = executor.run(
@@ -944,10 +993,23 @@ class TrustedLocalExecutorTests(unittest.TestCase):
 
     def test_output_capture_failure_still_fails_with_an_open_pipe(self) -> None:
         executor = self._executor()
+        readers_closed = threading.Event()
+        closed_streams = set()
+        close_reader = executor._close_reader_stream
+
+        def observe_close(run_id, stream, pipe):
+            close_reader(run_id, stream, pipe)
+            with executor._lock:
+                closed_streams.add(stream)
+                if closed_streams == {"stdout", "stderr"}:
+                    readers_closed.set()
+
         with patch.object(executor, "_drain_readers", return_value=False), patch.object(
             executor, "_capture_failed", return_value=True
-        ):
+        ), patch.object(executor, "_close_reader_stream", side_effect=observe_close):
             start = executor.run(owner=self.owner, command="echo captured", initial_wait_seconds=5)
+            # Terminal status can precede the readers closing their own pipes.
+            self.assertTrue(readers_closed.wait(3), "finite command output did not close")
 
         self.assertEqual(start.status, EXEC_STATUS_FAILED)
         self.assertEqual(start.reason, "output_capture_incomplete")
@@ -956,7 +1018,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows pipe error codes")
     def test_pipe_probe_distinguishes_eof_from_real_errors(self) -> None:
         import ctypes
-        from companion_v01.local_execution_runtime import output as output_runtime
+        from companion_v01.execution.local import output as output_runtime
 
         read_fd, write_fd = os.pipe()
         try:
@@ -986,7 +1048,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
 
         executor = ExitedParentExecutor(workspace_root=self.workspace, run_log_dir=self.run_log_dir)
         self.addCleanup(_shutdown_executor, executor)
-        with patch("companion_v01.local_execution_runtime.output._pipe_data_waiting",
+        with patch("companion_v01.execution.local.output._pipe_data_waiting",
                    side_effect=OSError("pipe probe failed")):
             start = executor.run(owner=self.owner, command="echo captured", initial_wait_seconds=5)
 
@@ -1032,7 +1094,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
                 pipe = _ContinuousOutputPipe()
                 reader = threading.Thread(target=executor._read_pipe,
                                           args=(start.run_id, self.owner, pipe, "stdout"), daemon=True)
-                with patch("companion_v01.local_execution_runtime.output._pipe_data_waiting", return_value=True):
+                with patch("companion_v01.execution.local.output._pipe_data_waiting", return_value=True):
                     try:
                         reader.start()
                         self.assertTrue(pipe.reading.wait(2))
@@ -1220,6 +1282,21 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         self.assertEqual(rejected.status, EXEC_STATUS_FAILED)
         self.assertEqual(rejected.reason, "execution_provider_stopping")
 
+    def test_legacy_command_diagnostics_do_not_mask_nonzero_exit(self) -> None:
+        executor = self._executor()
+        command = _python_command(
+            "import sys; sys.stdout.buffer.write(b'out:' + '诊断'.encode('gbk')); "
+            "sys.stderr.buffer.write(b'err:' + '失败'.encode('gbk')); sys.exit(7)"
+        )
+        start = executor.run(owner=self.owner, command=command, initial_wait_seconds=10)
+        self.assertEqual((start.status, start.exit_code), (EXEC_STATUS_FAILED, 7))
+        self.assertIn("out:", start.stdout)
+        self.assertIn("err:", start.stderr)
+        # The display text can be lossy; the private log is still valid UTF-8.
+        log = (self.run_log_dir / f"{start.run_id}.log").read_text(encoding="utf-8")
+        self.assertIn("out:", log)
+        self.assertIn("err:", log)
+
     def test_utf8_multibyte_output_survives_read_chunk_boundaries(self) -> None:
         executor = self._executor()
         unit = "中文你好-😀"
@@ -1247,7 +1324,7 @@ class TrustedLocalExecutorTests(unittest.TestCase):
         )
         start = executor.run(owner=self.owner, command=command, initial_wait_seconds=3)
         self.assertEqual(start.status, EXEC_STATUS_COMPLETED)
-        from companion_v01.execution_run import map_exec_run_outcome
+        from companion_v01.execution.runs.mapping import map_exec_run_outcome
 
         mapped = map_exec_run_outcome(start)
         self.assertNotIn("supersecret123", mapped.model_feedback)

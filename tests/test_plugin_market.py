@@ -14,9 +14,9 @@ from unittest.mock import Mock, patch
 import httpx
 from fastapi import FastAPI
 
-from companion_v01.extension_management import ExtensionManagementService
-from companion_v01.plugin_installation import PluginInstallationError
-from companion_v01.plugin_market import MAX_INDEX_BYTES, StaticPluginMarket, parse_index
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.installation.contracts import PluginInstallationError
+from companion_v01.plugins.management.market import MAX_INDEX_BYTES, StaticPluginMarket, parse_index
 from companion_v01.routes.plugins import build_plugins_router
 
 
@@ -154,7 +154,7 @@ class MarketTests(unittest.TestCase):
     def test_https_download_and_invalid_sources(self):
         opener = Mock()
         opener.open.side_effect = [io.BytesIO(json.dumps(catalog()).encode()), io.BytesIO(WHEEL_BYTES)]
-        with patch("companion_v01.plugin_market.build_opener", return_value=opener):
+        with patch("companion_v01.plugins.management.market.build_opener", return_value=opener):
             market = StaticPluginMarket("https://market.example/releases/index.json")
             market.stage(store(), plugin_id=PLUGIN_ID, digest=DIGEST)
         urls = [call.args[0].full_url for call in opener.open.call_args_list]

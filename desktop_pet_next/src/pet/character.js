@@ -1,7 +1,7 @@
 import { cloneCareState } from "../care-feature.js";
 import { getActiveCharacterPackId, selectCharacterPack, APP_DISPLAY_NAME, CHARACTER_NAME, getActiveCharacterText, setRuntimeCharacterPacks, listCharacterPacks, getActiveCharacterProfile, DEFAULT_OUTFIT } from "../character-profile.js";
 import { bindInstanceStorage } from "../instance-storage.js";
-import { CLIENT_MODE, PROFILE_USER_ID, SCALE_MIN, SCALE_MAX, CHARACTER_PACK_ACTIVATED_EVENT } from './constants.js';
+import { CLIENT_MODE, PROFILE_USER_ID, SCALE_MIN, SCALE_MAX, CHARACTER_PACK_ACTIVATED_EVENT, OPACITY_MIN, OPACITY_MAX } from './constants.js';
 import { getProfileDefaultEmotion, normalizeCharacterPackId, getProfileDefaultOutfit, getProfileIdentityText, normalizeEntryKey, getProfileEmotionAliases, getProfileRequiredEmotions, getProfileRecommendedEmotions } from './profile.js';
 import { generateSessionId, clamp, normalizeOutfitName, formatError, shortId, friendlyErrorMessage } from './utils.js';
 
@@ -92,7 +92,7 @@ export function createCharacterController({
       width: null,
       height: null,
       scale: clamp(Number(state.scale ?? statePort.DEFAULT_STATE.scale), SCALE_MIN, SCALE_MAX),
-      opacity: clamp(Number(state.opacity ?? statePort.DEFAULT_STATE.opacity), 0.55, 1),
+    opacity: clamp(Number(state.opacity ?? statePort.DEFAULT_STATE.opacity), OPACITY_MIN, OPACITY_MAX),
       care: carePort.hasImportedCareState(getCharacterRuntimeKey(normalizedPackId))
         ? null
         : cloneCareState(state.care),
@@ -121,7 +121,7 @@ export function createCharacterController({
       width: null,
       height: null,
       scale: clamp(Number(state.scale ?? statePort.DEFAULT_STATE.scale), SCALE_MIN, SCALE_MAX),
-      opacity: clamp(Number(state.opacity ?? statePort.DEFAULT_STATE.opacity), 0.55, 1),
+    opacity: clamp(Number(state.opacity ?? statePort.DEFAULT_STATE.opacity), OPACITY_MIN, OPACITY_MAX),
       care: seedFromCurrent ? cloneCareState(state.care) : null,
       updatedAt: Date.now()
     };
@@ -151,7 +151,7 @@ export function createCharacterController({
     state.width = null;
     state.height = null;
     state.scale = clamp(Number(runtime.scale ?? state.scale ?? statePort.DEFAULT_STATE.scale), SCALE_MIN, SCALE_MAX);
-    state.opacity = clamp(Number(runtime.opacity ?? state.opacity ?? statePort.DEFAULT_STATE.opacity), 0.55, 1);
+    state.opacity = clamp(Number(runtime.opacity ?? state.opacity ?? statePort.DEFAULT_STATE.opacity), OPACITY_MIN, OPACITY_MAX);
     state.care = cloneCareState(runtime.care);
     carePort.stopCareRuntime();
 

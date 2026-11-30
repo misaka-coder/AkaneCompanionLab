@@ -85,8 +85,6 @@ class QQEmotionDelivery:
         """Send a configured QQ mface based on final_output.emotion."""
         if context.is_group and not self.gateway.is_group_emotion_enabled(context.group_id):
             return {"ok": True, "status": "skipped", "reason": "group_emotion_disabled"}
-        if self._frame_has_artifact_delivery_activity(frame):
-            return {"ok": True, "status": "skipped", "reason": "artifact_delivery_turn"}
         emotion = str((frame or {}).get("emotion") or "").strip()
         if not emotion:
             return {"ok": True, "status": "skipped", "reason": "empty_emotion"}
@@ -119,8 +117,6 @@ class QQEmotionDelivery:
         """Send the current character pack emotion image as a QQ image fallback."""
         if context.is_group and not self.gateway.is_group_emotion_enabled(context.group_id):
             return {"ok": True, "status": "skipped", "reason": "group_emotion_disabled"}
-        if self._frame_has_artifact_delivery_activity(frame):
-            return {"ok": True, "status": "skipped", "reason": "artifact_delivery_turn"}
         emotion = str((frame or {}).get("emotion") or "").strip()
         if not emotion:
             return {"ok": True, "status": "skipped", "reason": "empty_emotion"}
@@ -145,20 +141,6 @@ class QQEmotionDelivery:
             pending=self._pending_images, latest=self._latest_images,
             sender=send_image,
         )
-
-    @staticmethod
-    def _frame_has_artifact_delivery_activity(frame: dict[str, Any] | None) -> bool:
-        events = (frame or {}).get("tool_events")
-        if not isinstance(events, list):
-            return False
-        artifact_ready_types = {"generated_file_ready", "file_ready"}
-        for event in events:
-            if not isinstance(event, dict):
-                continue
-            event_type = str(event.get("type") or "").strip()
-            if event_type in artifact_ready_types and event.get("send_to_user") is not False:
-                return True
-        return False
 
 
 def _normalize_mface_payload(value: Any) -> dict[str, Any]:

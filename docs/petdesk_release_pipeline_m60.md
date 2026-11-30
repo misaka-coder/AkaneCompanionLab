@@ -1,5 +1,7 @@
 # Petdesk Release Pipeline M60
 
+历史实施记录（2026-07-09，M60）；2026-11-08第108组独立全文核验后原位保全，真实测试直接读取本路径。历史26项与SkipAcceptance导出/审计不证明default/full模型验收，pipeline成功亦可显式跳过验收。CheckOnly不调子脚本，DryRun使用acceptance CheckOnly与export DryRun，不是starter任意DryRun保证。真实流水线写bundle、summary及manifest，审计/后续写失败不保证自动撤回前序副作用；summary的ok可先于最终audit且backendUrl未经通用秘密清洗，不能单凭summary自证最终成功或发布安全。当前见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)和[同组入口](archive/README.md#petdesk-操作与发布工具链)，不复演构建、启动、模型或导出。
+
 Status: implemented in this slice.
 Date: 2026-07-09
 

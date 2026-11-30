@@ -1,4 +1,5 @@
 """Real prompt/provider boundaries across tools, control changes and compaction."""
+from companion_v01.prompts.contracts import ContextRequest
 
 from copy import deepcopy
 from pathlib import Path
@@ -9,18 +10,18 @@ import unittest
 from unittest.mock import patch
 
 import config
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext, default_capabilities_for_mode
-from companion_v01.desktop_pet_character_resources import DesktopPetCharacterResourceService
+from services import provider_continuation as continuation
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext, default_capabilities_for_mode
+from charpack_core.character_resources import DesktopPetCharacterResourceService
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services import response_builder
-from companion_v01.memcore_integration.history_notice import build_history_projection_notice
-from companion_v01.engine_services.tool_rounds import resolve_capability_selection
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.persona_config import load_persona_config
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.prompt_profiles import PromptProfileRegistry
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.tools.exposure.resolution import resolve_capability_selection
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.characters.profiles import load_persona_config
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.prompts.profiles import PromptProfileRegistry
 from tests.test_capability_exposure import CountingTool
-from tests.test_memcore_integration import _PromptContextEngine, _PromptContextMemcoreManager
+from tests.support.memcore import _PromptContextEngine, _PromptContextMemcoreManager
 
 
 def _record(message, source_id):
@@ -70,11 +71,11 @@ class ToolTurnPromptSnapshotTests(unittest.TestCase):
         character.parent.mkdir()
         character.write_text(json.dumps({"voice": {"provider": "irodori"},
             "speech_output": {"enabled": True, "language": "日语"}}), encoding="utf-8")
-        self.history_notice = build_history_projection_notice({"language": "日语", "style_mode": "description"})
+        self.history_notice = "[输出协议切换｜语音双文本模式（日语配音）]\n自本轮起，请改为语音双文本演出标签格式回复。"
         self.manager = _PromptContextMemcoreManager({}, projection_payload={
             "ok": True, "provider_profile": "openai_chat", "compaction_generation": 1,
             "messages": [
-                _record({"role": "assistant", "content": '{"utterances":[{"text":"旧话","say":"[hidden]"}]}'}, "old"),
+                _record({"role": "assistant", "content": '<line emotion="normal">旧话</line>'}, "old"),
                 _record({"role": "user", "content": self.history_notice}, "history-notice"),
                 _record({"role": "user", "content": "帮我查资料"}, "current"),
             ],
@@ -106,12 +107,17 @@ class ToolTurnPromptSnapshotTests(unittest.TestCase):
         mode = overrides.pop("mode", ClientMode.DESKTOP_PET)
         values = dict(session_id="session", profile_user_id="owner", character_pack_id="cecilia",
             user_message="帮我查资料", current_user_source_id="current", recent_raw=[],
-            recent_episodic_summaries=[], recent_semantic_summaries=[], confirmed_snippets=[], now_ts=100,
+            confirmed_snippets=[], now_ts=100,
             enable_native_tools=True, request_projection_state=self.state,
             client_context=ClientProtocolContext(requested_mode=mode, effective_mode=mode,
                 capabilities=(*default_capabilities_for_mode(mode), "speech_units_v1")))
         values.update(overrides)
-        result = response_builder.prepare_context(self.engine, **values)
+        result = response_builder.prepare_context(
+            self.engine,
+            request=ContextRequest(
+                **values,
+            ),
+        )
         self.assertNotIn("memcore_projection_failure", result)
         return result
 
@@ -168,6 +174,67 @@ class ToolTurnPromptSnapshotTests(unittest.TestCase):
                     self.assertEqual(contexts[0]["history_turns"], contexts[-1]["history_turns"])
         self.assertEqual(self.observation_calls, 8)
 
+    def test_incoming_material_keeps_tool_overlay_and_append_order(self):
+        for protocol in ("openai", "gemini", "responses", "anthropic"):
+            with self.subTest(protocol=protocol):
+                self.state = {}
+                self.engine.llm.chat_provider_protocol = lambda **_kwargs: protocol
+                self.manager.projection_payload["provider_profile"] = "anthropic_messages" if protocol == "anthropic" else "openai_chat"
+                self.manager.projection_payload["messages"] = self.manager.projection_payload["messages"][:3]
+                prepared = []
+                self.prepare()
+                for number in (1, 2):
+                    pair = _tool_pair(number, protocol)
+                    self.add_tools(pair)
+                    transient = deepcopy(pair)
+                    transient[0]["reasoning_content"] = f"private reasoning {number}"
+                    transient[0][continuation.FIELD] = {
+                        "route": continuation.route(SimpleNamespace(client=SimpleNamespace(
+                            _akane_protocol=protocol, base_url="https://example.test/v1"), model="test")),
+                        "calls": continuation.batch(pair[0]), "data": {},
+                    }
+                    prepared.extend(transient)
+                    context = self.prepare(post_user_turns=prepared)
+                    if number == 1:
+                        self.manager.projection_payload["messages"].append({
+                            **_record({"role": "user", "content": "incoming image material ready"}, "new-image"),
+                            "turn_id": "legacy.new-image",
+                        })
+                        context = self.prepare(post_user_turns=prepared)
+                        before = self.wire(context, protocol)[0]
+                    after = self.wire(context, protocol)[0]
+                    self.assertEqual(after[:len(before)], before)
+                    tool_calls = [turn for turn in context["post_user_turns"] if continuation.batch(turn)]
+                    self.assertEqual(len(tool_calls), number)
+                    self.assertTrue(all(continuation.FIELD in turn for turn in tool_calls))
+                    self.assertTrue(all("reasoning_content" in turn for turn in tool_calls))
+                    self.assertEqual(sum("incoming image material ready" in str(turn)
+                        for turn in context["post_user_turns"]), 1)
+
+    def test_inventory_change_is_seen_on_next_tool_followup_without_compaction(self):
+        from tests.test_tool_cabinet_projection import SnapshotAuthority
+        from companion_v01.tools.protocol.parsing import TOOL_CAPABILITY_SELECTION_FIELD
+        from companion_v01.tools.exposure.session_preferences import update_session_preferences
+        authority = SnapshotAuthority()
+        self.manager.resolve_tool_exposure_snapshot = authority.resolve_tool_exposure_snapshot
+        first = self.prepare()
+        self.assertNotIn("demo.alpha", first[TOOL_CAPABILITY_SELECTION_FIELD].schema_tool_names)
+        update_session_preferences(base_dir=self.engine.capability_config_base_dir, profile_user_id="owner",
+            memory_coordinates=dict(profile_user_id="owner", session_id="session", character_pack_id="cecilia"),
+            action="set", capability_ids=["demo.alpha"], mode="resident")
+        pair = _tool_pair(1)
+        self.add_tools(pair)
+        still = self.prepare(post_user_turns=pair)
+        self.assertNotIn("demo.alpha", still[TOOL_CAPABILITY_SELECTION_FIELD].schema_tool_names)
+        self.engine.tool_handlers["web_search"] = CountingTool("web_search")
+        installed = self.prepare(post_user_turns=pair)
+        self.assertIn("web_search", installed[TOOL_CAPABILITY_SELECTION_FIELD].schema_tool_names)
+        self.assertIn("demo.alpha", installed[TOOL_CAPABILITY_SELECTION_FIELD].schema_tool_names)
+        del self.engine.tool_handlers["web_search"]
+        removed = self.prepare(post_user_turns=pair)
+        self.assertNotIn("web_search", removed[TOOL_CAPABILITY_SELECTION_FIELD].schema_tool_names)
+        self.assertEqual(self.manager.projection_payload["compaction_generation"], 1)
+
     def test_new_task_and_control_changes_refresh_without_cross_task_state(self):
         first = self.prepare()
         self.dynamic["observation"] = "fresh status"
@@ -189,9 +256,19 @@ class ToolTurnPromptSnapshotTests(unittest.TestCase):
         self.assertIn("after revoke", str(revoked["ephemeral_turns"]))
         self.manager.projection_payload = {"ok": False, "reason": "unavailable"}
         with patch.object(config, "MEMCORE_SHADOW_COMPARE", False):
-            result = response_builder.prepare_context(self.engine, session_id="session", profile_user_id="owner",
-                character_pack_id="cecilia", user_message="帮我查资料", recent_raw=[], recent_episodic_summaries=[],
-                recent_semantic_summaries=[], confirmed_snippets=[], now_ts=100, request_projection_state=self.state)
+            result = response_builder.prepare_context(
+                self.engine,
+                request=ContextRequest(
+                    session_id="session",
+                    profile_user_id="owner",
+                    character_pack_id="cecilia",
+                    user_message="帮我查资料",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    request_projection_state=self.state,
+                ),
+            )
         self.assertIn("memcore_projection_failure", result)
 
     def test_budget_compaction_refreshes_snapshot_and_keeps_tool_results(self):

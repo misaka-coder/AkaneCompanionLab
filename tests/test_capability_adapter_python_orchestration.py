@@ -5,15 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.capability_adapters.python_local import AkanePythonCapabilityAdapter
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
+from companion_v01.capabilities.adapters.python import AkanePythonCapabilityAdapter
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.tool_runtime import (
-    AdapterCapabilityToolHandler,
-    BaseToolHandler,
-    ToolExecutionContext,
-    ToolExecutionResult,
-)
+from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
+from companion_v01.tools.contracts import BaseToolHandler, ToolExecutionContext, ToolExecutionResult
 
 
 class StubStore:

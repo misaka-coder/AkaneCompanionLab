@@ -1,10 +1,11 @@
 import { PET_DRAG_THRESHOLD_PX, calculateDragVelocity, PET_DRAG_VELOCITY_FACTOR, PET_THROW_THRESHOLD, PET_PHYSICS_FRAME_MS, stepPetPhysics, PET_WALL_PAIN_THRESHOLD, normalizeMenuAnchor, resolveMenuAnchorPoint, calculateMenuPosition, MENU_VIEWPORT_MARGIN, rectToPhysical, isUsableRect, buildPetPolygonPoints, PET_HIT_POLYGON, buildOverlayClipPath } from "../desktop-window-physics.js";
 import { getActiveCharacterProfile } from "../character-profile.js";
 import { isCareFeatureEnabled } from "../care-feature.js";
-import { PET_MOTION_RESTORE_MS, PET_IDLE_JUMP_AFTER_MS, PET_IDLE_JUMP_COOLDOWN_MS, SCALE_MIN, SCALE_MAX, SCALE_PRESETS, OPACITY_PRESETS } from './constants.js';
+import { PET_MOTION_RESTORE_MS, PET_IDLE_JUMP_AFTER_MS, PET_IDLE_JUMP_COOLDOWN_MS, SCALE_MIN, SCALE_MAX, SCALE_PRESETS, OPACITY_PRESETS, OPACITY_MIN, OPACITY_MAX } from './constants.js';
 import { getProfileDefaultOutfit, getProfileDefaultEmotion, getProfileCareConfig } from './profile.js';
 import { formatError, clamp, friendlyErrorMessage } from './utils.js';
 import { createPortraitHitMaskCache, containedPortraitRect, alphaMaskHitRegions } from '../portrait-hit-regions.js';
+import { PET_DOCK_CHANGED_EVENT } from '../shared/settings-events.js';
 
 /** Owns window behavior and its temporary runtime state. */
 export function createWindowController({
@@ -156,7 +157,7 @@ export function createWindowController({
   }
 
   function endManualDrag(event) {
-    if (!dragState) return { moved: false, vx: 0, vy: 0 };
+    if (!dragState || (event && event.pointerId !== dragState.pointerId)) return { moved: false, vx: 0, vy: 0 };
     const ended = dragState;
     const pointerId = ended.pointerId;
     const moved = Boolean(ended.moved);
@@ -168,10 +169,8 @@ export function createWindowController({
     } catch {
       // Nothing to release.
     }
-    if (!moved) {
-      bubblePort.setPetMotion("idle");
-      releasePetPlayEmotion({ delayMs: 0 });
-    }
+    bubblePort.setPetMotion("idle");
+    releasePetPlayEmotion({ delayMs: 0 });
     return {
       moved,
       vx: Number(ended.vx) || 0,
@@ -218,8 +217,8 @@ export function createWindowController({
     playState.mode = "idle";
     playState.vx = 0;
     playState.vy = 0;
-    if (restore && !chatPort.sending && !ttsPort.ttsActive) {
-      bubblePort.setPetMotion("idle");
+    if (restore) {
+      if (!chatPort.sending && !ttsPort.ttsActive) bubblePort.setPetMotion("idle");
       releasePetPlayEmotion({ delayMs: 0 });
     }
     if (reschedule) {
@@ -231,15 +230,18 @@ export function createWindowController({
   async function tickPetPhysics() {
     if (!physicsTimer || dragState || !platformPort.isTauriRuntime) return;
     if (physicsTickInFlight) return;
+    const timer = physicsTimer;
     physicsTickInFlight = true;
     try {
       const geometry = await getCachedWindowGeometry();
+      if (physicsTimer !== timer || dragState) return;
       if (!geometry) {
         stopPetPhysics({ restore: true });
         return;
       }
 
       const bounds = await getCurrentWorkAreaBounds(geometry);
+      if (physicsTimer !== timer || dragState) return;
       const step = stepPetPhysics({
         x: geometry.x,
         y: geometry.y,
@@ -259,6 +261,7 @@ export function createWindowController({
       const dy = Math.round(step.nextY - geometry.y);
       if (dx || dy) {
         const moved = await platformPort.tauriCall("move_window_by", { dx, dy }, { quiet: true });
+        if (physicsTimer !== timer || dragState) return;
         if (moved) {
           applyWindowGeometryToState(moved);
         } else {
@@ -378,15 +381,10 @@ export function createWindowController({
   }
 
   function releasePetPlayEmotion({ delayMs = PET_MOTION_RESTORE_MS } = {}) {
-    const held = playState.heldEmotion;
-    if (!held) return;
-    lifecycle.setTimeout(() => {
-      if (playState.heldEmotion !== held) return;
-      if (chatPort.sending || ttsPort.ttsActive || voicePort.voiceInputState === "recording" || dragState || physicsTimer) return;
-      playState.heldEmotion = "";
-      musicPort.setRestingPetEmotion();
-      musicPort.scheduleMusicEmotionRestore();
-    }, Math.max(0, Number(delayMs) || 0));
+    if (!playState.heldEmotion) return;
+    // Motion ownership ends now; the shared restore waits for replies and voice.
+    playState.heldEmotion = "";
+    musicPort.scheduleMusicEmotionRestore({ delayMs });
   }
 
   function scheduleIdleJump() {
@@ -429,7 +427,14 @@ export function createWindowController({
       statePort.scheduleSave(250);
     }));
 
-
+    if (typeof platformPort.listen === "function") {
+      lifecycle.track(await platformPort.listen(PET_DOCK_CHANGED_EVENT, (event) => {
+        const payload = event?.payload;
+        if (payload && payload.docked === false) {
+          scheduleNativeHitTestSync({ force: true });
+        }
+      }));
+    }
   }
 
   async function registerFileDropHandlers() {
@@ -458,6 +463,7 @@ export function createWindowController({
     els.scaleOutput.value = `${Math.round(state.scale * 100)}%`;
     els.opacityOutput.value = `${Math.round(state.opacity * 100)}%`;
     if (els.voicePlayer) els.voicePlayer.volume = state.voiceVolume;
+    if (els.musicPlayer) els.musicPlayer.volume = state.musicVolume;
     els.backendUrl.value = state.backendUrl;
     els.outfit.value = state.outfit || getProfileDefaultOutfit();
     els.stage.classList.toggle("show-hitbox-overlay", state.hitboxOverlay);
@@ -567,7 +573,7 @@ export function createWindowController({
   }
 
   function updateVisualOpacity(value, { saveNow = false } = {}) {
-    state.opacity = clamp(Number(value), 0.55, 1);
+    state.opacity = clamp(Number(value), OPACITY_MIN, OPACITY_MAX);
     applyVisualState();
     statePort.scheduleSave(saveNow ? 0 : undefined);
   }
@@ -694,7 +700,7 @@ export function createWindowController({
       const rect = containedPortraitRect(els.petImage.getBoundingClientRect(), els.petImage.naturalWidth, els.petImage.naturalHeight);
       if (rect.width > 0 && rect.height > 0) {
         els.stage.dataset.petHitShape = 'alpha';
-        return alphaMaskHitRegions(mask, rect, ratio);
+        return alphaMaskHitRegions(mask, rect, ratio, 4);
       }
     }
     // Opaque legacy portraits and an unavailable canvas retain a usable body target.
@@ -772,18 +778,29 @@ export function createWindowController({
     state.height = null;
   }
 
+  let closingPetWindow = false;
+
   async function closePetWindow() {
+    if (closingPetWindow) return;
     closeMenu();
     inputPort.hideChatInput();
     chatPort.interruptReply({ announce: false });
-    await voicePort.cancelVoiceRecording();
+    void voicePort.cancelVoiceRecording().catch(error => {
+      console.warn("Voice cleanup failed while closing the desktop view", error);
+    });
     if (!platformPort.isTauriRuntime) {
       statusPort.setStatus("Close is Tauri only");
       return;
     }
 
-    await statePort.saveNow();
-    await platformPort.tauriCall("close_pet_app", {});
+    closingPetWindow = true;
+    try {
+      await platformPort.tauriCall("close_pet_app", {});
+    } finally {
+      closingPetWindow = false;
+      // Hiding leaves the WebView alive to finish persisting the current state.
+      void statePort.saveNow();
+    }
   }
 
   async function quitAkane() {
@@ -807,6 +824,16 @@ export function createWindowController({
     await statePort.saveNow();
     await platformPort.tauriCall("open_workspace_window", {});
     settingsPort.scheduleSettingsSnapshot(120);
+  }
+
+  async function openWorkbenchWindow() {
+    closeMenu();
+    if (!platformPort.isTauriRuntime) {
+      statusPort.setStatus("工作台窗口仅 Tauri 可用");
+      return;
+    }
+    await statePort.saveNow();
+    await platformPort.tauriCall("open_workbench_window", {});
   }
 
   async function openShopWindow() {
@@ -856,12 +883,33 @@ export function createWindowController({
     statePort.scheduleSave(0);
   }
 
-  async function setHitTestEnabled(enabled) {
-    state.hitTestEnabled = Boolean(enabled);
-    updateMenuLabels();
-    await platformPort.tauriCall("set_hit_test_enabled", { enabled: state.hitTestEnabled });
-    scheduleNativeHitTestSync({ force: true });
-    statePort.scheduleSave(0);
+  let hitTestWrite = Promise.resolve();
+
+  function setHitTestEnabled(enabled) {
+    const requested = Boolean(enabled);
+    // Serialize native writes so an older completion cannot undo a newer choice.
+    const operation = hitTestWrite.then(async () => {
+      if (lifecycle.disposed || !platformPort.isTauriRuntime) {
+        return { ok: false, status: "unavailable", reason: "native_window_unavailable" };
+      }
+      try {
+        // Rust returns unit (null) on success. tauriCall also returns null on
+        // failure, so only the rejecting invoke boundary can confirm this write.
+        await platformPort.invoke("set_hit_test_enabled", { enabled: requested });
+      } catch (error) {
+        const reason = formatError(error);
+        if (!lifecycle.disposed) statusPort.setRuntimeStatus(`点击区域设置失败：${reason}`, { mode: "error" });
+        return { ok: false, status: "failed", reason };
+      }
+      if (lifecycle.disposed) return { ok: false, status: "unavailable", reason: "window_disposed" };
+      state.hitTestEnabled = requested;
+      updateMenuLabels();
+      scheduleNativeHitTestSync({ force: true });
+      statePort.scheduleSave(0);
+      return { ok: true, status: "completed" };
+    });
+    hitTestWrite = operation.catch(() => {});
+    return operation;
   }
 
   function setHitboxOverlay(enabled) {
@@ -955,6 +1003,7 @@ export function createWindowController({
     closePetWindow,
     quitAkane,
     openWorkspaceWindow,
+    openWorkbenchWindow,
     openShopWindow,
     openWorkshopWindow,
     setAlwaysOnTop,

@@ -12,15 +12,15 @@ from unittest.mock import Mock
 
 from capcore import CapabilityResult, InvocationContext
 from akane_plugin import EventBinding, EventReceipt, Plugin, PluginInvocationContext, ToolContext
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_resources import GeneratedFileResourceProvider
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_host import FakeEntryPoint
-from tests.test_plugin_resources import services, add_attachment
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.resources import GeneratedFileResourceProvider
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_host import FakeEntryPoint
+from tests.support.plugin_resources import services, add_attachment
 
 
 def publisher():
@@ -680,18 +680,18 @@ class SubscriptionPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def _start_with_turns(self, *plugins):
         """Start the real host with the real turn router attached before start."""
 
-        from companion_v01.durable_session_queue import DurableSessionWorkQueue
-        from companion_v01.plugin_agent_events import HostAgentEventRouter
-        from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-        from companion_v01.session_inbox import SessionInboxStore
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+        from companion_v01.conversation.requests import HostTurnRequests
+        from companion_v01.conversation.references import ConversationReferenceAuthority
+        from companion_v01.conversation.inbox.service import SessionInboxStore
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
 
         root = Path(tempfile.mkdtemp(prefix="akane-subscription-"))
         self.addCleanup(lambda: None)
         self.coordinator = TurnCoordinator()
         self.queue = DurableSessionWorkQueue(SessionInboxStore(root / "inbox.db"))
-        self.refs = PluginConversationReferenceAuthority(root / "refs.key", instance_id="test")
-        self.router = HostAgentEventRouter(self.refs.resolve)
+        self.refs = ConversationReferenceAuthority(root / "refs.key", instance_id="test")
+        self.router = HostTurnRequests(self.refs.resolve)
         self.router.bind_runtime(self.queue, self.coordinator)
 
         def configure(host):

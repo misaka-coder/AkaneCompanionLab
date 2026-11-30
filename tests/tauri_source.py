@@ -25,6 +25,10 @@ def production_sources() -> list[tuple[Path, str]]:
             name = declaration["name"]
             if name in {"test_support", "tests"} or name.endswith("_tests") or "cfg(test)" in declaration["attrs"]:
                 continue
+            explicit = re.search(r'#\[path\s*=\s*"([^"]+)"\]', declaration["attrs"])
+            if explicit:
+                children.append(path.parent / explicit[1])
+                continue
             child = directory / f"{name}.rs"
             children.append(child if child.exists() else directory / name / "mod.rs")
         pending.extend(reversed(children))

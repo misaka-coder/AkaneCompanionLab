@@ -9,14 +9,13 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from companion_v01.voice_runtime import (
-    AkaneVoiceRuntimeHost,
+from companion_v01.voice.host.runtime import AkaneVoiceRuntimeHost
+from companion_v01.voice.storage.artifacts import (
     FileVoiceAudioArtifactPort,
     FileVoiceTextArtifactPort,
-    SqliteVoiceRuntimeJournal,
-    VoiceCommandExecutionResult,
-    VoiceHostPortResult,
 )
+from companion_v01.voice.storage.journal import SqliteVoiceRuntimeJournal
+from companion_v01.voice.host.contracts import VoiceCommandExecutionResult, VoiceHostPortResult
 from voicecore import (
     initial_snapshot,
     snapshot_to_dict,

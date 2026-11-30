@@ -8,11 +8,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.care_shop_settings import create_shop_item, read_shop, update_shop_item
-from companion_v01.desktop_pet_character_resources import (
-    DesktopPetCharacterResourceService,
-    load_character_care_shop_items,
-)
+from companion_v01.care.shop_settings import create_shop_item, read_shop, update_shop_item
+from charpack_core.character_resources import DesktopPetCharacterResourceService
+from companion_v01.characters.pack_config import load_character_care_shop_items
 from companion_v01.channels.qq.cards.commerce import QQ_COMMERCE_PAGE_SIZE
 from companion_v01.channels.qq.cards.commerce import build_qq_commerce_card
 from companion_v01.channels.qq.cards.commerce import build_qq_shop_change_card

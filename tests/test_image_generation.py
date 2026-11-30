@@ -4,13 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.capability_registry import INSPECT_ATTACHMENT_TOOL_SPEC, LOAD_MATERIAL_TOOL_SPEC
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.image_materials import SessionImageMaterialResolver
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.tools.definitions.attachment import INSPECT_ATTACHMENT_TOOL_SPEC, LOAD_MATERIAL_TOOL_SPEC
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.materials.references.images import SessionImageMaterialResolver
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 from companion_v01.store import MemoryStore
-from companion_v01.tool_runtime import LoadMaterialToolHandler, ToolExecutionContext
+from companion_v01.tools.handlers.attachments import LoadMaterialToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nsynthetic-image-bytes"
@@ -21,8 +22,8 @@ class ImageMaterialTests(unittest.TestCase):
         inspect_description = INSPECT_ATTACHMENT_TOOL_SPEC.description
         load_description = LOAD_MATERIAL_TOOL_SPEC.description
 
-        self.assertIn("metadata and any existing summary", inspect_description)
-        self.assertIn("pass the exact returned handle to load_material", inspect_description)
+        self.assertIn("metadata and existing summary", inspect_description)
+        self.assertIn("require load_images with up to five exact returned handles", inspect_description)
         self.assertIn("original pixels", load_description)
         self.assertIn("regardless of who sent them", load_description)
 
@@ -84,7 +85,7 @@ class ImageMaterialTests(unittest.TestCase):
             )
 
             result = handler.execute(
-                call={"type": "load_material", "targets": [attachment["attachment_handle"]]},
+                call={"type": "load_images", "targets": [attachment["attachment_handle"]]},
                 context=context,
             )
             isolated = resolver.build_model_image_inputs(
@@ -93,7 +94,7 @@ class ImageMaterialTests(unittest.TestCase):
                 targets=[attachment["attachment_handle"]],
             )
 
-            self.assertEqual(result.tool_type, "load_material")
+            self.assertEqual(result.tool_type, "load_images")
             self.assertEqual(result.stream_events[0]["handles"], ["img_001"])
             self.assertEqual(len(result.model_image_inputs), 1)
             self.assertTrue(result.model_image_inputs[0]["data_url"].startswith("data:image/png;base64,"))
@@ -126,7 +127,7 @@ class ImageMaterialTests(unittest.TestCase):
             handler = LoadMaterialToolHandler(image_material_resolver=resolver)
 
             result = handler.execute(
-                call={"type": "load_material", "targets": [attachment["attachment_handle"]]},
+                call={"type": "load_images", "targets": [attachment["attachment_handle"]]},
                 context=ToolExecutionContext(
                     profile_user_id="user",
                     session_id="session",
@@ -140,7 +141,7 @@ class ImageMaterialTests(unittest.TestCase):
 
     def test_material_tool_publishes_precise_native_schema(self) -> None:
         handler = LoadMaterialToolHandler(image_material_resolver=object())
-        specs = build_openai_native_tool_specs({"load_material": handler}, allowed_tool_names={"load_material"})
+        specs = build_openai_native_tool_specs({"load_images": handler}, allowed_tool_names={"load_images"})
         schema = specs[0]["function"]["parameters"]
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(schema["properties"]["targets"]["maxItems"], 5)

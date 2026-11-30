@@ -9,23 +9,24 @@ import unittest
 from unittest.mock import Mock
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.host_jobs import HostJobStore
-from companion_v01.plugin_agent_events import HostAgentEventRouter
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_tasks import HostTaskProvider
-from companion_v01.session_inbox import SessionInboxStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.turn_coordination import TurnCoordinator
-from companion_v01.plugin_turn_intents import HostTurnResult
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_resources import services
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.conversation.requests import HostTurnRequests
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.host_services.tasks import HostTaskProvider
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.agent.controls.coordinator import TurnCoordinator
+from companion_v01.conversation.intents import HostTurnResult
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_resources import services
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,11 +40,11 @@ class InstalledSdkTurnGameTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self._close)
         root = Path(self.temporary.name)
         self.root = root
-        self.refs = PluginConversationReferenceAuthority(root / "conversation.key", instance_id="turn-game-test")
+        self.refs = ConversationReferenceAuthority(root / "conversation.key", instance_id="turn-game-test")
         self.store = SessionInboxStore(root / "inbox.db")
         self.queue = DurableSessionWorkQueue(self.store)
         self.coordinator = TurnCoordinator()
-        self.turns = HostAgentEventRouter(self.refs.resolve)
+        self.turns = HostTurnRequests(self.refs.resolve)
         self.turns.bind_runtime(self.queue, self.coordinator)
         self.turn_requests = []
 
@@ -66,7 +67,7 @@ class InstalledSdkTurnGameTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.bind_turn_router(self.turns)
         self.runtime.bind_task_provider(HostTaskProvider(self.jobs, generation_active=self.runtime.generation_active))
         self.engine = EngineFacade(
-            __import__("companion_v01.plugin_tool_bridge", fromlist=["PluginCapabilityToolBridge"]).PluginCapabilityToolBridge(
+            __import__('companion_v01.tools.handlers.plugins', fromlist=["PluginCapabilityToolBridge"]).PluginCapabilityToolBridge(
                 self.runtime,
                 config_base_dir=root,
                 conversation_ref_issuer=lambda context: self.refs.issue(context),

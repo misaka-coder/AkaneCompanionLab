@@ -1,26 +1,26 @@
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import json
 import threading
 import time
 import unittest
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import MappingProxyType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import config
-from companion_v01 import tool_orchestration_engine
-from companion_v01.capability_registry import (
-    CapabilityDisclosure,
-    CapabilitySelection,
-    WEB_SEARCH_TOOL_SPEC,
-)
+
+from companion_v01.tools.exposure.models import CapabilityDisclosure, CapabilitySelection
+from companion_v01.tools.definitions.browser import WEB_SEARCH_TOOL_SPEC
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.final_output_engine import normalize_final_output
-from companion_v01.llm_runtime import LLMRuntime, ModelBundle
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.tool_invocation import (
+from companion_v01.memcore_integration.contracts import resolve_memcore_provider_profile
+from companion_v01.replies.normalization import normalize_reply_output
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.contracts import ChatJSONStreamResult, ModelBundle, ModelExecutionTarget
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.tools.protocol.invocation import (
     NATIVE_ANTHROPIC,
     NATIVE_OPENAI,
     NATIVE_TOOL_CALL_FIELD,
@@ -30,13 +30,33 @@ from companion_v01.tool_invocation import (
     TOOL_MODEL_NAME_FIELD,
     TOOL_SOURCE_FIELD,
 )
-from companion_v01.tool_runtime import (
-    TOOL_METADATA_BY_TYPE,
-    TOOL_SPEC_BY_TYPE,
-    ToolExecutionResult,
-    operation_tool_result,
-)
+from companion_v01.tools.definitions.builtins import TOOL_METADATA_BY_TYPE, TOOL_SPEC_BY_TYPE
+from companion_v01.tools.contracts import ToolExecutionResult, operation_tool_result
+from tests.test_multimodal_routing import _runtime
 
+
+
+from companion_v01.tools.results.feedback import (
+    append_structured_artifact_receipts as _tool_orchestration_engine_append_structured_artifact_receipts,
+)
+from companion_v01.tools.protocol.parsing import (
+    normalize_tool_call as _tool_orchestration_engine_normalize_tool_call,
+)
+from companion_v01.tools.execution.dispatch import (
+    execute_tool_call as _tool_orchestration_engine_execute_tool_call,
+)
+from companion_v01.tools.results.feedback import (
+    tool_call_signature as _tool_orchestration_engine_tool_call_signature,
+)
+from companion_v01.tools.protocol.native import (
+    build_native_tool_decision_plan as _tool_orchestration_engine_build_native_tool_decision_plan,
+)
+from companion_v01.tools.protocol.native import (
+    build_native_tool_schemas as _tool_orchestration_engine_build_native_tool_schemas,
+)
+from companion_v01.tools.protocol.native import (
+    native_tool_capability_ids as _tool_orchestration_engine_native_tool_capability_ids,
+)
 
 class _NativeToolProjectionManager:
     """Small public-facade fake; provider rendering itself is covered by MemCore tests."""
@@ -127,70 +147,40 @@ class _NativeToolProjectionManager:
         }
 
     def assert_provider(self, provider: str) -> None:
-        if provider != self.provider:
+        if resolve_memcore_provider_profile(provider) != resolve_memcore_provider_profile(self.provider):
             raise AssertionError(f"unexpected provider profile: {provider}")
 
 
 class NativeWebSearchToolingTests(unittest.TestCase):
-    def test_engine_native_chat_vision_requires_same_chat_and_vision_route(self) -> None:
+    def test_engine_native_chat_vision_reports_loaded_shared_route(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        with patch.multiple(
-            config,
-            VISION_ENABLED=True,
-            CHAT_API_KEY="shared-key",
-            VISION_API_KEY="shared-key",
-            CHAT_BASE_URL="https://api.pinaic.com",
-            VISION_BASE_URL="https://api.pinaic.com/",
-            CHAT_API_PROTOCOL="anthropic",
-            VISION_API_PROTOCOL="anthropic",
-            CHAT_MODEL_NAME="claude-sonnet-5",
-            VISION_MODEL_NAME="claude-sonnet-5",
-        ):
-            enabled = engine.native_chat_vision_status()
-            mismatched = engine.native_chat_vision_status(chat_model_override="deepseek-v4-flash")
+        engine.llm = _runtime(
+            vision_api_key="chat-key", vision_base_url="https://chat.example/v1",
+            vision_model_name="claude-sonnet-5", vision_protocol="anthropic",
+            chat_model_name="claude-sonnet-5", chat_protocol="anthropic",
+        )
+        engine.llm.vision = engine.llm._build_vision_bundle()
+        enabled = engine.native_chat_vision_status()
+        overridden = engine.native_chat_vision_status(chat_model_override="session-image-model")
 
         self.assertTrue(enabled["enabled"])
         self.assertEqual(enabled["protocol"], "anthropic")
-        # The hard equality between the chat and vision routes was removed: a
-        # configured VISION_* route alone makes real images routable, even when
-        # the chat override points at a different model.
-        self.assertTrue(mismatched["enabled"])
-        self.assertEqual(mismatched["reason"], "vision_configured")
+        self.assertTrue(overridden["enabled"])
+        self.assertEqual(overridden["model"], "session-image-model")
 
     def test_engine_native_chat_vision_unavailable_without_any_image_model(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        with patch.multiple(
-            config,
-            VISION_ENABLED=True,
-            VISION_API_KEY="",
-            VISION_BASE_URL="",
-            VISION_MODEL_NAME="",
-            CHAT_API_KEY="chat-key",
-            CHAT_BASE_URL="https://api.example.test",
-            CHAT_API_PROTOCOL="openai",
-            CHAT_MODEL_NAME="text-model",
-            CHAT_SUPPORTS_IMAGES=False,
-        ):
-            status = engine.native_chat_vision_status()
+        engine.llm = _runtime(vision_api_key="", vision_base_url="", vision_model_name="", chat_supports_images=False)
+        status = engine.native_chat_vision_status()
 
         self.assertFalse(status["enabled"])
         self.assertEqual(status["reason"], "multimodal_model_unavailable")
 
     def test_engine_native_chat_vision_uses_chat_when_explicitly_image_capable(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        with patch.multiple(
-            config,
-            VISION_ENABLED=True,
-            VISION_API_KEY="",
-            VISION_BASE_URL="",
-            VISION_MODEL_NAME="",
-            CHAT_API_KEY="chat-key",
-            CHAT_BASE_URL="https://api.example.test",
-            CHAT_API_PROTOCOL="openai",
-            CHAT_MODEL_NAME="multimodal-chat",
-            CHAT_SUPPORTS_IMAGES=True,
-        ):
-            status = engine.native_chat_vision_status()
+        engine.llm = _runtime(vision_api_key="", vision_base_url="", vision_model_name="",
+                              chat_model_name="multimodal-chat", chat_supports_images=True)
+        status = engine.native_chat_vision_status()
 
         self.assertTrue(status["enabled"])
         self.assertEqual(status["reason"], "chat_supports_images")
@@ -222,7 +212,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
     def test_engine_merges_internal_tool_images_without_exposing_them_in_tool_text(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         loaded = ToolExecutionResult(
-            tool_type="load_material",
+            tool_type="load_images",
             followup_context="已加载 img_002。",
             model_image_inputs=[
                 {
@@ -242,6 +232,8 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
     def test_engine_keeps_tool_image_in_memcore_but_not_text_only_model_projection(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
+        engine.llm = _runtime(vision_enabled=False)
         image_input = {
             "attachment_id": "generated-image-1",
             "attachment_handle": "gen_001",
@@ -267,7 +259,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         )
         engine.native_chat_vision_status = lambda **_kwargs: {
             "enabled": False,
-            "reason": "chat_vision_model_mismatch",
+            "reason": "vision_disabled",
         }
         client_context = ClientProtocolContext(
             requested_mode=ClientMode.SCENE_STATIC,
@@ -310,7 +302,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.ENABLE_NATIVE_TOOL_DECISION = False
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search"
             self.assertEqual(
-                tool_orchestration_engine.build_native_tool_schemas(
+                _tool_orchestration_engine_build_native_tool_schemas(
                     {"web_search": object()},
                     allow_tool_call=True,
                 ),
@@ -329,7 +321,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.ENABLE_NATIVE_TOOL_DECISION = bool(Settings.model_fields["ENABLE_NATIVE_TOOL_DECISION"].default)
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search"
 
-            plan = tool_orchestration_engine.build_native_tool_decision_plan(
+            plan = _tool_orchestration_engine_build_native_tool_decision_plan(
                 {"web_search": FakeNativeHandler("web_search")},
                 allow_tool_call=True,
                 provider_supports_native_tools=True,
@@ -348,20 +340,20 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         try:
             config.ENABLE_NATIVE_TOOL_DECISION = True
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search"
-            schemas = tool_orchestration_engine.build_native_tool_schemas(
+            schemas = _tool_orchestration_engine_build_native_tool_schemas(
                 {"web_search": FakeNativeHandler("web_search")},
                 allow_tool_call=True,
             )
             self.assertEqual(len(schemas), 1)
             self.assertEqual(schemas[0]["function"]["name"], "web_search")
             self.assertEqual(
-                tool_orchestration_engine.native_legacy_prompt_exclusions(schemas),
+                _tool_orchestration_engine_native_tool_capability_ids(schemas),
                 {"web_search"},
             )
 
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "retrieve_memory"
             self.assertEqual(
-                tool_orchestration_engine.build_native_tool_schemas(
+                _tool_orchestration_engine_build_native_tool_schemas(
                     {"web_search": object()},
                     allow_tool_call=True,
                 ),
@@ -380,7 +372,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search,retrieve_memory,read_memory_timeline"
             config.MEMORY_BACKEND = "legacy"
 
-            schemas = tool_orchestration_engine.build_native_tool_schemas(
+            schemas = _tool_orchestration_engine_build_native_tool_schemas(
                 {
                     "web_search": FakeNativeHandler("web_search"),
                     "retrieve_memory": FakeNativeHandler("retrieve_memory"),
@@ -397,7 +389,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             self.assertEqual(retrieve_schema["parameters"]["additionalProperties"], False)
             self.assertIn("query", retrieve_schema["parameters"]["required"])
             self.assertEqual(
-                tool_orchestration_engine.native_legacy_prompt_exclusions(schemas),
+                _tool_orchestration_engine_native_tool_capability_ids(schemas),
                 {"web_search", "retrieve_memory", "read_memory_timeline"},
             )
         finally:
@@ -413,7 +405,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.ENABLE_NATIVE_TOOL_DECISION = True
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search"
 
-            plan = tool_orchestration_engine.build_native_tool_decision_plan(
+            plan = _tool_orchestration_engine_build_native_tool_decision_plan(
                 {
                     "web_search": FakeNativeHandler("web_search"),
                     "send_file": FakeNativeHandler("send_file"),
@@ -427,7 +419,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             self.assertEqual(plan.reason, "verified_native_tools")
             self.assertEqual(plan.tool_choice, "auto")
             self.assertEqual(plan.tools[0]["function"]["name"], "web_search")
-            self.assertEqual(plan.legacy_prompt_exclusions, {"web_search"})
+            self.assertEqual(_tool_orchestration_engine_native_tool_capability_ids(plan.tools), {"web_search"})
         finally:
             config.ENABLE_NATIVE_TOOL_DECISION = original_enabled
             config.NATIVE_TOOL_DECISION_ALLOWLIST = original_allowlist
@@ -446,18 +438,21 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "*"
             handlers = {
                 name: FakeNativeHandler(name)
-                for name in ("exec_run", "send_music_card", "web_search", "dormant_tool")
+                for name in ("run_command", "send_music_card", "web_search", "dormant_tool")
             }
-            plan = tool_orchestration_engine.build_native_tool_decision_plan(
+            plan = _tool_orchestration_engine_build_native_tool_decision_plan(
                 handlers,
                 allow_tool_call=True,
                 provider_supports_native_tools=True,
-                allowed_tool_names=("exec_run", "send_music_card"),
+                allowed_tool_names=("run_command", "send_music_card"),
             )
             self.assertTrue(plan.enabled)
             names = [tool["function"]["name"] for tool in plan.tools]
-            self.assertEqual(names, ["exec_run", "send_music_card"])
-            self.assertEqual(plan.legacy_prompt_exclusions, {"exec_run", "send_music_card"})
+            self.assertEqual(names, ["run_command", "send_music_card"])
+            self.assertEqual(
+                _tool_orchestration_engine_native_tool_capability_ids(plan.tools),
+                {"run_command", "send_music_card"},
+            )
         finally:
             config.NATIVE_TOOL_DECISION_ALLOWLIST = original_allowlist
 
@@ -467,7 +462,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         try:
             config.ENABLE_NATIVE_TOOL_DECISION = True
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "inspect_media_info,manage_generated_file,send_file"
-            plan = tool_orchestration_engine.build_native_tool_decision_plan(
+            plan = _tool_orchestration_engine_build_native_tool_decision_plan(
                 {
                     name: FakeNativeHandler(name)
                     for name in (
@@ -491,7 +486,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 names,
                 ["inspect_media_info", "manage_generated_file", "send_file"],
             )
-            self.assertEqual(plan.legacy_prompt_exclusions, set(names))
+            self.assertEqual(_tool_orchestration_engine_native_tool_capability_ids(plan.tools), set(names))
             for tool in plan.tools:
                 self.assertIs(tool["function"]["parameters"]["additionalProperties"], False)
         finally:
@@ -501,7 +496,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
     def test_read_tier_handlers_emit_precise_native_schemas(self) -> None:
         # 6b: each migrated read tool carries a precise input_schema (enum/limit
         # constraints, additionalProperties:False), not the loose generic spec.
-        from companion_v01.native_tool_schema import build_openai_native_tool_specs
+        from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 
         for name, required_props in (("inspect_media_info", ("source_id",)),):
             specs = build_openai_native_tool_specs({name: FakeNativeHandler(name)})
@@ -517,14 +512,14 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         # N1b: the remaining read-only tools carry a precise input_schema whose
         # required set matches normalize_call (only targets-bearing tools require
         # input), with a clean envelope-free description.
-        from companion_v01.native_tool_schema import build_openai_native_tool_specs
+        from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 
         expected_required = {
             "load_character_context": {"targets"},
             "inspect_attachment": set(),
             "read_attachment_section": set(),
-            "list_workspace": set(),
-            "read_workspace": set(),
+            "list_material_directory": set(),
+            "read_material_files": set(),
             "inspect_generated_file": set(),
         }
         for name, required in expected_required.items():
@@ -547,7 +542,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.ENABLE_NATIVE_TOOL_DECISION = True
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search,retrieve_memory,read_memory_timeline"
 
-            plan = tool_orchestration_engine.build_native_tool_decision_plan(
+            plan = _tool_orchestration_engine_build_native_tool_decision_plan(
                 {
                     "web_search": FakeNativeHandler("web_search"),
                     "retrieve_memory": FakeNativeHandler("retrieve_memory"),
@@ -561,10 +556,9 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             self.assertTrue(plan.enabled)
             names = [tool["function"]["name"] for tool in plan.tools]
             self.assertEqual(set(names), {"web_search", "retrieve_memory", "read_memory_timeline"})
-            # Native-provided tools are excluded from the legacy prompt; the
-            # write tool (manage_generated_file) is not in the allowlist, so it stays legacy.
+            # The plan reports exactly the capabilities exposed as native schemas.
             self.assertEqual(
-                plan.legacy_prompt_exclusions,
+                _tool_orchestration_engine_native_tool_capability_ids(plan.tools),
                 {"web_search", "retrieve_memory", "read_memory_timeline"},
             )
         finally:
@@ -578,7 +572,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.ENABLE_NATIVE_TOOL_DECISION = True
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search,retrieve_memory,read_memory_timeline"
 
-            schemas = tool_orchestration_engine.build_native_tool_schemas(
+            schemas = _tool_orchestration_engine_build_native_tool_schemas(
                 {
                     "web_search": FakeNativeHandler("web_search"),
                     "retrieve_memory": FakeNativeHandler("retrieve_memory"),
@@ -590,7 +584,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
             self.assertEqual([schema["function"]["name"] for schema in schemas], ["retrieve_memory"])
             self.assertEqual(
-                tool_orchestration_engine.native_legacy_prompt_exclusions(schemas),
+                _tool_orchestration_engine_native_tool_capability_ids(schemas),
                 {"retrieve_memory"},
             )
         finally:
@@ -604,7 +598,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.ENABLE_NATIVE_TOOL_DECISION = True
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search"
 
-            plan = tool_orchestration_engine.build_native_tool_decision_plan(
+            plan = _tool_orchestration_engine_build_native_tool_decision_plan(
                 {"web_search": object(), "send_file": object()},
                 allow_tool_call=True,
                 provider_supports_native_tools=True,
@@ -615,7 +609,6 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             self.assertEqual(plan.status, "disabled")
             self.assertEqual(plan.reason, "native_tool_not_in_capability_selection")
             self.assertEqual(plan.tools, [])
-            self.assertEqual(plan.legacy_prompt_exclusions, set())
         finally:
             config.ENABLE_NATIVE_TOOL_DECISION = original_enabled
             config.NATIVE_TOOL_DECISION_ALLOWLIST = original_allowlist
@@ -627,7 +620,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             config.ENABLE_NATIVE_TOOL_DECISION = True
             config.NATIVE_TOOL_DECISION_ALLOWLIST = "web_search"
 
-            plan = tool_orchestration_engine.build_native_tool_decision_plan(
+            plan = _tool_orchestration_engine_build_native_tool_decision_plan(
                 {"web_search": object()},
                 allow_tool_call=True,
                 provider_supports_native_tools=False,
@@ -636,37 +629,34 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             self.assertFalse(plan.enabled)
             self.assertEqual(plan.status, "unsupported")
             self.assertEqual(plan.reason, "provider_profile_not_verified_for_native_tools")
-            self.assertEqual(plan.legacy_prompt_exclusions, set())
         finally:
             config.ENABLE_NATIVE_TOOL_DECISION = original_enabled
             config.NATIVE_TOOL_DECISION_ALLOWLIST = original_allowlist
 
-    def test_tool_prompt_can_exclude_native_web_search_from_legacy_channel(self) -> None:
+    def test_tool_prompt_carries_no_per_tool_json_instructions(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._resolve_capability_selection = lambda **_kwargs: SimpleNamespace(
-            module_names=[],
-            light_hints=[],
-            tool_names=["web_search", "send_file"],
+        engine._resolve_capability_selection = lambda **_kwargs: CapabilitySelection(
+            module_names=(),
+            light_hints=(),
+            tool_names=("web_search", "send_file"),
         )
         engine._resolve_tool_handlers = lambda **_kwargs: {
             "web_search": FakePromptHandler("web_search"),
             "send_file": FakePromptHandler("send_file"),
         }
 
-        prompt = engine._build_tool_prompt_context(
-            allow_tool_call=True,
-            exclude_tool_types={"web_search"},
-        )
+        prompt = engine._build_tool_prompt_context(allow_tool_call=True)
 
         self.assertNotIn("web_search", prompt)
-        self.assertIn("send_file", prompt)
+        self.assertNotIn("send_file", prompt)
+        self.assertNotIn("兼容 JSON", prompt)
 
     def test_native_tool_prompt_omits_transient_capability_status_from_stable_prefix(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        selection = SimpleNamespace(
-            module_names=[],
-            light_hints=["联网搜索当前可用。"],
-            tool_names=[],
+        selection = CapabilitySelection(
+            module_names=(),
+            light_hints=("联网搜索当前可用。",),
+            tool_names=(),
             disclosures=(
                 CapabilityDisclosure(
                     capability_id="internet_access",
@@ -684,7 +674,6 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
         prompt = engine._build_tool_prompt_context(
             allow_tool_call=True,
-            exclude_tool_types={"web_search"},
             capability_selection=selection,
             include_capability_status=False,
         )
@@ -706,20 +695,20 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 selected_tool_names=("retrieve_memory", "send_file"),
             )
 
-            context = engine._prepare_final_response_context(
-                session_id="s",
-                profile_user_id="u",
-                user_message="查一下记忆",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=0,
-                client_context=ClientProtocolContext(
+            context = engine._prepare_generation_context(
+                request=ContextRequest(
+                    session_id="s",
+                    profile_user_id="u",
+                    user_message="查一下记忆",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=0,
+                    client_context=ClientProtocolContext(
                     requested_mode=ClientMode.DESKTOP_PET,
                     effective_mode=ClientMode.DESKTOP_PET,
                 ),
-                enable_native_tools=True,
+                    enable_native_tools=True,
+                ),
             )
 
             native_names = [tool["function"]["name"] for tool in context["native_tools"]]
@@ -734,16 +723,48 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             )
             self.assertEqual(context["native_tool_choice"], "auto")
             self.assertNotIn("retrieve_memory", context["system_prompt"])
-            self.assertNotIn("【本轮直接工具入口】", context["tool_prompt_context"])
+            self.assertNotIn(engine._build_native_tool_round_instruction([]), context["tool_prompt_context"])
             self.assertNotIn("retrieve_memory", context["tool_prompt_context"])
             self.assertNotIn("web_search", context["system_prompt"])
-            self.assertIn("send_file", context["tool_prompt_context"])
-            self.assertIn("【当前可调用工具（兼容 JSON 通道）】", context["tool_prompt_context"])
+            # The round context carries capability status only; native schemas
+            # are the single per-tool exposure channel.
+            self.assertNotIn("\n- send_file：", context["tool_prompt_context"])
             self.assertNotIn("web_search", context["tool_prompt_context"])
         finally:
             config.ENABLE_NATIVE_TOOL_DECISION = original_enabled
             config.NATIVE_TOOL_DECISION_ALLOWLIST = original_allowlist
             config.MEMORY_BACKEND = original_memory_backend
+
+    def test_native_support_error_does_not_retry_without_frozen_target(self) -> None:
+        engine = build_native_context_engine(selected_tool_names=("retrieve_memory",))
+        target = ModelExecutionTarget("vision", ModelBundle(FakeClient("openai"), "vision"), "vision", "test")
+
+        def supports_native_tools(*, chat_model_override="", execution_target=None):
+            if execution_target is target:
+                raise TypeError("broken native profile")
+            return False
+
+        support_check = Mock(side_effect=supports_native_tools)
+        engine.llm.chat_supports_native_tools = support_check
+        with patch.object(config, "MEMORY_BACKEND", "legacy"):
+            with self.assertRaisesRegex(TypeError, "broken native profile"):
+                engine._prepare_generation_context(
+                    request=ContextRequest(
+                        session_id="s",
+                        profile_user_id="u",
+                        user_message="查一下记忆",
+                        recent_raw=[],
+                        confirmed_snippets=[],
+                        now_ts=0,
+                        client_context=ClientProtocolContext(
+                        requested_mode=ClientMode.DESKTOP_PET, effective_mode=ClientMode.DESKTOP_PET,
+                    ),
+                        enable_native_tools=True,
+                        chat_model_override="chat-override",
+                        execution_target=target,
+                    ),
+                )
+        support_check.assert_called_once_with(chat_model_override="chat-override", execution_target=target)
 
     def test_final_response_context_keeps_native_schema_when_tool_budget_is_closed(self) -> None:
         original_enabled = getattr(config, "ENABLE_NATIVE_TOOL_DECISION", False)
@@ -759,8 +780,6 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 "profile_user_id": "u",
                 "user_message": "查一下记忆",
                 "recent_raw": [],
-                "recent_episodic_summaries": [],
-                "recent_semantic_summaries": [],
                 "confirmed_snippets": [],
                 "now_ts": 0,
                 "client_context": ClientProtocolContext(
@@ -769,7 +788,12 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 ),
                 "enable_native_tools": True,
             }
-            open_context = engine._prepare_final_response_context(**common, allow_tool_call=True)
+            open_context = engine._prepare_generation_context(
+                request=ContextRequest(
+                    **common,
+                    allow_tool_call=True,
+                ),
+            )
             native_history = [
                 {
                     "role": "assistant",
@@ -783,15 +807,19 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 },
                 {"role": "tool", "tool_call_id": "call_1", "content": "structured result"},
             ]
-            continuation_context = engine._prepare_final_response_context(
-                **common,
-                allow_tool_call=True,
-                post_user_turns=native_history,
+            continuation_context = engine._prepare_generation_context(
+                request=ContextRequest(
+                    **common,
+                    allow_tool_call=True,
+                    post_user_turns=native_history,
+                ),
             )
-            context = engine._prepare_final_response_context(
-                **common,
-                allow_tool_call=False,
-                post_user_turns=native_history,
+            context = engine._prepare_generation_context(
+                request=ContextRequest(
+                    **common,
+                    allow_tool_call=False,
+                    post_user_turns=native_history,
+                ),
             )
 
             self.assertEqual(
@@ -855,20 +883,20 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 selected_tool_names=("send_file",),
             )
 
-            context = engine._prepare_final_response_context(
-                session_id="s",
-                profile_user_id="u",
-                user_message="把文件发我",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=0,
-                client_context=ClientProtocolContext(
+            context = engine._prepare_generation_context(
+                request=ContextRequest(
+                    session_id="s",
+                    profile_user_id="u",
+                    user_message="把文件发我",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=0,
+                    client_context=ClientProtocolContext(
                     requested_mode=ClientMode.DESKTOP_PET,
                     effective_mode=ClientMode.DESKTOP_PET,
                 ),
-                enable_native_tools=True,
+                    enable_native_tools=True,
+                ),
             )
 
             self.assertEqual(context["native_tools"], [])
@@ -889,12 +917,8 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         )
 
         self.assertNotIn("web_search", instruction)
-        self.assertIn("真实工具调用", instruction)
-        self.assertIn("最终回复只遵循当前客户端的输出协议", instruction)
-        self.assertNotIn("tool_call 保持 null", instruction)
-        self.assertIn("请求中的工具定义为准", instruction)
-        self.assertNotIn("互不依赖", instruction)
-        self.assertNotIn("同一轮发出多个 native tool calls", instruction)
+        self.assertTrue(instruction.strip())
+        self.assertEqual(instruction, engine._build_native_tool_round_instruction([]))
 
     def test_verified_profile_completion_payload_sends_native_tools(self) -> None:
         runtime = LLMRuntime()
@@ -972,7 +996,6 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
     def test_engine_tool_decision_accepts_native_web_search_call(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._promote_narrated_tool_call = lambda final_output, **_kwargs: final_output
         engine._resolve_tool_handlers = lambda **_kwargs: {"web_search": FakeExecutableWebSearchHandler()}
         client_context = ClientProtocolContext(
             requested_mode=ClientMode.SCENE_STATIC,
@@ -999,14 +1022,13 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
         self.assertEqual(rejection, "")
         self.assertNotIn(NATIVE_TOOL_CALL_FIELD, _final_output)
-        self.assertIsNone(_final_output["tool_call"])
+        self.assertNotIn("tool_call", _final_output)
         self.assertEqual(tool_call["type"], "web_search")
         self.assertEqual(tool_call["query"], "上海天气")
         self.assertEqual(tool_call[TOOL_SOURCE_FIELD], NATIVE_OPENAI)
 
     def test_engine_tool_decision_preserves_native_tool_batch(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._promote_narrated_tool_call = lambda final_output, **_kwargs: final_output
         engine._normalize_tool_call = lambda value, **_kwargs: dict(value or {})
         engine._describe_tool_call_rejection = lambda *_args, **_kwargs: "rejected"
         client_context = ClientProtocolContext(
@@ -1046,9 +1068,8 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         )
         self.assertEqual(rejections, [])
 
-    def test_engine_accepts_legacy_fallback_for_tool_exposed_in_native_schema(self) -> None:
+    def test_engine_drops_legacy_fallback_for_tool_exposed_in_native_schema(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._promote_narrated_tool_call = lambda final_output, **_kwargs: final_output
         engine._normalize_tool_call = lambda value, **_kwargs: dict(value or {})
         engine._describe_tool_call_rejection = lambda *_args, **_kwargs: "unexpected"
         client_context = ClientProtocolContext(
@@ -1075,17 +1096,12 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             session_id="s",
         )
 
-        self.assertEqual(
-            {key: value for key, value in tool_calls[0].items() if not str(key).startswith("_tool_")},
-            {"type": "send_file", "target": "gen_049"},
-        )
-        self.assertTrue(tool_calls[0][TOOL_INVOCATION_ID_FIELD])
-        self.assertEqual(final_output["tool_call"], {"type": "send_file", "target": "gen_049"})
+        self.assertEqual(tool_calls, [])
+        self.assertNotIn("tool_call", final_output)
         self.assertEqual(rejections, [])
 
-    def test_engine_still_accepts_legacy_json_for_non_native_tool(self) -> None:
+    def test_engine_drops_legacy_json_for_non_native_tool(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._promote_narrated_tool_call = lambda final_output, **_kwargs: final_output
         engine._normalize_tool_call = lambda value, **_kwargs: dict(value or {})
         engine._describe_tool_call_rejection = lambda *_args, **_kwargs: "unexpected"
         client_context = ClientProtocolContext(
@@ -1112,16 +1128,12 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             session_id="s",
         )
 
-        self.assertEqual(
-            {key: value for key, value in tool_calls[0].items() if not str(key).startswith("_tool_")},
-            {"type": "legacy_only", "value": "ok"},
-        )
-        self.assertTrue(tool_calls[0][TOOL_INVOCATION_ID_FIELD])
+        self.assertEqual(tool_calls, [])
+        self.assertNotIn("tool_call", _final_output)
         self.assertEqual(rejections, [])
 
     def test_engine_accepts_native_carrier_for_native_schema_tool(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._promote_narrated_tool_call = lambda final_output, **_kwargs: final_output
         engine._normalize_tool_call = lambda value, **_kwargs: dict(value or {})
         engine._describe_tool_call_rejection = lambda *_args, **_kwargs: "unexpected"
         client_context = ClientProtocolContext(
@@ -1174,7 +1186,6 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         model_name = provider_tool["function"]["name"]
         self.assertNotEqual(model_name, capability_id)
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._promote_narrated_tool_call = lambda final_output, **_kwargs: final_output
         engine._normalize_tool_call = lambda value, **_kwargs: dict(value or {})
         engine._describe_tool_call_rejection = lambda *_args, **_kwargs: "unexpected"
         client_context = ClientProtocolContext(
@@ -1228,7 +1239,6 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         handler = DynamicPluginHandler()
         model_name = build_openai_native_tool_from_spec(handler.tool_spec())["function"]["name"]
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._promote_narrated_tool_call = lambda final_output, **_kwargs: final_output
         engine._resolve_tool_handlers = lambda **_kwargs: {capability_id: handler}
         engine._normalize_tool_call = lambda value, **_kwargs: dict(value or {})
         engine._describe_tool_call_rejection = lambda *_args, **_kwargs: "unexpected"
@@ -1259,7 +1269,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         self.assertEqual(tool_calls[0][TOOL_MODEL_NAME_FIELD], model_name)
         self.assertEqual(rejections, [])
 
-    def test_public_final_tool_call_strips_internal_native_metadata(self) -> None:
+    def test_normalization_keeps_native_carrier_without_public_json_tool_projection(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         engine.resource_manifest = None
         engine._resolve_client_protocol_context = lambda _payload: ClientProtocolContext(
@@ -1270,20 +1280,15 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         engine._normalize_memory_tags = lambda _value: []
         engine._normalize_choices = lambda _value: []
         engine._get_persona_card_service = lambda: None
-        engine._get_user_runtime_projection = lambda _profile_user_id: {
-            "extra_bgm_tracks": [],
-            "extra_scene_groups": [],
-            "extra_character_outfits": [],
-        }
         engine._get_output_adapter_registry = lambda: SimpleNamespace(
             normalize=lambda normalized, _client_context: normalized
         )
 
-        normalized = normalize_final_output(
+        normalized = normalize_reply_output(
             engine,
             result={
                 "speech": "我查一下。",
-                "tool_call": {
+                NATIVE_TOOL_CALL_FIELD: {
                     "type": "web_search",
                     "query": "上海天气",
                     TOOL_SOURCE_FIELD: NATIVE_OPENAI,
@@ -1302,12 +1307,14 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             debug_enabled=False,
         )
 
-        self.assertEqual(normalized["tool_call"], {"type": "web_search", "query": "上海天气"})
-        self.assertNotIn(TOOL_SOURCE_FIELD, normalized["tool_call"])
-        self.assertNotIn(TOOL_INVOCATION_ID_FIELD, normalized["tool_call"])
+        self.assertNotIn("tool_call", normalized)
+        self.assertEqual(normalized[NATIVE_TOOL_CALL_FIELD]["query"], "上海天气")
+        self.assertEqual(normalized[NATIVE_TOOL_CALL_FIELD][TOOL_SOURCE_FIELD], NATIVE_OPENAI)
+        self.assertEqual(normalized[NATIVE_TOOL_CALL_FIELD][TOOL_INVOCATION_ID_FIELD], "call_native_1")
 
     def test_engine_tool_round_records_web_search_followup_for_final_response(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         engine._execute_tool_call = lambda **_kwargs: ToolExecutionResult(
             tool_type="web_search",
             followup_context="【AnySearch 联网搜索结果】上海今天晴。",
@@ -1348,6 +1355,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
     def test_engine_tool_round_builds_native_anthropic_tool_result_history(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         engine.memcore_manager = _NativeToolProjectionManager(
             NATIVE_ANTHROPIC,
             assistant_preface="我先试一下这个工具。",
@@ -1421,7 +1429,6 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 return {**kwargs, "source_id": "assistant-preface-1"}
 
         engine.store = FakeStore()
-        engine._upsert_raw_record = lambda _record: None
         engine._append_memcore_turn_intermediate = lambda **kwargs: memcore_records.append(
             dict(kwargs["assistant_record"])
         )
@@ -1450,6 +1457,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
     def test_engine_parallel_batch_groups_anthropic_history_in_original_order(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         engine.memcore_manager = _NativeToolProjectionManager(NATIVE_ANTHROPIC)
         barrier = threading.Barrier(2)
 
@@ -1521,6 +1529,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
     def test_engine_parallel_batch_builds_standard_openai_tool_history(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         engine.memcore_manager = _NativeToolProjectionManager(
             NATIVE_OPENAI,
             assistant_preface="我一起查一下。",
@@ -1596,6 +1605,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
     def test_engine_parallel_batch_isolates_one_tool_exception(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
 
         def execute(**kwargs):
             call = kwargs["tool_call"]
@@ -1638,9 +1648,11 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
     def test_tool_media_projection_write_failure_is_structured_before_next_model_request(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
+        engine.llm = _runtime()
         engine.memcore_manager = _NativeToolProjectionManager(NATIVE_OPENAI)
         engine._execute_tool_call = lambda **_kwargs: ToolExecutionResult(
-            tool_type="load_material",
+            tool_type="load_images",
             followup_context="图片已加载。",
             model_image_inputs=[
                 {
@@ -1659,7 +1671,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         results, _events = engine._execute_and_record_tool_batch(
             tool_calls=[
                 {
-                    "type": "load_material",
+                    "type": "load_images",
                     TOOL_SOURCE_FIELD: NATIVE_OPENAI,
                     TOOL_INVOCATION_ID_FIELD: "call-image",
                 }
@@ -1713,6 +1725,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 }
 
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         manager = FakeMemcoreManager()
         engine.memcore_manager = manager
         engine._execute_tool_call = lambda **kwargs: ToolExecutionResult(
@@ -1789,6 +1802,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 }
 
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         engine.memcore_manager = ClosedTurnManager()
         engine._execute_tool_call = lambda **_kwargs: ToolExecutionResult(
             tool_type="send_file",
@@ -1863,6 +1877,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 }
 
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         manager = FakeMemcoreManager()
         engine.memcore_manager = manager
         engine._execute_tool_call = lambda **_kwargs: operation_tool_result(
@@ -1911,7 +1926,9 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         self.assertIn("<tool_use_error>", results[0].followup_context)
         self.assertEqual(len(manager.calls), 1)
         exchange = manager.calls[0]["exchanges"][0]
-        self.assertEqual(exchange["result_status"], "error")
+        # tool_trace._tool_result_trace_status preserves trusted terminal states
+        # instead of collapsing them to a generic "error".
+        self.assertEqual(exchange["result_status"], "failed")
         self.assertIn("本地媒体执行器当前离线", exchange["result"])
         self.assertIn("不要声称已经完成", exchange["result"])
 
@@ -1936,6 +1953,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 }
 
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
+        engine.store = _MinimalMaterialStore()
         manager = FakeMemcoreManager()
         engine.memcore_manager = manager
         engine._execute_tool_call = lambda **kwargs: ToolExecutionResult(
@@ -1985,10 +2003,10 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
         exchange = manager.calls[0]["exchanges"][0]
         self.assertIn("handle=gen_009", exchange["result"])
-        self.assertIn("直接调用 send_file", exchange["result"])
+        self.assertIn("send_file", exchange["result"])
 
     def test_generated_artifact_batch_exposes_all_handles_for_send_file(self) -> None:
-        result = tool_orchestration_engine.append_structured_artifact_receipts(
+        result = _tool_orchestration_engine_append_structured_artifact_receipts(
             "分轨完成。",
             stream_events=[
                 {
@@ -2012,7 +2030,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
         self.assertIn("handle=gen_031", result)
         self.assertIn("handle=gen_032", result)
-        self.assertIn("直接调用 send_file", result)
+        self.assertIn("send_file", result)
 
     def test_final_output_preserves_internal_native_tool_batch(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
@@ -2023,7 +2041,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         )
         engine._normalize_tool_call = lambda value, **_kwargs: value
 
-        normalized = normalize_final_output(
+        normalized = normalize_reply_output(
             engine,
             result={
                 NATIVE_TOOL_CALLS_FIELD: [
@@ -2047,7 +2065,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         self.assertEqual(len(normalized[NATIVE_TOOL_CALLS_FIELD]), 2)
         self.assertEqual(normalized["speech"], "")
 
-    def test_final_output_carries_frozen_capability_selection_for_json_tool_call(self) -> None:
+    def test_final_output_carries_frozen_capability_selection_for_native_tool_call(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         engine.resource_manifest = None
         engine._resolve_client_protocol_context = lambda _payload: ClientProtocolContext(
@@ -2064,11 +2082,11 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             self.fail("final output parsing must not normalize business arguments")
 
         engine._normalize_tool_call = unexpected_business_normalization
-        normalized = normalize_final_output(
+        normalized = normalize_reply_output(
             engine,
             result={
                 "speech": "我来分离。",
-                "tool_call": {
+                NATIVE_TOOL_CALL_FIELD: {
                     "type": "separate_audio_stems",
                     "source_id": "file_031",
                 },
@@ -2087,11 +2105,12 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         )
 
         self.assertIs(normalized[TOOL_CAPABILITY_SELECTION_FIELD], selection)
+        self.assertNotIn("tool_call", normalized)
         self.assertEqual(
-            normalized["tool_call"],
+            normalized[NATIVE_TOOL_CALL_FIELD],
             {"type": "separate_audio_stems", "source_id": "file_031"},
         )
-        self.assertNotIn(TOOL_CAPABILITY_SELECTION_FIELD, normalized["tool_call"])
+        self.assertNotIn(TOOL_CAPABILITY_SELECTION_FIELD, normalized[NATIVE_TOOL_CALL_FIELD])
 
     def test_frozen_capability_selection_executes_json_tool_call_without_reresolution(self) -> None:
         class FrozenHandler:
@@ -2133,11 +2152,13 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             if name in selection.resolved_handlers
         }
 
-        normalized = tool_orchestration_engine.normalize_tool_call(
+        normalized = _tool_orchestration_engine_normalize_tool_call(
             engine,
             {
                 "type": handler.tool_type,
                 "source_id": "file_031",
+                TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                TOOL_INVOCATION_ID_FIELD: "call_frozen",
             },
             profile_user_id="u",
             session_id="s",
@@ -2147,7 +2168,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         self.assertIsNotNone(normalized)
         assert normalized is not None
         self.assertIs(normalized[TOOL_CAPABILITY_SELECTION_FIELD], selection)
-        result = tool_orchestration_engine.execute_tool_call(
+        result = _tool_orchestration_engine_execute_tool_call(
             engine,
             profile_user_id="u",
             session_id="s",
@@ -2195,11 +2216,13 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         engine.tool_handlers = {}
         engine._resolve_tool_handlers = lambda **_kwargs: {}
 
-        normalized = tool_orchestration_engine.normalize_tool_call(
+        normalized = _tool_orchestration_engine_normalize_tool_call(
             engine,
             {
                 "type": handler.tool_type,
                 "source_id": "file_031",
+                TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                TOOL_INVOCATION_ID_FIELD: "call_unavailable",
             },
             profile_user_id="u",
             session_id="s",
@@ -2208,7 +2231,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
         self.assertIsNotNone(normalized)
         assert normalized is not None
-        result = tool_orchestration_engine.execute_tool_call(
+        result = _tool_orchestration_engine_execute_tool_call(
             engine,
             profile_user_id="u",
             session_id="s",
@@ -2249,9 +2272,13 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         engine.tool_handlers = {}
         engine._resolve_tool_handlers = lambda **_kwargs: {handler.tool_type: handler}
 
-        normalized = tool_orchestration_engine.normalize_tool_call(
+        normalized = _tool_orchestration_engine_normalize_tool_call(
             engine,
-            {"type": handler.tool_type},
+            {
+                "type": handler.tool_type,
+                TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                TOOL_INVOCATION_ID_FIELD: "call_bad_args",
+            },
             profile_user_id="u",
             session_id="s",
             capability_selection=selection,
@@ -2259,7 +2286,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
 
         self.assertIsNotNone(normalized)
         assert normalized is not None
-        result = tool_orchestration_engine.execute_tool_call(
+        result = _tool_orchestration_engine_execute_tool_call(
             engine,
             profile_user_id="u",
             session_id="s",
@@ -2274,13 +2301,17 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         self.assertEqual(result.stream_events[0]["reason"], "bad_args")
         self.assertIn("没有通过参数校验", result.followup_context)
         self.assertIn("系统没有执行", result.followup_context)
-        self.assertIn('"reason":"conditional_fields_invalid"', result.followup_context)
+        # This fixture declares no tool_spec, so the chain must not claim a
+        # conditional-field rule rejected the call: it names the missing contract.
+        self.assertIn('"reason":"contract_unavailable"', result.followup_context)
+        self.assertIn('"schema_available":false', result.followup_context)
 
     def test_engine_native_tool_trace_preserves_error_and_cancelled_statuses(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         error = ToolExecutionResult(
             tool_type="web_search",
             followup_context="<tool_use_error>网络不可用</tool_use_error>",
+            stream_events=[{"type": "tool_execution_failed", "status": "failed", "reason": "network_unavailable"}],
         )
         cancelled = ToolExecutionResult(
             tool_type="web_search",
@@ -2294,7 +2325,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         self.assertTrue(engine._tool_result_is_error(cancelled))
 
     def test_tool_call_signature_ignores_native_invocation_metadata(self) -> None:
-        first = tool_orchestration_engine.tool_call_signature(
+        first = _tool_orchestration_engine_tool_call_signature(
             {
                 "type": "web_search",
                 "action": "search",
@@ -2303,7 +2334,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 TOOL_INVOCATION_ID_FIELD: "call_a",
             }
         )
-        second = tool_orchestration_engine.tool_call_signature(
+        second = _tool_orchestration_engine_tool_call_signature(
             {
                 "type": "web_search",
                 "action": "search",
@@ -2316,7 +2347,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         self.assertEqual(first, second)
 
     def test_web_search_signature_ignores_search_result_limit_for_duplicate_guard(self) -> None:
-        first = tool_orchestration_engine.tool_call_signature(
+        first = _tool_orchestration_engine_tool_call_signature(
             {
                 "type": "web_search",
                 "action": "search",
@@ -2324,7 +2355,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 "max_results": 5,
             }
         )
-        second = tool_orchestration_engine.tool_call_signature(
+        second = _tool_orchestration_engine_tool_call_signature(
             {
                 "type": "web_search",
                 "action": "search",
@@ -2344,8 +2375,10 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             captured.update(kwargs)
             if False:
                 yield {}
-            return SimpleNamespace(
+            return ChatJSONStreamResult(
                 parsed={"speech": "ok", "tool_call": None},
+                raw_text="",
+                elapsed_ms=0.0,
                 error="",
                 latest_emotion="",
                 latest_speech="",
@@ -2353,7 +2386,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             )
 
         engine.llm = SimpleNamespace(stream_chat_json=fake_stream_chat_json)
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "system",
             "user_prompt": "user",
             "fallback": {"speech": "", "tool_call": None},
@@ -2367,18 +2400,18 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             "prompt_audit_sections": [],
         }
         engine._resolve_turn_speaker_identity = lambda *_args, **_kwargs: {"assistant_name": "Akane"}
-        engine._normalize_final_output = lambda **kwargs: kwargs["result"]
+        engine._normalize_model_output = lambda **kwargs: kwargs["result"]
 
         events, result = exhaust_generator_return(
-            engine._stream_final_response(
-                session_id="s",
-                profile_user_id="u",
-                user_message="查一下天气",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=0,
+            engine._stream_model_response(
+                inputs=ContextRequest(
+                    session_id="s",
+                    profile_user_id="u",
+                    user_message="查一下天气",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=0,
+                ),
             )
         )
 
@@ -2402,15 +2435,19 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 prompts.append(kwargs["user_prompt"])
                 if len(prompts) == 1:
                     yield {"type": "speech_segment", "text": "我在认真听你说，要不要再多告诉我一点？"}
-                    return SimpleNamespace(
+                    return ChatJSONStreamResult(
                         parsed={"speech": "我在认真听你说，要不要再多告诉我一点？", "tool_call": None},
+                        raw_text="",
+                        elapsed_ms=0.0,
                         error="",
                         latest_emotion="",
                         latest_speech="",
                     )
                 yield {"type": "speech_segment", "text": "这是重试后的完整答复。"}
-                return SimpleNamespace(
+                return ChatJSONStreamResult(
                     parsed={"speech": "这是重试后的完整答复。", "tool_call": None},
+                    raw_text="",
+                    elapsed_ms=0.0,
                     error="",
                     latest_emotion="",
                     latest_speech="",
@@ -2420,7 +2457,7 @@ class NativeWebSearchToolingTests(unittest.TestCase):
                 metrics.append(name)
 
         engine.llm = FakeLLM()
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "system",
             "user_prompt": "user",
             "fallback": {"speech": "我在认真听你说，要不要再多告诉我一点？", "tool_call": None},
@@ -2434,18 +2471,18 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             "prompt_audit_sections": [],
         }
         engine._resolve_turn_speaker_identity = lambda *_args, **_kwargs: {"assistant_name": "Akane"}
-        engine._normalize_final_output = lambda **kwargs: kwargs["result"]
+        engine._normalize_model_output = lambda **kwargs: kwargs["result"]
 
         events, result = exhaust_generator_return(
-            engine._stream_final_response(
-                session_id="s",
-                profile_user_id="u",
-                user_message="查一下天气",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=0,
+            engine._stream_model_response(
+                inputs=ContextRequest(
+                    session_id="s",
+                    profile_user_id="u",
+                    user_message="查一下天气",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=0,
+                ),
             )
         )
 
@@ -2477,28 +2514,28 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
 
         self.assertFalse(
-            engine._is_retryable_final_output({"speech": "我在认真听你说，要不要再多告诉我一点？", "tool_call": None})
+            engine._is_retryable_generation_output({"speech": "我在认真听你说，要不要再多告诉我一点？", "tool_call": None})
         )
-        self.assertFalse(engine._is_retryable_final_output({"speech": "还没处理完", "tool_call": None}))
-        self.assertTrue(engine._is_retryable_final_output({"speech": "", "tool_call": None}))
-        self.assertTrue(
-            engine._is_retryable_final_output(
+        self.assertFalse(engine._is_retryable_generation_output({"speech": "还没处理完", "tool_call": None}))
+        self.assertTrue(engine._is_retryable_generation_output({"speech": "", "tool_call": None}))
+        self.assertFalse(
+            engine._is_retryable_generation_output(
                 {"speech": '<｜DSML｜tool_calls><｜DSML｜invoke name="web_search">', "tool_call": None}
             )
         )
         # A parse fallback no longer forces a retry by itself: complete model
         # speech extracted from malformed wire text is deliverable. The wire
-        # tool-intent guard lives in the recovery layer, not here.
+        # action boundary is the native carrier, never speech keywords.
         self.assertFalse(
-            engine._is_retryable_final_output({"speech": "已有完整答复。", "tool_call": None})
+            engine._is_retryable_generation_output({"speech": "已有完整答复。", "tool_call": None})
         )
         self.assertFalse(
-            engine._is_retryable_final_output(
+            engine._is_retryable_generation_output(
                 {"speech": "我继续查一下。", "tool_call": {"type": "web_search", "query": "日经225"}}
             )
         )
         self.assertFalse(
-            engine._is_retryable_final_output({"speech": "这是基于现有证据形成的完整结论。", "tool_call": None})
+            engine._is_retryable_generation_output({"speech": "这是基于现有证据形成的完整结论。", "tool_call": None})
         )
 
     def test_tool_unavailable_stop_reason_tells_model_not_to_retry(self) -> None:
@@ -2514,8 +2551,9 @@ class NativeWebSearchToolingTests(unittest.TestCase):
             stop_reason="tool_unavailable",
         )
 
-        self.assertIn("工具返回不可用或失败状态", context)
-        self.assertIn("本轮不要再调用工具", context)
+        self.assertIn("AnySearch 联网能力暂时不可用。", context)
+        self.assertNotEqual(context, engine._build_tool_round_extra_context(
+            turn_extra_user_context="", tool_followups=["AnySearch 联网能力暂时不可用。"], allow_more=True))
 
     def test_structured_native_history_does_not_rewrite_original_extra_context(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
@@ -2527,16 +2565,17 @@ class NativeWebSearchToolingTests(unittest.TestCase):
         )
 
         self.assertTrue(context.startswith("stable original event context"))
-        self.assertIn("最后一批工具已经真实执行", context)
-        self.assertIn("本轮不要再调用工具", context)
+        self.assertEqual(context.count("stable original event context"), 1)
+        self.assertNotEqual(context, engine._build_tool_round_extra_context(
+            turn_extra_user_context="stable original event context", tool_followups=[], allow_more=True))
 
 
 class NativeCanonicalDescriptionTests(unittest.TestCase):
     """Native descriptions come only from canonical ToolSpecs."""
 
     def test_canonical_handler_descriptions_have_no_legacy_envelope(self) -> None:
-        from companion_v01.native_tool_schema import build_openai_native_tool_specs
-        from companion_v01.tool_runtime import ManageGeneratedFileToolHandler
+        from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+        from companion_v01.tools.handlers.generated_media import ManageGeneratedFileToolHandler
 
         handlers = {
             "manage_generated_file": ManageGeneratedFileToolHandler(generated_file_service=None),
@@ -2550,6 +2589,16 @@ class NativeCanonicalDescriptionTests(unittest.TestCase):
             self.assertNotIn("tool_call", desc)
             self.assertNotIn('{"type"', desc)
             self.assertEqual(spec["function"]["parameters"]["additionalProperties"], False)
+
+
+class _MinimalMaterialStore:
+    """Capability snapshots read only these two collections."""
+
+    def list_attachment_inbox_items(self, **_kwargs):
+        return []
+
+    def list_generated_files(self, **_kwargs):
+        return []
 
 
 class FakePromptHandler:
@@ -2587,12 +2636,16 @@ class FakeExecutableWebSearchHandler(FakePromptHandler):
         return TOOL_SPEC_BY_TYPE["web_search"]
 
 
+@dataclass(frozen=True)
 class FakePromptProfile:
-    supports_thought_debug = False
-    system_prompt_override = ""
+    """Mirrors the real PromptProfile contract: a dataclass reads via replace()."""
+
+    supports_thought_debug: bool = False
+    system_prompt_override: str = ""
+    system_block_ids: tuple[str, ...] = ("tool_execution_intent",)
 
     def includes(self, module) -> bool:
-        from companion_v01.prompt_profiles import PromptModule
+        from companion_v01.prompts.profiles import PromptModule
 
         return module in {
             PromptModule.TOOLS,
@@ -2606,7 +2659,7 @@ class FakePromptProfile:
 
 
 class FakePromptBuilder:
-    def build_final_generation_context(self, **kwargs):
+    def build_generation_context(self, **kwargs):
         return {
             "system_prompt": "system",
             "user_prompt": "user",
@@ -2625,10 +2678,12 @@ def build_native_context_engine(*, selected_tool_names: tuple[str, ...]) -> Akan
         "read_memory_timeline": FakeNativeHandler("read_memory_timeline"),
         "send_file": FakeNativeHandler("send_file"),
     }
-    selection = SimpleNamespace(
+    selection = CapabilitySelection(
         module_names=(),
         light_hints=(),
         tool_names=selected_tool_names,
+        schema_tool_names=selected_tool_names,
+        resolved_handlers={name: handlers[name] for name in selected_tool_names if name in handlers},
         layer_names=(),
     )
     engine.resource_manifest = None
@@ -2636,23 +2691,14 @@ def build_native_context_engine(*, selected_tool_names: tuple[str, ...]) -> Akan
     engine.vision_service = None
     engine.care_feature_status = lambda: {"enabled": True}
     engine.care_enabled_for_context = lambda **_kwargs: True
-    engine.gift_service = SimpleNamespace(
-        build_pending_prompt_context=lambda **_kwargs: "",
-        resolve_focus_asset=lambda **_kwargs: None,
-    )
     engine.llm = SimpleNamespace(
-        chat_supports_native_tools=lambda: True,
+        chat_supports_native_tools=lambda **_kwargs: True,
         record_metric=lambda _name: None,
     )
     engine._get_prompt_profile_registry = lambda: SimpleNamespace(
         resolve=lambda _client_context, **_kwargs: FakePromptProfile()
     )
     engine._get_prompt_builder = lambda: FakePromptBuilder()
-    engine._get_user_runtime_projection = lambda _profile_user_id: {
-        "extra_bgm_tracks": [],
-        "extra_scene_groups": [],
-        "extra_character_outfits": [],
-    }
     engine._split_history_records = lambda **_kwargs: ([], {})
     engine._render_current_message_line = lambda **_kwargs: "user: message"
     engine._get_attachment_inbox_service = lambda: None

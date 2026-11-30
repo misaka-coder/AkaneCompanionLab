@@ -11,14 +11,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from companion_v01.durable_session_queue import DurableSessionWorkQueue, RetryableSessionWorkError
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.queues.contracts import RetryableSessionWorkError
+from companion_v01.memcore_integration.runtime import MemcoreManager
 from companion_v01.channels.qq.inbound.observations import QQPassiveMessageHandler
 from companion_v01.channels.qq.turns.work import passive_batch_key
 from companion_v01.channels.qq.turns.work import passive_retry_can_yield
 from companion_v01.channels.qq.turns.runner import QQTurnRunner
-from companion_v01.session_inbox import SessionInboxStore
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 from tests import test_qq_passive_memory_record as fixtures
 from tests.test_qq_passive_memory_record import _Attention, _MemcoreManager, _PassiveEngine, _engine, _passive_payload
 

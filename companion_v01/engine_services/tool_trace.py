@@ -7,18 +7,17 @@ import re
 import time
 from typing import Any, Mapping
 import config
+from ..credential_redaction import redact_evidence_credentials
+from ..execution.runs.failure_hint import command_failure_hint
 from ..text_utils import extract_semantic_tags
-from ..tool_invocation import (
-    NATIVE_ANTHROPIC,
-    NATIVE_OPENAI,
-    TOOL_INVOCATION_ID_FIELD,
-    TOOL_MODEL_ARGUMENTS_FIELD,
-    TOOL_MODEL_NAME_FIELD,
-    TOOL_SOURCE_FIELD,
-)
-from ..tool_runtime import ToolExecutionResult
-from ..model_image_inputs import image_source_metadata
-from .. import tool_orchestration_engine
+from ..tools.protocol.invocation import NATIVE_ANTHROPIC, NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD, TOOL_MODEL_ARGUMENTS_FIELD, TOOL_MODEL_NAME_FIELD, TOOL_SOURCE_FIELD
+from ..tools.contracts import ToolExecutionResult
+from companion_v01.materials.references.image_sources import image_source_metadata
+from ..memcore_integration.contracts import safe_memcore_failure_code
+
+
+
+from ..tools.results import feedback as tool_feedback
 
 logger = logging.getLogger("akane.engine")
 
@@ -67,9 +66,9 @@ class ToolTraceMixin:
             date_label=date_label,
             time_of_day=time_of_day,
             semantic_tags=extract_semantic_tags(preface_turn["speech"]),
+            index_in_vector=False,
             memory_metadata=self._build_assistant_timeline_metadata(final_output),
         )
-        self._upsert_raw_record(preface_record)
         self._append_memcore_turn_intermediate(
             turn_id=memcore_turn_id,
             assistant_record=preface_record,
@@ -99,11 +98,11 @@ class ToolTraceMixin:
         tool_results.append(tool_result)
         current_events = list(tool_result.stream_events)
         tool_events.extend(current_events)
-        result_followup = tool_orchestration_engine.append_structured_artifact_receipts(
+        result_followup = tool_feedback.append_structured_artifact_receipts(
             tool_result.followup_context,
             stream_events=tool_result.stream_events,
         )
-        shaped_followup = tool_orchestration_engine.shape_tool_followup(
+        shaped_followup = tool_feedback.shape_tool_followup(
             (
                 tool_result.followup_envelope.with_content(result_followup)
                 if tool_result.followup_envelope is not None
@@ -136,8 +135,8 @@ class ToolTraceMixin:
                 content=speech,
                 timestamp=max(now_ts, int(time.time())),
                 semantic_tags=extract_semantic_tags(speech),
+                index_in_vector=False,
             )
-            self._upsert_raw_record(tool_record)
             recent_raw_for_turn.append(tool_record)
 
     def _record_memcore_tool_media_input(
@@ -259,6 +258,8 @@ class ToolTraceMixin:
                         "tooltrace:" + hashlib.sha256(source_material.encode("utf-8")).hexdigest()[:32]
                     ),
                     "result_status": result_status,
+                    "compact_failure_hint": command_failure_hint(
+                        tool_result, status=result_status, sanitize=self._sanitize_tool_trace_text),
                     "retention_anchor": retention_anchor,
                 }
             )
@@ -274,12 +275,12 @@ class ToolTraceMixin:
             )
             self._warn_memcore_write_result("tool batch record", recorded)
             if not isinstance(recorded, dict) or not bool(recorded.get("ok")):
-                detail = self._safe_memcore_failure_code(
+                detail = safe_memcore_failure_code(
                     (recorded or {}).get("reason") or (recorded or {}).get("status"),
                     fallback="tool_trace_store_rejected",
                 )
                 return [], {
-                    "status": self._safe_memcore_failure_code(
+                    "status": safe_memcore_failure_code(
                         (recorded or {}).get("status"),
                         fallback="failed",
                     ),
@@ -304,13 +305,29 @@ class ToolTraceMixin:
                 }
             if recorded_tool_call_ids is not None:
                 recorded_tool_call_ids.update(trace_keys)
+            batch_anchor_source_id = source_ids[-1]
+            # Append only after the complete paired batch, and project the
+            # postlude in this tool round as well as in subsequent history.
+            for _, tool_result, _ in items:
+                if not tool_result.tool_instruction_documents:
+                    continue
+                instructions = manager.append_tool_instructions(
+                    documents=tool_result.tool_instruction_documents,
+                    anchor_source_id=batch_anchor_source_id,
+                    client_mode=tool_result.tool_instruction_client_mode,
+                    profile_user_id=profile_user_id, session_id=session_id,
+                    character_pack_id=character_pack_id)
+                if not instructions.get("ok"):
+                    return source_ids, {"status": "failed", "reason": "tool_instruction_record_failed",
+                        "detail": "tool_instruction_write_incomplete"}
+                source_ids.extend(instructions.get("source_ids") or [])
             return source_ids, None
         except Exception as exc:
             logger.warning("memcore tool batch record failed reason=%s", type(exc).__name__)
             return [], {
                 "status": "failed",
                 "reason": "tool_trace_record_failed",
-                "detail": self._safe_memcore_failure_code(
+                "detail": safe_memcore_failure_code(
                     f"exception_{type(exc).__name__}",
                     fallback="tool_trace_store_exception",
                 ),
@@ -364,60 +381,23 @@ class ToolTraceMixin:
             return True
         return False
 
-    @staticmethod
-    def _configured_tool_trace_secret_values() -> tuple[str, ...]:
-        """Return exact deployment secrets that may be removed from traces.
-
-        Source code and command output are opaque model evidence.  Guessing a
-        secret from text such as ``Token = LexToken`` changes the action/result
-        that MemCore later projects and can corrupt a following file rewrite.
-        Credential-shaped structured keys are filtered separately; free text
-        is only scrubbed when it contains a value the host actually configured
-        as a credential.
-        """
-
-        markers = (
-            "API_KEY",
-            "ACCESS_TOKEN",
-            "AUTH_TOKEN",
-            "CLIENT_SECRET",
-            "COOKIE",
-            "PASSWORD",
-            "REFRESH_TOKEN",
-            "WEBHOOK_SECRET",
-        )
-        values: set[str] = set()
-        for name, raw in vars(config).items():
-            upper_name = str(name or "").upper()
-            if not any(marker in upper_name for marker in markers):
-                continue
-            if not isinstance(raw, str):
-                continue
-            secret = raw.strip()
-            if len(secret) < 8 or secret.lower() in {"configured", "redacted", "none", "null"}:
-                continue
-            values.add(secret)
-        return tuple(sorted(values, key=len, reverse=True))
-
     @classmethod
     def _sanitize_tool_trace_text(cls, value: str) -> str:
-        text = str(value or "")
-        text = re.sub(
-            r"(?i)(\bauthorization\s*:\s*bearer\s+)[^\s,;]+",
-            r"\1[redacted]",
-            text,
-        )
-        for secret in cls._configured_tool_trace_secret_values():
-            text = text.replace(secret, "[redacted]")
-        return text
+        return redact_evidence_credentials(str(value or ""), configured_values=vars(config))
 
     def _tool_result_is_error(self, tool_result: ToolExecutionResult) -> bool:
-        feedback = str(getattr(tool_result, "followup_context", "") or "")
-        if "<tool_use_error>" in feedback:
+        # Output may itself be code or logs containing error markup. Only the
+        # producer's outcome facts describe whether this invocation failed.
+        capability = getattr(tool_result, "capability_result", None)
+        if capability is not None and capability.is_error:
             return True
         for event in getattr(tool_result, "stream_events", []) or []:
             if not isinstance(event, dict):
                 continue
+            if event.get("is_error") is True or event.get("type") in {
+                "tool_execution_failed", "background_job_rejected",
+            }:
+                return True
             status = str(event.get("status") or event.get("state") or "").strip().lower()
             if status in {
                 "error",
@@ -426,6 +406,7 @@ class ToolTraceMixin:
                 "unavailable",
                 "unavailable_before_dispatch",
                 "execution_unknown",
+                "timed_out",
                 "rejected",
                 "denied",
                 "blocked",
@@ -436,6 +417,19 @@ class ToolTraceMixin:
         return False
 
     def _tool_result_trace_status(self, tool_result: ToolExecutionResult) -> str:
+        capability = getattr(tool_result, "capability_result", None)
+        if capability is not None and capability.is_error and capability.status in {
+            "cancelled", "approval_required", "failed", "timed_out", "execution_unknown",
+        }:
+            return capability.status
+        # MemCore status also closes the action/observation pair: "running"
+        # would hold this conversational turn open. "accepted" records that the
+        # call returned without claiming the asynchronous business task finished.
+        # Exact job state and task coordinates remain in the original receipt.
+        pending_states = {"accepted", "queued", "running", "paused", "pending", "cancelling"}
+        pending_status = (
+            capability.status if capability is not None and capability.status in pending_states else ""
+        )
         for event in getattr(tool_result, "stream_events", []) or []:
             if not isinstance(event, dict):
                 continue
@@ -459,4 +453,13 @@ class ToolTraceMixin:
                 and status in {"failed", "timed_out", "execution_unknown"}
             ):
                 return status
-        return "error" if self._tool_result_is_error(tool_result) else "success"
+            event_type = str(event.get("type") or "").strip()
+            if event_type == "capability_execution_result" and status in pending_states:
+                pending_status = pending_status or status
+            elif event_type == "background_job_accepted":
+                # A job can finish between admission and returning this receipt;
+                # admission alone still does not supply its terminal result.
+                pending_status = pending_status or "accepted"
+        if self._tool_result_is_error(tool_result):
+            return "error"
+        return "accepted" if pending_status else "success"

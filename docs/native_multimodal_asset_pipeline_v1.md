@@ -11,7 +11,7 @@
 
 87 群两次“未交付”的真实错误是 Gemini 上游拒绝 `image/gif`（HTTP 500，`convert_request_failed`），不是角色输出不遵守 JSON。原请求重试仍携带 GIF，因此继续失败。
 
-`model_image_inputs.py` 在 provider 组装边界为 GIF 生成 PNG 首帧，并在紧邻图片的文本块标注只提供静态首帧、不包含动画过程。当前输入、MemCore 物化后的历史图片、工具图片和后台视觉观察器复用同一转换。正常 PNG/JPEG/WebP 不变，不按角色或域名分支，不更改原附件、资源句柄、稳定系统提示词或工具 schema。格式错误或转换超限明确返回图片不可用提示，不将无效 GIF 反复发往上游。
+[model_runtime/image_inputs.py](../companion_v01/model_runtime/image_inputs.py) 在 provider 组装边界为 GIF 生成 PNG 首帧，并在紧邻图片的文本块标注只提供静态首帧、不包含动画过程。当前输入、MemCore 物化后的历史图片、工具图片和后台视觉观察器复用同一转换。正常 PNG/JPEG/WebP 不变，不按角色或域名分支，不更改原附件、资源句柄、稳定系统提示词或工具 schema。格式错误或转换超限明确返回图片不可用提示，不将无效 GIF 反复发往上游。
 
 这不是动画理解：完整 GIF 保留供后续工具读取，当前模型视图只保证首帧。转换限制为 8 MiB 输入/输出、16M 像素；不新建持久化派生文件或缓存服务。测试覆盖真实双帧 GIF、错误 MIME、损坏/超限图、当前/历史/工具载荷及观察器 Chat/Responses 两条协议。
 

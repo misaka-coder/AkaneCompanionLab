@@ -10,10 +10,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.attachments import ReadAttachmentSectionToolHandler
-from companion_v01.tool_handlers.core import ToolExecutionContext
+from companion_v01.tools.handlers.attachments import ReadAttachmentSectionToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 class AttachmentSectionPagingTests(unittest.TestCase):
@@ -138,7 +138,7 @@ class AttachmentSectionPagingTests(unittest.TestCase):
         self.assertEqual(result.followup_envelope.diagnostics["status"], "source_unavailable")
 
     def test_eviction_and_service_restart_preserve_existing_cursor(self) -> None:
-        from companion_v01.attachment_inbox_runtime.section_cache import AttachmentSectionCache
+        from companion_v01.materials.reading.attachment_cache import AttachmentSectionCache
         text = "content" * 20000
         self._register(text)
         self.service._section_cache = AttachmentSectionCache(max_chars=1)
@@ -325,9 +325,9 @@ class AttachmentSectionPagingTests(unittest.TestCase):
 
 class SectionCacheTests(unittest.TestCase):
     def test_cache_enforces_capacity_expiry_and_keeps_text_out_of_repr(self) -> None:
-        from companion_v01.attachment_inbox_runtime.section_cache import AttachmentSectionCache, SectionSnapshot
+        from companion_v01.materials.reading.attachment_cache import AttachmentSectionCache, SectionSnapshot
         cache = AttachmentSectionCache(max_chars=10, max_entries=2, ttl_seconds=5)
-        with patch("companion_v01.attachment_inbox_runtime.section_cache.time.monotonic", return_value=10):
+        with patch("companion_v01.materials.reading.attachment_cache.time.monotonic", return_value=10):
             first = SectionSnapshot("secret", "f", "private-path", False, 10)
             cache.put(("p1", "s1", "a"), first)
             cache.put(("p1", "s1", "b"), SectionSnapshot("bbbbbb", "f", "stamp", False, 10))
@@ -335,7 +335,7 @@ class SectionCacheTests(unittest.TestCase):
             self.assertIsNone(cache.get(("p2", "s1", "b")))
             self.assertNotIn("secret", repr(first))
             self.assertNotIn("private-path", repr(first))
-        with patch("companion_v01.attachment_inbox_runtime.section_cache.time.monotonic", return_value=16):
+        with patch("companion_v01.materials.reading.attachment_cache.time.monotonic", return_value=16):
             self.assertIsNone(cache.get(("p1", "s1", "b")))
 
 

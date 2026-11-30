@@ -5,12 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import unittest
 
-from companion_v01.capability_adapters import (
-    CapabilityProtocolError,
-    InvocationContext,
-    McpStdioCapabilityAdapter,
-)
-from companion_v01.mcp_stdio_discoverer import McpStdioDiscoveryError
+from capcore import CapabilityProtocolError, InvocationContext
+from companion_v01.capabilities.adapters.mcp import McpStdioCapabilityAdapter
+from companion_v01.mcp.contracts import McpStdioDiscoveryError
 
 
 class FakeCaller:

@@ -35,6 +35,8 @@ The root keeps only common entrypoints and configuration:
 
 - `users_data/`, `runtime_logs/`, temp directories, build outputs, and virtual
   environments are ignored.
+- `work/` is ignored and holds one-off task scripts, downloaded pages, extracted
+  data, and generated results. These temporary files do not belong in the root.
 - `local_research/` is ignored and should contain raw corpora, private notes,
   generated extraction outputs, local shortcut helpers, and anything not safe
   for an open-source repository.

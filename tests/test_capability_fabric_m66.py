@@ -16,30 +16,33 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from companion_v01.capability_registry import (
-    OPEN_BROWSER_TOOL_SPEC,
-    BrokerExecutionResult,
-    CapabilityRegistry,
-    CapabilitySnapshot,
-    ExecutorBroker,
-)
-from companion_v01.client_protocol import ClientMode
-from companion_v01.deployment_security import AdminWriteAuth
-from companion_v01.desktop_satellite import DesktopSatelliteService
-from companion_v01.desktop_satellite_specs import DESKTOP_SATELLITE_TOOL_SPECS
+from companion_v01.tools.definitions.browser import OPEN_BROWSER_TOOL_SPEC
+from companion_v01.execution.broker.contracts import BrokerExecutionResult
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.host.security.deployment import AdminWriteAuth
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.tools.definitions.desktop import DESKTOP_SATELLITE_TOOL_SPECS
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.local_capability_catalog import _build_backend_tool_entries
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
+from companion_v01.capabilities.catalog.tools import _build_backend_tool_entries
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
 from companion_v01.routes.satellite import build_satellite_router
-from companion_v01.settings_catalog import MANAGED_DEPLOYMENT, get_spec
-from companion_v01.tool_invocation import TOOL_EXECUTION_RECEIPT_FIELD, TOOL_EXECUTION_RECEIPTS_FIELD
-from companion_v01.tool_orchestration_engine import (
-    execute_tool_invocation,
-    normalize_tool_invocation,
-    validate_tool_invocation,
+from companion_v01.configuration.catalog import MANAGED_DEPLOYMENT, get_spec
+from companion_v01.tools.protocol.invocation import (
+    NATIVE_OPENAI,
+    NATIVE_TOOL_CALLS_FIELD,
+    TOOL_EXECUTION_RECEIPT_FIELD,
+    TOOL_EXECUTION_RECEIPTS_FIELD,
+    TOOL_INVOCATION_ID_FIELD,
+    TOOL_SOURCE_FIELD,
 )
-from companion_v01.tool_runtime import OpenBrowserToolHandler
-from companion_v01.tool_scheduling import scheduled_tool_spec
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+from companion_v01.tools.execution.preparation import validate_tool_invocation
+from companion_v01.tools.handlers.web_browser import OpenBrowserToolHandler
+from companion_v01.tools.scheduling.parameters import scheduled_tool_spec
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,9 +98,10 @@ def _execution_message(
 
 class CapabilityFabricM66Tests(unittest.TestCase):
     def test_music_search_waits_for_device_browser_result_and_preserves_failure(self) -> None:
-        from companion_v01.tool_invocation import ToolInvocation
-        from companion_v01.tool_orchestration.results import server_local_broker_result
-        from companion_v01.tool_runtime import OpenMusicSearchToolHandler, ToolExecutionContext
+        from companion_v01.tools.protocol.invocation import ToolInvocation
+        from companion_v01.tools.results.envelopes import server_local_broker_result
+        from companion_v01.tools.handlers.web_browser import OpenMusicSearchToolHandler
+        from companion_v01.tools.contracts import ToolExecutionContext
 
         service = DesktopSatelliteService(instance_id="instance-a", token="test-device")
         broker = ExecutorBroker(service)
@@ -264,6 +268,10 @@ class CapabilityFabricM66Tests(unittest.TestCase):
                 raw_call = {
                     "type": "open_browser",
                     "url": "https://example.com/docs",
+                    # fd2604c5 removed the legacy JSON channel; only native
+                    # carriers minted by the extraction boundary reach parsing.
+                    TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                    TOOL_INVOCATION_ID_FIELD: "call_offer",
                     TOOL_EXECUTION_RECEIPT_FIELD: selection.execution_receipts["open_browser"],
                 }
                 engine = SimpleNamespace(tool_handlers={"open_browser": OpenBrowserToolHandler()})
@@ -279,7 +287,11 @@ class CapabilityFabricM66Tests(unittest.TestCase):
                     {"open_browser": OpenBrowserToolHandler()},
                     allowed_tool_names={"open_browser"},
                 )
-                self.assertEqual(native[0]["function"]["description"], OPEN_BROWSER_TOOL_SPEC.description)
+                # 0478154e appends the derived return contract to the native
+                # description, so only the authoritative prose must match.
+                native_description = native[0]["function"]["description"]
+                self.assertTrue(native_description.startswith(OPEN_BROWSER_TOOL_SPEC.description))
+                self.assertIn("Return contract (TypeScript", native_description)
                 self.assertEqual(
                     native[0]["function"]["parameters"],
                     scheduled_tool_spec(OPEN_BROWSER_TOOL_SPEC).input_schema,
@@ -318,7 +330,7 @@ class CapabilityFabricM66Tests(unittest.TestCase):
                 self.assertIsNotNone(receipt)
                 assert receipt is not None
 
-                from companion_v01.execution_resource_policy import ExecutionResourcePolicy
+                from companion_v01.execution.policies.limits import ExecutionResourcePolicy
                 broker.resource_policy = ExecutionResourcePolicy.from_config({"max_input_bytes": 8})
                 blocked = broker.execute(spec=OPEN_BROWSER_TOOL_SPEC, receipt_value=receipt.as_dict(),
                     invocation_id="call_resource_blocked", arguments={"url": "https://example.com"}, ledger_scope="owner\x1fsession")
@@ -328,8 +340,8 @@ class CapabilityFabricM66Tests(unittest.TestCase):
                 replay = broker.execute(spec=OPEN_BROWSER_TOOL_SPEC, receipt_value=receipt.as_dict(),
                     invocation_id="call_resource_blocked", arguments={"url": "https://example.com"}, ledger_scope="owner\x1fsession")
                 self.assertIs(replay, blocked)
-                from companion_v01.tool_invocation import ToolInvocation
-                from companion_v01.tool_orchestration_engine import _execute_open_browser_with_broker
+                from companion_v01.tools.protocol.invocation import ToolInvocation
+                from companion_v01.tools.execution.desktop import _execute_open_browser_with_broker
                 rendered, envelope = _execute_open_browser_with_broker(SimpleNamespace(executor_broker=broker),
                     invocation=ToolInvocation(OPEN_BROWSER_TOOL_SPEC.capability_id, {"url": "https://example.com"},
                         id="call_resource_blocked", execution_receipt=receipt.as_dict()),
@@ -403,13 +415,23 @@ class CapabilityFabricM66Tests(unittest.TestCase):
             "schema_version": OPEN_BROWSER_TOOL_SPEC.schema_version,
             "schema_hash": OPEN_BROWSER_TOOL_SPEC.schema_hash,
         }
-        output = {"tool_call": {"type": "open_browser", "url": "https://example.com"}}
+        # fd2604c5 removed the legacy JSON channel, so the round only reads
+        # native carriers; keep the same receipt-freezing assertion on that path.
+        output = {
+            NATIVE_TOOL_CALLS_FIELD: [
+                {
+                    "type": "open_browser",
+                    "url": "https://example.com",
+                    TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                    TOOL_INVOCATION_ID_FIELD: "call_generation",
+                }
+            ]
+        }
         engine._attach_tool_execution_receipts(
             output,
             {TOOL_EXECUTION_RECEIPTS_FIELD: {"open_browser": receipt}},
         )
         engine._normalize_tool_call = lambda value, **_kwargs: dict(value)
-        engine._promote_narrated_tool_call = lambda value, **_kwargs: value
         final, calls, rejections = engine._prepare_tool_round_decisions(
             final_output=output,
             user_message="打开网页",
@@ -449,6 +471,8 @@ class CapabilityFabricM66Tests(unittest.TestCase):
             {
                 "type": "open_browser",
                 "url": "https://example.com",
+                TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                TOOL_INVOCATION_ID_FIELD: "call_broker_failure",
                 TOOL_EXECUTION_RECEIPT_FIELD: receipt,
             },
         )
@@ -516,7 +540,7 @@ class CapabilityFabricM66Tests(unittest.TestCase):
         Offline, online, disconnect and reconnect must project the same native
         tool JSON (order + bytes). Only execution receipts / readiness change.
         """
-        from companion_v01.tool_handlers.adapters import DesktopSatelliteToolHandler
+        from companion_v01.tools.handlers.adapters import DesktopSatelliteToolHandler
 
         clock = MutableClock()
         service = DesktopSatelliteService(
@@ -583,10 +607,10 @@ class CapabilityFabricM66Tests(unittest.TestCase):
         cloud_guard = source.index("if (-not $CloudSatellite -and -not $SkipBackend)")
         self.assertLess(cloud_guard, source.index("Stop-AkaneBackendProcess", cloud_guard))
         self.assertLess(cloud_guard, source.index("Starting backend with", cloud_guard))
-        build_guard = source.index("if ($shouldBuild)")
+        desktop_guard = source.index("if (-not $SkipDesktop -or $DeviceOnly)")
         self.assertLess(
-            source.index("Stop-AkaneDesktopProcesses -ExePath $instanceExe", build_guard),
-            source.index("& npm run tauri -- build", build_guard),
+            source.index("Stop-AkaneDesktopProcesses -ExePath $instanceExe", desktop_guard),
+            source.index("& npm run tauri -- build", desktop_guard),
         )
 
     def test_personal_cloud_launcher_owns_tunnel_and_offer_verification(self) -> None:

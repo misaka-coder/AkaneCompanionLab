@@ -60,20 +60,27 @@ export function createAttachmentsController({
     }
   }
 
-  function applyPayloadBrowserEvents(payload) {
+  function applyPayloadBrowserEvents(payload, requestId) {
     const events = Array.isArray(payload?.tool_events) ? payload.tool_events : [];
     for (const event of events) {
       const type = String(event?.type || "").trim().toLowerCase();
       if (type === "browser_open_requested") {
-        void handleBrowserOpenEvent(event);
+        void handleBrowserOpenEvent(event, requestId);
       }
     }
   }
 
   const browserOpenHandled = new Set();
+  const browserOpenHistoryLimit = 512;
 
-  async function handleBrowserOpenEvent(event) {
+  async function handleBrowserOpenEvent(event, requestId) {
     if (!event || typeof event !== "object") return;
+    // Live chat supplies its turn token; plugin followups supply deliveryId.
+    // Unidentified/replayed presentation data must not trigger native effects.
+    if (!requestId) {
+      statusPort.setRuntimeStatus("浏览器打开请求未确认：缺少请求标识", { mode: "error" });
+      return;
+    }
     const url = normalizePublicBrowserUrl(event.url);
     if (!url) {
       statusPort.setRuntimeStatus("浏览器打开请求被拦截：网址不安全", { mode: "error" });
@@ -84,15 +91,24 @@ export function createAttachmentsController({
       });
       return;
     }
-    const key = `browser:${url}`;
+    const scope = runtimeScope.capture();
+    const key = JSON.stringify([scope.key, scope.revision, requestId, url]);
     if (browserOpenHandled.has(key)) return;
     browserOpenHandled.add(key);
+    if (browserOpenHandled.size > browserOpenHistoryLimit) {
+      browserOpenHandled.delete(browserOpenHandled.values().next().value);
+    }
     const label = String(event.label || event.title || "").trim() || url;
-    const result = await platformPort.tauriCall("open_external_url", { url }, { quiet: true });
-    if (result !== null) {
+    try {
+      if (!platformPort.isTauriRuntime) throw new Error("native_browser_unavailable");
+      // This native command returns unit/null on success; do not use the
+      // tauriCall null-on-error wrapper as an acknowledgement.
+      await platformPort.invoke("open_external_url", { url });
+      if (!runtimeScope.isCurrent(scope)) return;
       statusPort.setRuntimeStatus(`已打开网页：${label}`, { mode: "idle" });
-    } else {
-      statusPort.setRuntimeStatus("打开网页失败", { mode: "error" });
+    } catch (error) {
+      if (!runtimeScope.isCurrent(scope)) return;
+      statusPort.setRuntimeStatus(`打开网页失败：${formatError(error)}`, { mode: "error" });
       bubblePort.showBubbleText("网页没有打开成功，可能是桌面端暂时接不上系统浏览器。", {
         transient: true,
         durationMs: 2600,
@@ -342,6 +358,7 @@ export function createAttachmentsController({
   }
 
   function renderPendingAttachments() {
+    statusPort.updateActivityControls();
     const container = document.querySelector("#pending-attachments");
     if (!container) return;
     const items = pendingAttachments.list();

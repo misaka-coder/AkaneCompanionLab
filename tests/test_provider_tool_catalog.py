@@ -4,11 +4,11 @@ import threading
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.capability_registry import SEND_MUSIC_CARD_TOOL_SPEC
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.skill_specs import LOAD_SKILL_TOOL_SPEC
+from companion_v01.tools.definitions.delivery import SEND_MUSIC_CARD_TOOL_SPEC
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.tools.definitions.skills import LOAD_SKILL_TOOL_SPEC
 from services.gemini_native_client import _build_gemini_payload
 from services.llm_client import _build_anthropic_payload
 

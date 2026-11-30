@@ -10,10 +10,12 @@ import argparse
 import io
 import json
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 
 if __package__ in {None, ""}:
@@ -25,8 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_METADATA = {"pyproject.toml", "README.md", "README_EN.md", "LICENSE", "NOTICE", "MANIFEST.in"}
 
 
-def committed_runtime_source(repository: Path, destination: Path, module: str) -> str:
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip()
+def committed_runtime_source(repository: Path, destination: Path, module: str, ref: str = "HEAD") -> str:
+    commit = subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+                                     cwd=repository, text=True).strip()
     raw = subprocess.check_output(["git", "archive", "--format=zip", commit], cwd=repository)
     destination.mkdir(parents=True, exist_ok=False)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -44,6 +47,41 @@ def committed_runtime_source(repository: Path, destination: Path, module: str) -
     return commit
 
 
+def apply_release_permission(path: Path, name: str, version: str, permission: str) -> str:
+    """Overlay licensing metadata only in the temporary public build tree."""
+    project = path / "pyproject.toml"
+    raw = project.read_text(encoding="utf-8")
+    metadata = tomllib.loads(raw)["project"]
+    if (metadata["name"], metadata["version"]) != (name, version):
+        raise ValueError("public_package_permission_version_mismatch")
+    if permission == "upstream" and metadata["license"] == "Apache-2.0":
+        return metadata["license"]
+    if (permission != "project-grant" or metadata["license"] != "LicenseRef-Proprietary"
+            or metadata.get("license-files") != ["LICENSE"]):
+        raise ValueError("public_package_permission_unrecognized")
+    label = "LicenseRef-Akane-Project-Distribution"
+    changes = {'license = "LicenseRef-Proprietary"': f'license = "{label}"',
+               'license-files = ["LICENSE"]': 'license-files = ["LICENSE", "NOTICE"]'}
+    for old, new in changes.items():
+        if raw.count(old) != 1:
+            raise ValueError("public_package_license_metadata_unexpected")
+        raw = raw.replace(old, new)
+    project.write_text(raw, encoding="utf-8", newline="\n")
+    supplement = (ROOT / "docs/package_release/akane-project-grant.txt").read_text(encoding="utf-8")
+    supplement = f"Component: {name} {version}\n\n{supplement.strip()}\n"
+    license_file = path / "LICENSE"
+    original = license_file.read_bytes()
+    license_file.write_bytes(supplement.encode() + b"\n--- Original terms ---\n\n" + original)
+    notice = path / "NOTICE"
+    upstream_notice = notice.read_bytes() if notice.exists() else b""
+    notice.write_bytes(supplement.encode() + upstream_notice)
+    for readme in (path / "README.md", path / "README_EN.md"):
+        if readme.exists():
+            readme.write_bytes(b"> Akane project release: the supplemental project permissions in LICENSE apply.\n\n"
+                               + readme.read_bytes())
+    return label
+
+
 def build(*, source_root: Path, output_dir: Path, release_tag: str,
           no_build_isolation: bool = False, write_lock: Path | None = None) -> dict:
     if not release_tag or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" for c in release_tag):
@@ -51,13 +89,24 @@ def build(*, source_root: Path, output_dir: Path, release_tag: str,
     output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     provenance = []
+    policy_path = ROOT / "docs" / "package_release" / (release_tag + ".json")
+    if not policy_path.is_file():
+        raise ValueError("public_package_release_requires_a_reviewed_source_and_license_manifest")
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    if policy["release_tag"] != release_tag or set(policy["packages"]) != {s.name for s in PACKAGES}:
+        raise ValueError("public_package_policy_set_mismatch")
     with tempfile.TemporaryDirectory(prefix="akane-public-package-source-") as temporary:
         sources = Path(temporary)
         for spec in PACKAGES:
             name = spec.source_name or spec.name
+            version, ref, permission = policy["packages"][spec.name]
+            if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                raise ValueError("public_package_commit_pin_required")
             commit = committed_runtime_source(source_root / name, sources / name,
-                                              spec.import_name or spec.wheel_prefix)
-            provenance.append({"name": spec.name, "source_directory": name, "commit": commit})
+                                              spec.import_name or spec.wheel_prefix, ref)
+            license_id = apply_release_permission(sources / name, spec.name, version, permission)
+            provenance.append({"name": spec.name, "source_directory": name, "commit": commit,
+                               "permission": permission, "license": license_id})
         wheels = output_dir / "internal-wheels"
         manifest = build_wheelhouse(source_root=sources, output_dir=wheels, download_runtime=False,
                                    no_build_isolation=no_build_isolation)
@@ -89,7 +138,7 @@ def build(*, source_root: Path, output_dir: Path, release_tag: str,
                 archive.write(path, relative.as_posix())
             archive.writestr("akane-package-sources.json", json.dumps({
                 "schema": "akane.package-sources.v1", "packages": provenance,
-                "scope": "Committed runtime sources, package metadata and licenses; no local data or uncommitted edits.",
+                "scope": "Committed runtime sources; release metadata, notices and permission as indicated per package.",
             }, ensure_ascii=False, indent=2) + "\n")
     base = f"https://github.com/misaka-coder/AkaneCompanionLab/releases/download/{release_tag}/"
     lock = {"schema": SCHEMA, "release_tag": release_tag,

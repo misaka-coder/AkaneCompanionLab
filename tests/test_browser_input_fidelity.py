@@ -1,8 +1,8 @@
 """Input data must survive the public browser facade without heuristic filtering."""
 import unittest
 from urllib.parse import quote
-from companion_v01.browser_page_runtime import ManagedBrowserPageRunner
-from companion_v01.tool_handlers.web_browser import BrowserPageToolHandler
+from companion_v01.browser.managed.runner import ManagedBrowserPageRunner
+from companion_v01.tools.handlers.web_browser import BrowserPageToolHandler
 from tests.test_browser_page_hybrid_observation import _make_context
 
 
@@ -27,6 +27,8 @@ class BrowserInputFidelityTests(unittest.TestCase):
         if not runner.is_available():
             self.skipTest("Playwright not installed")
         handler = BrowserPageToolHandler(browser_runner=runner, approval_checker=lambda **kw: True)
+        request = _make_context()
+        runner.set_session_identity(request.profile_user_id, request.session_id)
         try:
             result = runner.run(action="navigate", url="data:text/html," + quote('<textarea id="token-count"></textarea>'), observation_mode="text")
             self.assertTrue(result.ok, result.reason)

@@ -14,8 +14,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 from charpack_core.character_resources import CharacterPackResourceService
-from companion_v01.care_runtime import CareModulePort
-from companion_v01.deployment_security import AdminWriteAuth
+from companion_v01.care.runtime import CareModulePort
+from companion_v01.host.security.deployment import AdminWriteAuth
 from companion_v01.routes.scene import build_scene_router
 from companion_v01.scene.actions.service import RoomService
 from companion_v01.scene.adapters.care import CarePort

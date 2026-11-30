@@ -6,14 +6,10 @@ from scripts.tools.run_native_web_search_acceptance import gate_eval_summary, ga
 
 
 class NativeWebSearchAcceptanceGateTests(unittest.TestCase):
-    def test_eval_gate_accepts_native_equal_or_better_than_legacy(self) -> None:
+    def test_eval_gate_accepts_native_without_legacy_baseline(self) -> None:
         gate = gate_eval_summary(
             {
                 "modes": {
-                    "legacy": {
-                        "eligible_expectation_match_rate": 0.8,
-                        "fallback_hit_count": 0,
-                    },
                     "native": {
                         "provider_unsupported_count": 0,
                         "native_degraded_count": 0,
@@ -32,10 +28,6 @@ class NativeWebSearchAcceptanceGateTests(unittest.TestCase):
         gate = gate_eval_summary(
             {
                 "modes": {
-                    "legacy": {
-                        "eligible_expectation_match_rate": 1.0,
-                        "fallback_hit_count": 0,
-                    },
                     "native": {
                         "provider_unsupported_count": 0,
                         "native_degraded_count": 1,
@@ -49,6 +41,14 @@ class NativeWebSearchAcceptanceGateTests(unittest.TestCase):
 
         self.assertEqual(gate["status"], "fail")
         self.assertIn("native_degraded", gate["failures"])
+
+    def test_eval_gate_reports_native_mismatch_and_fallback_without_comparison(self) -> None:
+        gate = gate_eval_summary({"modes": {"native": {
+            "eligible_expectation_match_rate": 0.8, "fallback_hit_count": 1,
+            "validation_success_rate": 1.0,
+        }}})
+        self.assertEqual(gate["status"], "fail")
+        self.assertEqual(gate["failures"], ["native_expectation_below_0_95", "native_fallback_hit"])
 
     def test_stream_smoke_gate_requires_working_event_and_successful_tool(self) -> None:
         gate = gate_smoke_summary(

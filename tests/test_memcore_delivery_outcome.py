@@ -6,7 +6,7 @@ from tests.test_qq_voice_delivery import FakeQQGateway
 
 
 class MemcoreDeliveryOutcomeTests(unittest.TestCase):
-    def deliver(self, frame, gateway=None, *, stream=True):
+    def deliver(self, frame, gateway=None, *, stream=True, turn_kind=""):
         class Engine:
             def process_turn_stream(self, _payload):
                 if stream:
@@ -16,7 +16,90 @@ class MemcoreDeliveryOutcomeTests(unittest.TestCase):
                 return frame
         return _process_qq_turn_streaming(engine=Engine(), qq_gateway=gateway or FakeQQGateway(),
             context=SimpleNamespace(session_id="private", profile_user_id="owner", character_pack_id="", reply_mode="text"),
-            turn_payload={"message": "test"}, config_module=SimpleNamespace(QQ_STREAM_REPLIES_ENABLED=True))
+            turn_payload={"message": "test", "turn_kind": turn_kind}, config_module=SimpleNamespace(QQ_STREAM_REPLIES_ENABLED=True))
+
+    def test_unavailable_image_route_keeps_its_host_notice_without_claiming_model_success(self):
+        from companion_v01.agent.generation.failures import GenerationInputFailureMixin
+
+        frame = GenerationInputFailureMixin._multimodal_unavailable_output("fixture_image_route_missing")
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                gateway = FakeQQGateway()
+                result = self.deliver(frame, gateway, stream=stream)
+                self.assertEqual(gateway.text_sends, [[frame["speech"]]])
+                self.assertEqual(result["reply_messages"], [frame["speech"]])
+                self.assertNotIn("fixture_image_route_missing", gateway.text_sends[0][0])
+                self.assertFalse(result["send_result"]["ok"])
+                self.assertTrue(result["send_result"]["failure_notice_sent"])
+                self.assertTrue(result["send_result"]["transport_ok"])
+                self.assertEqual(result["model_status"], "failed")
+                self.assertFalse(gateway.emotion_sends)
+
+    def test_provider_timeout_tells_the_user_the_model_timed_out(self):
+        from companion_v01.agent.generation.failures import GenerationFailureMixin
+
+        frame = GenerationFailureMixin._final_service_failure_output(reason="provider_timeout")
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                gateway = FakeQQGateway()
+                result = self.deliver(frame, gateway, stream=stream)
+                self.assertEqual(gateway.text_sends, [[frame["speech"]]])
+                self.assertEqual(result["reply_messages"], [frame["speech"]])
+                self.assertIn("模型响应超时", gateway.text_sends[0][0])
+                self.assertNotIn("可交付的文字结果", gateway.text_sends[0][0])
+                self.assertNotIn("provider_timeout", gateway.text_sends[0][0])
+                self.assertFalse(result["send_result"]["ok"])
+                self.assertTrue(result["send_result"]["failure_notice_sent"])
+                self.assertEqual(result["model_status"], "failed")
+                self.assertFalse(gateway.emotion_sends)
+
+    def test_plugin_event_timeout_keeps_the_existing_silent_failure_path(self):
+        from companion_v01.agent.generation.failures import GenerationFailureMixin
+
+        frame = GenerationFailureMixin._final_service_failure_output(reason="provider_timeout")
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                gateway = FakeQQGateway()
+                result = self.deliver(frame, gateway, stream=stream, turn_kind="plugin_event")
+                self.assertFalse(gateway.text_sends)
+                self.assertEqual(result["final_failure_notice_result"]["status"], "skipped")
+                self.assertEqual(result["model_status"], "failed")
+
+    def test_other_host_service_failures_keep_the_generic_notice(self):
+        from companion_v01.agent.generation.failures import GenerationFailureMixin
+
+        for reason in ("provider_unreachable", "provider_rate_limited", "provider_native_tools_unsupported"):
+            with self.subTest(reason=reason):
+                gateway = FakeQQGateway()
+                result = self.deliver(
+                    GenerationFailureMixin._final_service_failure_output(reason=reason), gateway
+                )
+                self.assertEqual(len(gateway.text_sends), 1)
+                self.assertIn("没有形成可交付的文字结果", gateway.text_sends[0][0])
+                self.assertEqual(result["model_status"], "failed")
+
+    def test_model_authored_frame_never_gets_its_speech_replaced(self):
+        frame = {
+            "speech": "model wrote this",
+            "_transient_final_failure": True,
+            "_emotion_model_authored": True,
+            "_service_failure": {"status": "unavailable", "reason": "provider_timeout"},
+        }
+        gateway = FakeQQGateway()
+        self.deliver(frame, gateway)
+        self.assertIn("没有形成可交付的文字结果", gateway.text_sends[0][0])
+
+    def test_plugin_image_route_failure_keeps_the_existing_silent_failure_path(self):
+        from companion_v01.agent.generation.failures import GenerationInputFailureMixin
+
+        frame = GenerationInputFailureMixin._multimodal_unavailable_output()
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                gateway = FakeQQGateway()
+                result = self.deliver(frame, gateway, stream=stream, turn_kind="plugin_event")
+                self.assertFalse(gateway.text_sends)
+                self.assertEqual(result["final_failure_notice_result"]["status"], "skipped")
+                self.assertEqual(result["model_status"], "failed")
 
     def test_failure_notice_is_not_successful_model_delivery_in_either_mode(self):
         for stream in (True, False):

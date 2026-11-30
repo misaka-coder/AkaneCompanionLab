@@ -27,12 +27,10 @@ from voicecore import (
 from voicecore.testing import EventFactory
 
 from companion_v01.routes.voice import build_voice_router
-from companion_v01.voice_runtime import (
-    VOICE_PLAYBACK_OUTPUT_MODE,
-    VoiceASRRealtimeTurnCoordinator,
-    VoiceASRSessionBridge,
-    VoiceRealtimeCoordinatorResolution,
-)
+from companion_v01.voice.playback.contracts import VOICE_PLAYBACK_OUTPUT_MODE
+from companion_v01.voice.asr.realtime_turn import VoiceASRRealtimeTurnCoordinator
+from companion_v01.voice.asr.bridge import VoiceASRSessionBridge
+from companion_v01.voice.realtime.protocol import VoiceRealtimeCoordinatorResolution
 
 
 class _RouteDeliveryChannel:
@@ -601,7 +599,7 @@ class VoiceRealtimeRouteTests(unittest.TestCase):
         logs: list[dict[str, Any]] = []
 
         with patch(
-            "companion_v01.voice_runtime.realtime_turn_input.VOICE_REALTIME_FINALIZE_TIMEOUT_SECONDS",
+            'companion_v01.voice.realtime.turn_input.VOICE_REALTIME_FINALIZE_TIMEOUT_SECONDS',
             0.05,
         ):
             with TestClient(self._app(factory=factory, metrics=metrics, logs=logs)) as client:

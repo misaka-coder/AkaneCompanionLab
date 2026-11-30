@@ -1,4 +1,10 @@
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
+
+from companion_v01.model_runtime.contracts import ChatJSONStreamResult
+from companion_v01.model_runtime.failures import ModelFailure
+from companion_v01.tools.handlers import memory_results as memory_results
+from companion_v01.memcore_integration.retrieval import context as retrieval_context
 
 import builtins
 import contextvars
@@ -15,44 +21,43 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import config
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services import response_builder
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.memcore_integration.manager import (
-    MemcoreManager,
+from companion_v01.agent.generation.constants import GENERATION_RECOVERY_FEEDBACK
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.prompts.context import budget as context_budget
+from companion_v01.prompts.context import memory_projection, tool_catalog
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.contracts import ChatJSONResult
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.memcore_integration.contracts import (
     normalize_memory_backend,
     resolve_memcore_provider_profile,
 )
 from companion_v01.memcore_integration.adapters import build_akane_token_counter
-from companion_v01.memcore_integration.timeline import MemcoreTimelineToolService
-from companion_v01.prompt_profiles import PromptModule, PromptProfileRegistry
-from companion_v01.retrieval_types import RetrievalPipelineResult
-from companion_v01 import retrieval_engine
+from companion_v01.memcore_integration.retrieval.navigation import MemcoreTimelineToolService
+from companion_v01.prompts.profiles import PromptModule, PromptProfileRegistry
+from companion_v01.memcore_integration.contracts import RetrievalPipelineResult
 from companion_v01.store import MemoryStore
-from companion_v01.tool_invocation import NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
-from companion_v01.tool_runtime import (
+from companion_v01.tools.protocol.invocation import NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
+from companion_v01.tools.handlers.memory import (
     BrowseMemoryToolHandler,
     OpenMemoryToolHandler,
     ReadMemoryTimelineToolHandler,
-    ToolExecutionContext,
-    ToolExecutionResult,
-    ToolFollowupEnvelope,
 )
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult, ToolFollowupEnvelope
 from memcore import bind_request_projection_messages
 
+from tests.memcore_historical_projection_fixture import seed_historical_settlement
 
-class _FakeLLM:
-    pass
-
-
-class _FakeEmbeddingProvider:
-    name = "hashed"
-    version = "test"
-    dimension = 8
-
-    def embed_text(self, text: str) -> list[float]:
-        return [0.0] * self.dimension
+from tests.support.memcore import (
+    _FakeLLM,
+    _FakeEmbeddingProvider,
+    _FinalPromptProfile,
+    _CapturePromptBuilder,
+    _PromptContextMemcoreManager,
+    _PromptContextEngine,
+)
 
 
 def _blocking_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -90,24 +95,6 @@ def _bind_test_request_projection_messages(*, messages, active_turn_id):
 
 def _ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
     return int(datetime(year, month, day, hour, minute, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
-
-
-def _raw_vector_record() -> dict[str, object]:
-    return {
-        "source_id": "raw-1",
-        "profile_user_id": "u1",
-        "session_id": "s1",
-        "character_pack_id": "char",
-        "seq_no": 1,
-        "role": "user",
-        "content": "我喜欢冰可乐。",
-        "timestamp": _ts(2026, 6, 1, 9, 0),
-        "date_label": "2026-06-01",
-        "time_of_day": "morning",
-        "semantic_tags": ["可乐"],
-        "memory_metadata": {"keywords": ["可乐"], "categories": ["preference"]},
-        "index_in_vector": True,
-    }
 
 
 class _ToolFakeStore:
@@ -194,224 +181,6 @@ class _ToolFakeEngine:
 
     def _get_retrieval_service(self) -> _ToolFakeRetrievalService:
         return self.retrieval_service
-
-
-class _FinalPromptProfile:
-    supports_thought_debug = False
-    system_prompt_override = ""
-
-    def includes(self, _module) -> bool:
-        return False
-
-    def mode_prompt_override(self, *, debug_enabled: bool = False) -> str:
-        return ""
-
-    def to_public_dict(self) -> dict[str, object]:
-        return {"name": "fake"}
-
-
-class _CapturePromptBuilder:
-    def __init__(self) -> None:
-        self.kwargs: dict[str, object] = {}
-        self.calls: list[dict[str, object]] = []
-        self.persona = SimpleNamespace(
-            final_debug_mode_prompt="debug mode",
-            final_fast_mode_prompt="fast mode",
-        )
-
-    def build_final_generation_context(self, **kwargs):
-        self.kwargs = dict(kwargs)
-        self.calls.append(dict(kwargs))
-        linear_timeline_turn = bool(
-            kwargs.get("current_message_in_raw") and not str(kwargs.get("memory_text") or "").strip()
-        )
-        ephemeral_parts = [
-            str(kwargs.get("memory_text") or "").strip(),
-            str(kwargs.get("volatile_extra_context") or "").strip(),
-            str(kwargs.get("current_visual_context") or "").strip(),
-        ]
-        ephemeral_text = "\n\n".join(part for part in ephemeral_parts if part)
-        return {
-            "system_prompt": "system",
-            "user_prompt": str(kwargs.get("current_message_text") or "").strip(),
-            "ephemeral_turns": [{"role": "user", "content": ephemeral_text}] if ephemeral_text else [],
-            "fallback": {"speech": "", "tool_call": None},
-            "visual_defaults": dict(kwargs.get("visual_defaults") or {}),
-            "debug_enabled": bool(kwargs.get("debug_enabled")),
-            "tool_prompt_context": str(kwargs.get("tool_prompt_context") or ""),
-            "system_extra_blocks": [],
-            "history_turns": [dict(turn) for turn in list(kwargs.get("history_turns") or [])],
-            "prompt_audit_sections": [],
-            "linear_timeline_turn": linear_timeline_turn,
-        }
-
-
-class _PromptContextMemcoreManager:
-    def resolve_tool_exposure_snapshot(self, *, snapshot, compaction_generation, **_kwargs):
-        # This fixture isolates prompt ordering/budget tests from persistence.
-        # Real generation storage and restart guarantees are covered by
-        # test_tool_exposure_memcore and recorded provider-wire tests.
-        return {"ok": True, "status": "created", "snapshot": snapshot,
-                "compaction_generation": compaction_generation}
-
-    enabled = True
-    available = True
-
-    def __init__(self, payload: dict[str, object], projection_payload: dict[str, object] | None = None) -> None:
-        self.payload = payload
-        self.projection_payload = projection_payload
-        self.projection_calls: list[dict[str, object]] = []
-        self.compare_calls: list[dict[str, object]] = []
-
-    def build_context_projection(self, **kwargs) -> dict[str, object]:
-        self.projection_calls.append(dict(kwargs))
-        return dict(
-            self.projection_payload
-            or {
-                "ok": False,
-                "status": "failed",
-                "reason": "projection_build_failed",
-            }
-        )
-
-    def build_context_surface(self, **kwargs) -> dict[str, object]:
-        projection = self.build_context_projection(**kwargs)
-        if not projection.get("ok"):
-            return dict(projection)
-        records = [item for item in list(projection.get("messages") or []) if isinstance(item, dict)]
-        current_id = str(kwargs.get("current_source_id") or "")
-        current_index = next(
-            (index for index, item in enumerate(records) if current_id in list(item.get("source_ids") or [])),
-            None,
-        )
-        history = [dict(item.get("payload") or {}) for item in records[:current_index]] if current_index is not None else [
-            dict(item.get("payload") or {}) for item in records
-        ]
-        current = dict(records[current_index].get("payload") or {}) if current_index is not None else None
-        active = [dict(item.get("payload") or {}) for item in records[current_index + 1 :]] if current_index is not None else []
-        return {
-            "ok": True,
-            "status": "ok",
-            "version": "context_surface_v1",
-            "provider_profile": str(projection.get("provider_profile") or "openai_chat"),
-            "history_messages": history,
-            "current_message": current,
-            "active_turn_messages": active,
-            "message_source_ids": [list(item.get("source_ids") or []) for item in records],
-            "message_projection_metadata": [
-                {
-                    "turn_id": str(item.get("turn_id") or ""),
-                    "source_ids": list(item.get("source_ids") or []),
-                    "projection_index": int(item.get("projection_index", index)),
-                    "projection_status": str(item.get("projection_status") or "complete"),
-                    "projection_version": int(item.get("projection_version") or 1),
-                }
-                for index, item in enumerate(records)
-            ],
-            "projection_hash": str(projection.get("stable_prefix_hash") or "hash"),
-            "projection_generation": int(projection.get("projection_generation") or 0),
-            "projection_version": int(projection.get("projection_version") or 1),
-            "compaction_generation": int(projection.get("compaction_generation") or 0),
-            "has_compact_history": bool(projection.get("has_compact_history")),
-            "current_turn_id": str(
-                records[current_index].get("turn_id") or ""
-            ) if current_index is not None else "",
-        }
-
-    def compare_context_projection(self, **kwargs) -> dict[str, object]:
-        self.compare_calls.append(dict(kwargs))
-        return {
-            "ok": True,
-            "status": "match",
-            "provider_profile": "openai_chat",
-            "projection_hash": "a" * 64,
-            "actual_history_hash": "a" * 64,
-            "strict_prefix": True,
-            "first_divergence_index": -1,
-            "divergence_reason": "",
-            "source_ids": ["previous"],
-        }
-
-
-class _PromptContextEngine:
-    def __init__(self, *, memcore_manager: _PromptContextMemcoreManager) -> None:
-        self.resource_manifest = None
-        self.store = SimpleNamespace()
-        self.vision_service = None
-        self.memcore_manager = memcore_manager
-        self.prompt_builder = _CapturePromptBuilder()
-        self.llm = SimpleNamespace(
-            chat_provider_protocol=lambda **_kwargs: "openai",
-            normalize_chat_history_turns=lambda turns, **_kwargs: [dict(turn) for turn in turns],
-        )
-
-    def _resolve_client_protocol_context(self, _payload) -> ClientProtocolContext:
-        return ClientProtocolContext(
-            requested_mode=ClientMode.SCENE_STATIC,
-            effective_mode=ClientMode.SCENE_STATIC,
-        )
-
-    def _get_prompt_profile_registry(self):
-        return SimpleNamespace(resolve=lambda _client_context, **_kwargs: _FinalPromptProfile())
-
-    def _get_user_runtime_projection(self, _profile_user_id: str) -> dict[str, list[object]]:
-        return {
-            "extra_bgm_tracks": [],
-            "extra_scene_groups": [],
-            "extra_character_outfits": [],
-        }
-
-    def _split_history_records(self, **kwargs):
-        return [], {
-            "source_id": "current",
-            "role": "user",
-            "content": str(kwargs.get("user_message") or ""),
-            "timestamp": int(kwargs.get("now_ts") or 1712400000),
-        }
-
-    def _render_current_message_line(self, **kwargs) -> str:
-        record = kwargs.get("current_user_record") or {}
-        return f"User: {record.get('content') or ''}"
-
-    def _get_attachment_inbox_service(self):
-        return None
-
-    def _get_generated_file_service(self):
-        return None
-
-    def _get_workspace_file_service(self):
-        return None
-
-    def _get_task_workspace_service(self):
-        return None
-
-    def _get_persona_card_service(self):
-        return None
-
-    def _build_desktop_pet_character_pack_prompt_context(self, **_kwargs) -> dict[str, str]:
-        return {"system_context": "", "reference_context": "", "active_id": ""}
-
-    def _merge_prompt_persona_contexts(self, _character_pack, _profile) -> dict[str, str]:
-        return {"system_context": "", "reference_context": "", "active_id": ""}
-
-    def _resolve_current_visual_payload(self, **_kwargs):
-        return None
-
-    def _build_memory_relationship_context(self, **_kwargs) -> str:
-        return ""
-
-    def _build_extra_context_audit_sections(self, candidates) -> list[dict[str, str]]:
-        return [
-            {"name": str(name), "text": str(text)}
-            for name, text in candidates
-            if str(name).strip() and str(text).strip()
-        ]
-
-    def _build_tool_prompt_context(self, **_kwargs) -> str:
-        return ""
-
-    def _get_prompt_builder(self) -> _CapturePromptBuilder:
-        return self.prompt_builder
 
 
 class _TimelineLegacyService:
@@ -596,34 +365,6 @@ class _ActorCaptureMemcoreManager:
         return {"ok": True, "status": "updated"}
 
 
-class _VectorWriteStore:
-    def __init__(self) -> None:
-        self.index_updates: list[tuple[str, bool]] = []
-
-    def update_message_index_in_vector(self, source_id: str, value: bool) -> None:
-        self.index_updates.append((source_id, value))
-
-
-class _VectorWriteRecorder:
-    def __init__(self) -> None:
-        self.entries: list[dict[str, object]] = []
-
-    def upsert_entries(self, entries: list[dict[str, object]]) -> None:
-        self.entries.extend(entries)
-
-
-class _ExplodingLegacyIndexStore:
-    def count_vectorizable_records(self) -> int:
-        raise AssertionError("legacy vector count should not run in memcore mode")
-
-
-class _ExplodingLegacyVectorStore:
-    collection_name = "legacy_vector"
-
-    def count_entries(self) -> int:
-        raise AssertionError("legacy vector count should not run in memcore mode")
-
-
 class _VisibleMemoryStore:
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -676,38 +417,6 @@ class _ExplodingVisibleMemoryStore:
         raise AssertionError("legacy semantic visible memory should not be read in memcore mode")
 
 
-class _LegacyRawStore:
-    def __init__(self, rows: list[dict[str, object]]) -> None:
-        self.rows = rows
-        self.batch_sizes: list[int] = []
-
-    def iter_messages_for_vector_reindex(self, batch_size: int = 64):
-        self.batch_sizes.append(int(batch_size))
-        for start in range(0, len(self.rows), max(1, int(batch_size))):
-            yield self.rows[start : start + max(1, int(batch_size))]
-
-
-class _LegacyLongTermStore:
-    def __init__(
-        self,
-        *,
-        summaries: list[dict[str, object]] | None = None,
-        semantic_summaries: list[dict[str, object]] | None = None,
-    ) -> None:
-        self.summaries = summaries or []
-        self.semantic_summaries = semantic_summaries or []
-
-    def iter_summaries_for_vector_reindex(self, batch_size: int = 64):
-        step = max(1, int(batch_size))
-        for start in range(0, len(self.summaries), step):
-            yield self.summaries[start : start + step]
-
-    def iter_semantic_summaries_for_vector_reindex(self, batch_size: int = 64):
-        step = max(1, int(batch_size))
-        for start in range(0, len(self.semantic_summaries), step):
-            yield self.semantic_summaries[start : start + step]
-
-
 def _tool_context() -> ToolExecutionContext:
     return ToolExecutionContext(
         profile_user_id="u1",
@@ -734,9 +443,17 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 self.assertTrue(opened["ok"], opened)
                 engine = CatalogEngine(memcore_manager=manager)
                 with patch.object(config, "MEMORY_BACKEND", "memcore"):
-                    context = response_builder.prepare_context(engine, user_message="screen observation",
-                        recent_raw=[], recent_episodic_summaries=[], recent_semantic_summaries=[],
-                        confirmed_snippets=[], now_ts=200, current_input_transient=True, **scope)
+                    context = response_builder.prepare_context(
+                        engine,
+                        request=ContextRequest(
+                            user_message="screen observation",
+                            recent_raw=[],
+                            confirmed_snippets=[],
+                            now_ts=200,
+                            current_input_transient=True,
+                            **scope,
+                        ),
+                    )
                 self.assertNotIn("memcore_projection_failure", context)
                 self.assertIn("screen-test", engine.prompt_builder.calls[0]["capability_catalog_context"])
                 self.assertTrue(context["prompt_context_lifecycle"]["capability_catalog"]["changed"])
@@ -757,9 +474,17 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 self.assertTrue(opened["ok"], opened)
                 engine = _PromptContextEngine(memcore_manager=manager)
                 with patch.object(config, "MEMORY_BACKEND", "memcore"):
-                    context = response_builder.prepare_context(engine, user_message="job completed: output 437",
-                        recent_raw=[], recent_episodic_summaries=[], recent_semantic_summaries=[],
-                        confirmed_snippets=[], now_ts=200, current_input_transient=True, **scope)
+                    context = response_builder.prepare_context(
+                        engine,
+                        request=ContextRequest(
+                            user_message="job completed: output 437",
+                            recent_raw=[],
+                            confirmed_snippets=[],
+                            now_ts=200,
+                            current_input_transient=True,
+                            **scope,
+                        ),
+                    )
                 self.assertNotIn("memcore_projection_failure", context)
                 self.assertIn("请完成测试", str(context))
                 self.assertIn("job completed", str(context))
@@ -921,7 +646,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 )
                 engine.memcore_manager = manager
                 with patch.object(config, "MEMORY_BACKEND", "memcore"):
-                    projection = response_builder._build_memcore_provider_history(
+                    projection = memory_projection._build_memcore_provider_history(
                         engine,
                         profile_user_id="group",
                         session_id="group",
@@ -975,7 +700,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         )
 
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
-            missing = response_builder._build_memcore_provider_history(
+            missing = memory_projection._build_memcore_provider_history(
                 engine,
                 profile_user_id="group",
                 session_id="group",
@@ -983,7 +708,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 current_source_id="",
                 chat_model_override="",
             )
-            attention = response_builder._build_memcore_provider_history(
+            attention = memory_projection._build_memcore_provider_history(
                 engine,
                 profile_user_id="group",
                 session_id="group",
@@ -1111,7 +836,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         self.assertEqual(resolve_memcore_provider_profile("canonical"), "canonical_user_assistant")
         self.assertEqual(resolve_memcore_provider_profile("finance_bot"), "")
 
-    def test_compaction_token_difference_policy_is_host_configurable(self) -> None:
+    def test_measured_compaction_thresholds_are_host_configurable(self) -> None:
         manager = MemcoreManager.__new__(MemcoreManager)
         manager.visible_scope = "user"
         manager._retrieval_mode = "hybrid"
@@ -1121,18 +846,20 @@ class MemcoreIntegrationTests(unittest.TestCase):
             MemoryConfig=lambda **kwargs: SimpleNamespace(**kwargs),
         )
         with (
-            patch.object(config, "MEMCORE_RAW_TOKEN_TRIGGER", 24000, create=True),
-            patch.object(config, "MEMCORE_RAW_TOKEN_BATCH_RATIO", 0.67, create=True),
+            patch.object(config, "MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER", 24000),
+            patch.object(config, "MEMCORE_HISTORY_COMPACTION_RATIO", 0.67),
             patch.object(config, "MEMCORE_LLM_TIMEOUT_SECONDS", 55.0, create=True),
             patch.object(config, "MEMCORE_RETRIEVAL_RESULT_TOKEN_BUDGET", 3200, create=True),
             patch.object(config, "MEMCORE_NATIVE_TIMELINE_PAGE_TOKEN_BUDGET", 7600, create=True),
         ):
             memory_config = manager._build_memory_config(fake_memcore)
-        self.assertEqual(memory_config.raw_token_trigger, 24000)
-        self.assertEqual(memory_config.raw_token_batch_ratio, 0.67)
+        self.assertEqual(memory_config.tool_card_input_token_trigger, 24000)
+        self.assertEqual(memory_config.history_compaction_ratio, 0.67)
         self.assertEqual(memory_config.llm_timeout_s, 55.0)
         self.assertEqual(memory_config.retrieval_result_token_budget, 3200)
         self.assertEqual(memory_config.native_timeline_page_token_budget, 7600)
+        self.assertFalse(hasattr(memory_config, "raw_token_trigger"))
+        self.assertFalse(hasattr(memory_config, "operation_projection_policy"))
         self.assertFalse(hasattr(memory_config, "raw_trigger_count"))
         self.assertFalse(hasattr(memory_config, "summary_batch_size"))
 
@@ -1143,7 +870,6 @@ class MemcoreIntegrationTests(unittest.TestCase):
         self.assertEqual(counter.count_text(""), 0)
 
     def test_manager_injects_single_v2_config_and_estimated_counter(self) -> None:
-        self.assertEqual(config.MEMCORE_RAW_TOKEN_TRIGGER, 48000)
         with tempfile.TemporaryDirectory() as temp_dir:
             manager = MemcoreManager(
                 backend="memcore",
@@ -1161,7 +887,8 @@ class MemcoreIntegrationTests(unittest.TestCase):
                     character_pack_id="char",
                 )
                 self.assertEqual(system.token_counter.quality, "estimated")
-                self.assertEqual(system.config.raw_token_trigger, config.MEMCORE_RAW_TOKEN_TRIGGER)
+                self.assertEqual(system.config.tool_card_input_token_trigger, config.MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER)
+                self.assertEqual(system.config.history_compaction_ratio, config.MEMCORE_HISTORY_COMPACTION_RATIO)
                 self.assertEqual(
                     system.config.retrieval_result_token_budget,
                     config.MEMCORE_RETRIEVAL_RESULT_TOKEN_BUDGET,
@@ -1197,8 +924,8 @@ class MemcoreIntegrationTests(unittest.TestCase):
             lifecycle_module._release_process_runtime(runtime)
         self.assertEqual(created, [3])
 
-    def test_begin_input_turn_recovers_stale_open_turn_before_opening_next(self) -> None:
-        from companion_v01.memcore_integration import turns as turns_module
+    def test_begin_input_turn_does_not_abort_live_long_turn_by_age(self) -> None:
+        from companion_v01.memcore_integration.writes import turns as turns_module
 
         with tempfile.TemporaryDirectory() as temp_dir:
             manager = MemcoreManager(
@@ -1238,8 +965,8 @@ class MemcoreIntegrationTests(unittest.TestCase):
         self.assertTrue(stale["writable"], stale)
         self.assertTrue(fresh["writable"], fresh)
         self.assertTrue(stale_status["ok"], stale_status)
-        self.assertEqual(stale_status["status"], "already_aborted")
-        self.assertEqual(stale_status["reason"], "host_stale_open_turn_recovery")
+        self.assertEqual(stale_status["status"], "aborted")
+        self.assertEqual(stale_status["reason"], "test_cleanup")
 
     def test_process_turn_guard_aborts_open_memcore_turn_on_exception(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
@@ -1674,7 +1401,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                     llm=SimpleNamespace(chat_provider_protocol=lambda **_kwargs: "responses"),
                 )
                 with patch("config.MEMORY_BACKEND", "memcore"):
-                    projection_read = response_builder._build_memcore_provider_history(
+                    projection_read = memory_projection._build_memcore_provider_history(
                         engine,
                         profile_user_id="u1",
                         session_id="binding-session",
@@ -1750,7 +1477,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 )
                 engine.memcore_manager = manager
                 with patch.object(config, "MEMORY_BACKEND", "memcore"):
-                    projection_read = response_builder._build_memcore_provider_history(
+                    projection_read = memory_projection._build_memcore_provider_history(
                         engine,
                         profile_user_id="u1",
                         session_id="s1",
@@ -1824,7 +1551,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
             llm=SimpleNamespace(chat_provider_protocol=lambda **_kwargs: "openai_chat"),
         )
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
-            result = response_builder._build_memcore_provider_history(
+            result = memory_projection._build_memcore_provider_history(
                 engine,
                 profile_user_id="u1",
                 session_id="s1",
@@ -2682,11 +2409,11 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 batch = manager.record_tool_batch(
                     exchanges=[
                         {
-                            "tool_name": "load_material",
+                            "tool_name": "load_images",
                             "tool_call_id": "call-image",
                             "tool_input": {"file_id": "img_001"},
                             "result": "图片已加载到模型多模态通道。",
-                            "source": "load_material",
+                            "source": "load_images",
                             "timestamp": 101,
                             "source_id_prefix": "image-load",
                             "result_status": "success",
@@ -2766,11 +2493,11 @@ class MemcoreIntegrationTests(unittest.TestCase):
                     items=[
                         (
                             {
-                                "type": "load_material",
+                                "type": "load_images",
                                 TOOL_SOURCE_FIELD: NATIVE_OPENAI,
                             },
                             ToolExecutionResult(
-                                tool_type="load_material",
+                                tool_type="load_images",
                                 followup_context="图片已加载到模型多模态通道。",
                                 model_image_inputs=[image_input],
                             ),
@@ -3110,10 +2837,11 @@ class MemcoreIntegrationTests(unittest.TestCase):
                         "audit_history_messages": [{"role": "user", "content": kwargs["user_prompt"]}],
                     }
                 )
-                return SimpleNamespace(
+                return ChatJSONResult(
                     parsed={"emotion": "normal", "speech": "主动推送已完成。", "tool_call": None},
                     raw_text='{"speech":"主动推送已完成。"}',
                     error="" if observed["ok"] else f"request_observer_rejected:{observed['reason']}",
+                    failure=None if observed["ok"] else ModelFailure("request_observer_rejected"),
                 )
 
         manager = RejectingManager()
@@ -3121,10 +2849,10 @@ class MemcoreIntegrationTests(unittest.TestCase):
         engine.llm = RejectingLLM()
         engine.memcore_manager = manager
         engine.resource_manifest = None
-        engine._normalize_final_output = lambda *, result, **_kwargs: dict(result or {})
+        engine._normalize_model_output = lambda *, result, **_kwargs: dict(result or {})
         engine._attach_memory_annotation_truth = lambda *_args, **_kwargs: None
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "stable system",
             "user_prompt": "event.finance current",
             "fallback": {"speech": "我在认真听你说，要不要多告诉我一点。"},
@@ -3146,17 +2874,17 @@ class MemcoreIntegrationTests(unittest.TestCase):
             },
         }
 
-        result = engine._build_final_response(
-            session_id="private:u1",
-            profile_user_id="u1",
-            user_message="event.finance current",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=100,
-            character_pack_id="char",
-            prompt_scope="plugin_event",
+        result = engine._generate_model_response(
+            inputs=ContextRequest(
+                session_id="private:u1",
+                profile_user_id="u1",
+                user_message="event.finance current",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=100,
+                character_pack_id="char",
+                prompt_scope="plugin_event",
+            ),
         )
 
         self.assertEqual(len(manager.calls), 1)
@@ -3211,17 +2939,17 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 retry_tail = str((kwargs.get("ephemeral_turns") or [{}])[-1].get("content") or "")
                 parsed = (
                     {"emotion": "normal"}
-                    if len(self.calls) == 1 or "上一条输出没有形成有效的工具调用或可交付回复。" not in retry_tail
+                    if len(self.calls) == 1 or GENERATION_RECOVERY_FEEDBACK not in retry_tail
                     else {"emotion": "normal", "speech": "完成"}
                 )
-                return SimpleNamespace(parsed=parsed, raw_text=json.dumps(parsed, ensure_ascii=False), error="")
+                return ChatJSONResult(parsed=parsed, raw_text=json.dumps(parsed, ensure_ascii=False), error="")
 
         manager = RecordingManager()
         llm = RetryingLLM()
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         engine.llm = llm
         engine.memcore_manager = manager
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "stable system",
             "user_prompt": "[100] message.user\ncontent:\n请回答",
             "fallback": {"speech": "fallback"},
@@ -3244,20 +2972,20 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 ],
             },
         }
-        engine._normalize_final_output = lambda *, result, **_kwargs: dict(result or {})
+        engine._normalize_model_output = lambda *, result, **_kwargs: dict(result or {})
         engine._attach_memory_annotation_truth = lambda *_args, **_kwargs: None
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
 
-        result = engine._build_final_response(
-            session_id="private:u1",
-            profile_user_id="u1",
-            user_message="请回答",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=100,
-            character_pack_id="char",
+        result = engine._generate_model_response(
+            inputs=ContextRequest(
+                session_id="private:u1",
+                profile_user_id="u1",
+                user_message="请回答",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=100,
+                character_pack_id="char",
+            ),
         )
 
         self.assertEqual(result["speech"], "完成")
@@ -3270,11 +2998,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         self.assertEqual(llm.calls[1]["ephemeral_turns"][0], llm.calls[0]["ephemeral_turns"][0])
         tail_content = llm.calls[1]["ephemeral_turns"][-1]["content"]
         self.assertIn("【宿主反馈】", tail_content)
-        self.assertIn("上一条输出没有形成有效的工具调用或可交付回复。", tail_content)
-        self.assertIn("如果仍需操作，请发出合法工具调用", tail_content)
-        self.assertIn("如果任务已完成，请输出符合协议的交付回复", tail_content)
-        self.assertIn("不要重复已完成的工具", tail_content)
-        self.assertIn("不要讨论这次格式错误", tail_content)
+        self.assertIn(GENERATION_RECOVERY_FEEDBACK, tail_content)
         # The recovery feedback is request-scoped: it never replaces the frozen
         # user message recorded in the MemCore projection.
         self.assertEqual(llm.calls[0]["user_prompt"], llm.calls[1]["user_prompt"])
@@ -3332,10 +3056,11 @@ class MemcoreIntegrationTests(unittest.TestCase):
                     }
                 )
                 parsed = {"emotion": "normal", "speech": "完成", "tool_call": None}
-                return SimpleNamespace(
+                return ChatJSONResult(
                     parsed=parsed,
                     raw_text=json.dumps(parsed, ensure_ascii=False),
                     error="" if observed["ok"] else f"request_observer_rejected:{observed['reason']}",
+                    failure=None if observed["ok"] else ModelFailure("request_observer_rejected"),
                 )
 
         manager = RecordingManager()
@@ -3422,25 +3147,25 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 },
             },
         ]
-        engine._prepare_final_response_context = lambda **_kwargs: contexts.pop(0)
-        engine._normalize_final_output = lambda *, result, **_kwargs: dict(result or {})
+        engine._prepare_generation_context = lambda **_kwargs: contexts.pop(0)
+        engine._normalize_model_output = lambda *, result, **_kwargs: dict(result or {})
         engine._attach_memory_annotation_truth = lambda *_args, **_kwargs: None
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
         state: dict[str, object] = {}
 
         for _ in range(2):
-            result = engine._build_final_response(
-                session_id="qq_group_shared_1",
-                profile_user_id="qq_group_shared_1",
-                user_message="发来了一张图片。",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
-                user_images=[{"data_url": "data:image/png;base64,AAAA"}],
-                request_projection_state=state,
+            result = engine._generate_model_response(
+                inputs=ContextRequest(
+                    session_id="qq_group_shared_1",
+                    profile_user_id="qq_group_shared_1",
+                    user_message="发来了一张图片。",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                    native_user_images=[{"data_url": "data:image/png;base64,AAAA"}],
+                    request_projection_state=state,
+                ),
             )
             self.assertEqual(result["speech"], "完成")
 
@@ -3509,14 +3234,14 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 retry_tail = str((kwargs.get("ephemeral_turns") or [{}])[-1].get("content") or "")
                 parsed = (
                     {"emotion": "normal", "speech": ""}
-                    if len(self.calls) == 1 or "上一条输出没有形成有效的工具调用或可交付回复。" not in retry_tail
+                    if len(self.calls) == 1 or GENERATION_RECOVERY_FEEDBACK not in retry_tail
                     else {"emotion": "normal", "speech": "完成"}
                 )
 
                 def generate():
                     if False:
                         yield {}
-                    return SimpleNamespace(
+                    return ChatJSONStreamResult(elapsed_ms=0.0,
                         parsed=parsed,
                         raw_text=json.dumps(parsed, ensure_ascii=False),
                         error="",
@@ -3533,7 +3258,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         engine.llm = llm
         engine.memcore_manager = manager
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "stable system",
             "user_prompt": "[100] message.user.voice\ncontent:\n请回答",
             "fallback": {"speech": "fallback"},
@@ -3557,20 +3282,20 @@ class MemcoreIntegrationTests(unittest.TestCase):
             },
         }
         engine._resolve_turn_speaker_identity = lambda *_args, **_kwargs: {"assistant_name": "Akane"}
-        engine._normalize_final_output = lambda *, result, **_kwargs: dict(result or {})
+        engine._normalize_model_output = lambda *, result, **_kwargs: dict(result or {})
         engine._attach_memory_annotation_truth = lambda *_args, **_kwargs: None
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
 
-        stream = engine._stream_final_response(
-            session_id="private:u1",
-            profile_user_id="u1",
-            user_message="请回答",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=100,
-            character_pack_id="char",
+        stream = engine._stream_model_response(
+            inputs=ContextRequest(
+                session_id="private:u1",
+                profile_user_id="u1",
+                user_message="请回答",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=100,
+                character_pack_id="char",
+            ),
         )
         while True:
             try:
@@ -3588,13 +3313,11 @@ class MemcoreIntegrationTests(unittest.TestCase):
         )
         tail_content = llm.calls[1]["ephemeral_turns"][-1]["content"]
         self.assertIn("【宿主反馈】", tail_content)
-        self.assertIn("上一条输出没有形成有效的工具调用或可交付回复。", tail_content)
-        self.assertIn("如果仍需操作，请发出合法工具调用", tail_content)
-        self.assertIn("不要重复已完成的工具", tail_content)
+        self.assertIn(GENERATION_RECOVERY_FEEDBACK, tail_content)
         self.assertEqual(len(manager.calls), 2)
         self.assertTrue(llm.assert_observed["ok"])
 
-    def test_stream_transport_fallback_survives_projection_record_failure(self) -> None:
+    def test_unsupported_stream_fallback_survives_projection_record_failure(self) -> None:
         class FlakyManager:
             bind_request_projection_messages = staticmethod(_bind_test_request_projection_messages)
 
@@ -3609,6 +3332,10 @@ class MemcoreIntegrationTests(unittest.TestCase):
 
         class FlakyLLM:
             supports_request_observer = True
+
+            def __init__(self) -> None:
+                self.stream_calls = []
+                self.nonstream_calls = []
 
             @staticmethod
             def snapshot_metrics() -> dict[str, int]:
@@ -3631,23 +3358,29 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 }
 
             def stream_chat_json(self, **kwargs):
-                observed = kwargs["request_observer"](self._request(kwargs))
+                request = self._request(kwargs)
+                self.stream_calls.append({"request": request, "prompt_cache_key": kwargs["prompt_cache_key"]})
+                observed = kwargs["request_observer"](request)
 
                 def generate():
                     if not observed["ok"]:
-                        return SimpleNamespace(
+                        return ChatJSONStreamResult(elapsed_ms=0.0,
                             parsed=dict(kwargs["fallback"]),
                             raw_text="",
                             error=f"request_observer_rejected:{observed['reason']}",
+                            failure=ModelFailure("request_observer_rejected"),
+                            fallback_used=True,
                             latest_emotion="",
                             latest_speech="",
                         )
                     if False:
                         yield {}
-                    return SimpleNamespace(
+                    return ChatJSONStreamResult(elapsed_ms=0.0,
                         parsed=dict(kwargs["fallback"]),
                         raw_text="",
-                        error="upstream disconnected",
+                        error="400 streaming unsupported",
+                        failure=ModelFailure("http_status", 400, compatibility="stream_unsupported"),
+                        fallback_used=True,
                         latest_emotion="",
                         latest_speech="",
                     )
@@ -3655,18 +3388,21 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 return generate()
 
             def call_chat_json_result(self, **kwargs):
-                observed = kwargs["request_observer"](self._request(kwargs))
-                return SimpleNamespace(
-                    parsed={"emotion": "normal", "speech": "恢复后完成。", "tool_call": None},
+                request = self._request(kwargs)
+                self.nonstream_calls.append({"request": request, "prompt_cache_key": kwargs["prompt_cache_key"]})
+                observed = kwargs["request_observer"](request)
+                return ChatJSONResult(
+                    parsed={"emotion": "normal", "speech": "恢复后完成。"},
                     raw_text='{"speech":"恢复后完成。"}',
                     error="" if observed["ok"] else f"request_observer_rejected:{observed['reason']}",
+                    failure=None if observed["ok"] else ModelFailure("request_observer_rejected"),
                 )
 
         manager = FlakyManager()
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         engine.llm = FlakyLLM()
         engine.memcore_manager = manager
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "stable system",
             "user_prompt": "event.finance current",
             "fallback": {"speech": "我在认真听你说，要不要多告诉我一点。"},
@@ -3689,21 +3425,21 @@ class MemcoreIntegrationTests(unittest.TestCase):
             },
         }
         engine._resolve_turn_speaker_identity = lambda *_args, **_kwargs: {"assistant_name": "Akane"}
-        engine._normalize_final_output = lambda *, result, **_kwargs: dict(result or {})
+        engine._normalize_model_output = lambda *, result, **_kwargs: dict(result or {})
         engine._attach_memory_annotation_truth = lambda *_args, **_kwargs: None
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
 
-        stream = engine._stream_final_response(
-            session_id="private:u1",
-            profile_user_id="u1",
-            user_message="event.finance current",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=100,
-            character_pack_id="char",
-            prompt_scope="plugin_event",
+        stream = engine._stream_model_response(
+            inputs=ContextRequest(
+                session_id="private:u1",
+                profile_user_id="u1",
+                user_message="event.finance current",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=100,
+                character_pack_id="char",
+                prompt_scope="plugin_event",
+            ),
         )
         events: list[dict[str, object]] = []
         while True:
@@ -3714,7 +3450,10 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 break
 
         self.assertEqual(len(manager.calls), 2)
+        self.assertEqual(len(engine.llm.stream_calls), 1)
+        self.assertEqual(engine.llm.stream_calls, engine.llm.nonstream_calls)
         self.assertEqual(result["speech"], "恢复后完成。")
+        self.assertNotIn("_transient_final_failure", result)
         self.assertEqual(result["_memcore_failure"]["reason"], "request_projection_record_failed")
         self.assertEqual(result["_memcore_failure"]["delivery_status"], "model_reply_preserved")
         self.assertEqual(
@@ -3732,15 +3471,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
             "system_extra_blocks": [],
             "post_user_turns": [],
         }
-        without_history = response_builder._estimate_generation_context_tokens(
+        without_history = context_budget._estimate_generation_context_tokens(
             {**base, "history_turns": []},
             [],
         )
-        with_history = response_builder._estimate_generation_context_tokens(
+        with_history = context_budget._estimate_generation_context_tokens(
             {**base, "history_turns": [{"role": "user", "content": "历史" * 200}]},
             [],
         )
-        with_ephemeral = response_builder._estimate_generation_context_tokens(
+        with_ephemeral = context_budget._estimate_generation_context_tokens(
             {**base, "history_turns": [], "ephemeral_turns": [{"role": "user", "content": "证据" * 200}]},
             [],
         )
@@ -3754,7 +3493,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
             {"source_id": "current", "role": "user", "content": "current"},
         ]
 
-        changed = response_builder._trim_oldest_prompt_raw_record(
+        changed = context_budget._trim_oldest_prompt_raw_record(
             records,
             current_source_id="current",
             current_content="current",
@@ -4220,16 +3959,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
             cancelled=lambda: False,
             result=lambda: {
                 "status": "compacted",
+                "compaction_stage": "history",
                 "provider_profile": "openai_chat",
+                "reported_input_tokens": 240_000,
+                "tool_card_input_token_trigger": 200_000,
+                "history_input_token_trigger": 180_000,
                 "before_projected_tokens": 220_000,
                 "after_projected_tokens": 28_000,
-                "before_raw_projected_tokens": 24_100,
-                "after_raw_projected_tokens": 8_000,
-                "before_terminal_raw_projected_tokens": 18_000,
-                "after_terminal_raw_projected_tokens": 1_900,
-                "planned_source_tokens": 16_080,
-                "selected_projected_tokens": 16_100,
                 "compaction_generation": 2,
+                "projection_generation": 4,
                 "source_turn_count": 39,
                 "source_entry_count": 78,
                 "summaries_created": 1,
@@ -4245,15 +3983,12 @@ class MemcoreIntegrationTests(unittest.TestCase):
             )
 
         rendered = "\n".join(captured.output)
-        self.assertIn("status=compacted", rendered)
-        self.assertIn("before_tokens=220000", rendered)
-        self.assertIn("after_tokens=28000", rendered)
-        self.assertIn("raw_before_tokens=24100", rendered)
-        self.assertIn("raw_after_tokens=8000", rendered)
-        self.assertIn("terminal_before_tokens=18000", rendered)
-        self.assertIn("terminal_after_tokens=1900", rendered)
-        self.assertIn("planned_source_tokens=16080", rendered)
-        self.assertIn("selected_source_tokens=16100", rendered)
+        self.assertIn("status=compacted stage=history", rendered)
+        self.assertIn("input_reported=240000 tool_card_trigger=200000 history_trigger=180000", rendered)
+        self.assertIn("compaction_generation=2 projection_generation=4", rendered)
+        self.assertIn("before_estimate=220000 after_estimate=28000", rendered)
+        self.assertIn("source_turns=39 source_entries=78 summaries=1", rendered)
+        self.assertNotIn("raw_before_tokens=", rendered)
         self.assertIn("namespace=abc123def456", rendered)
         self.assertNotIn("must-not-be-logged", rendered)
 
@@ -4602,71 +4337,6 @@ class MemcoreIntegrationTests(unittest.TestCase):
             ],
         )
 
-    def test_engine_memcore_mode_stops_legacy_raw_vector_writes_when_available(self) -> None:
-        engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine.store = _VectorWriteStore()
-        engine.vector_store = _VectorWriteRecorder()
-        engine.memcore_manager = _CompactionMemcoreManager(available=True)
-        record = _raw_vector_record()
-
-        with patch.object(config, "MEMORY_BACKEND", "memcore"):
-            engine._upsert_raw_record(record)
-
-        self.assertEqual(engine.vector_store.entries, [])
-        self.assertEqual(engine.store.index_updates, [("raw-1", False)])
-        self.assertFalse(record["index_in_vector"])
-
-    def test_engine_memcore_mode_keeps_legacy_raw_vector_fallback_when_unavailable(self) -> None:
-        engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine.store = _VectorWriteStore()
-        engine.vector_store = _VectorWriteRecorder()
-        engine.memcore_manager = _CompactionMemcoreManager(available=False)
-        record = _raw_vector_record()
-
-        with patch.object(config, "MEMORY_BACKEND", "memcore"):
-            engine._upsert_raw_record(record)
-
-        self.assertEqual([entry["source_id"] for entry in engine.vector_store.entries], ["raw-1"])
-        self.assertEqual(engine.store.index_updates, [])
-        self.assertTrue(record["index_in_vector"])
-
-    def test_engine_dual_mode_keeps_legacy_raw_vector_writes(self) -> None:
-        engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine.store = _VectorWriteStore()
-        engine.vector_store = _VectorWriteRecorder()
-        engine.memcore_manager = _CompactionMemcoreManager(available=True)
-        record = _raw_vector_record()
-
-        with patch.object(config, "MEMORY_BACKEND", "dual"):
-            engine._upsert_raw_record(record)
-
-        self.assertEqual([entry["source_id"] for entry in engine.vector_store.entries], ["raw-1"])
-        self.assertEqual(engine.store.index_updates, [])
-        self.assertTrue(record["index_in_vector"])
-
-    def test_engine_memcore_mode_skips_legacy_embedding_reindex_startup(self) -> None:
-        engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine.store = _ExplodingLegacyIndexStore()
-        engine.vector_store = _ExplodingLegacyVectorStore()
-        engine.memcore_manager = _CompactionMemcoreManager(available=True)
-        engine._embedding_reindex_lock = threading.RLock()
-        engine._embedding_reindex_thread = None
-        engine._embedding_reindex_status = {
-            "state": "idle",
-            "processed": 0,
-            "total": 0,
-            "started_at": 0.0,
-            "finished_at": 0.0,
-            "error": "",
-            "collection_name": "legacy_vector",
-        }
-
-        with patch.object(config, "MEMORY_BACKEND", "memcore"):
-            engine._maybe_start_embedding_reindex()
-
-        self.assertEqual(engine._embedding_reindex_status["state"], "disabled")
-        self.assertEqual(engine._embedding_reindex_status["error"], "memcore_owns_legacy_vector_index")
-        self.assertIsNone(engine._embedding_reindex_thread)
 
     def test_engine_memcore_mode_uses_current_turn_as_visible_memory_boundary(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
@@ -4680,7 +4350,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         }
 
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
-            recent_raw, episodic, semantic = engine._load_turn_visible_memory(
+            recent_raw = engine._load_turn_visible_memory(
                 session_id="s1",
                 profile_user_id="u1",
                 character_pack_id="char",
@@ -4689,8 +4359,6 @@ class MemcoreIntegrationTests(unittest.TestCase):
             )
 
         self.assertEqual(recent_raw, [user_record])
-        self.assertEqual(episodic, [])
-        self.assertEqual(semantic, [])
 
     def test_memcore_pre_retrieval_skip_does_not_lazy_load_legacy_retrieval(self) -> None:
         class _Engine:
@@ -4701,7 +4369,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 raise AssertionError("legacy retrieval should not load in memcore mode")
 
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
-            result = retrieval_engine.run_pre_retrieval_pipeline(
+            result = retrieval_context.run_pre_retrieval_pipeline(
                 _Engine(),
                 payload={},
                 profile_user_id="u1",
@@ -6002,7 +5670,9 @@ class MemcoreIntegrationTests(unittest.TestCase):
                         visual_payload={},
                     ),
                 )
-                self.assertIn("selected_projected_token_count", tool_result.followup_context)
+                self.assertNotIn("selected_projected_token_count", tool_result.followup_context)
+                diagnostics = service.render_tool_context(result, include_diagnostics=True)
+                self.assertIn("selected_projected_token_count", diagnostics)
                 self.assertIn("next_cursor", tool_result.followup_context)
                 self.assertIn("群聊第", tool_result.followup_context)
                 self.assertTrue(tool_result.followup_envelope.producer_bounded)
@@ -6537,7 +6207,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         engine = _ToolFakeEngine(memcore_manager=memcore_manager, retrieval_service=retrieval_service)
 
         with patch.object(config, "MEMORY_BACKEND", "memcore"), patch.object(config, "MEMCORE_SHADOW_COMPARE", False):
-            result = retrieval_engine.execute_retrieve_memory_tool(
+            result = memory_results.execute_retrieve_memory_tool(
                 engine,
                 call={
                     "query": "可乐",
@@ -6563,7 +6233,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         self.assertIn("raw_effective=12", result.followup_context)
         self.assertIn("仅限 memory_id=episode-cola", result.followup_context)
         self.assertNotIn("可按实际缺口任选下一步", result.followup_context)
-        from companion_v01.capability_registry import RETRIEVE_MEMORY_TOOL_SPEC
+        from companion_v01.tools.definitions.memory import RETRIEVE_MEMORY_TOOL_SPEC
         self.assertIn("If an anchor is unavailable", RETRIEVE_MEMORY_TOOL_SPEC.description)
         self.assertIn("read_memory_timeline.time_range", RETRIEVE_MEMORY_TOOL_SPEC.description)
         self.assertEqual(retrieval_service.calls, [])
@@ -6635,7 +6305,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         engine = _ToolFakeEngine(memcore_manager=memcore_manager)
 
         with patch.object(config, "MEMORY_BACKEND", "memcore"), patch.object(config, "MEMCORE_SHADOW_COMPARE", False):
-            result = retrieval_engine.execute_retrieve_memory_tool(
+            result = memory_results.execute_retrieve_memory_tool(
                 engine,
                 call={"query": "Fable 把雅可比证伪"},
                 context=_tool_context(),
@@ -6644,7 +6314,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         self.assertIn("memory_id=episode-fable", result.followup_context)
         self.assertIn("Fable 相关阶段摘要", result.followup_context)
         self.assertNotIn("可按实际缺口任选下一步", result.followup_context)
-        from companion_v01.capability_registry import RETRIEVE_MEMORY_TOOL_SPEC
+        from companion_v01.tools.definitions.memory import RETRIEVE_MEMORY_TOOL_SPEC
         instruction = RETRIEVE_MEMORY_TOOL_SPEC.description
         self.assertIn("open_memory(content)", instruction)
         self.assertIn("open_memory(sources)", instruction)
@@ -6668,7 +6338,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                     "ok": True, "retrieval_status": "found", "conversation": "group:200",
                     "navigation": [{"match_index": 1, "layer": layer, "memory_id": memory_id}],
                 }
-                result = retrieval_engine._build_retrieve_memory_tool_result(
+                result = memory_results._build_retrieve_memory_tool_result(
                     query="叙述", entity_anchors=[], topic_terms=[], time_hint=None, source_layers=[layer],
                     memory_facets=[], about_roles=[], within_memory_id="", snippets=[snippet],
                     retrieval_result={}, retrieval_backend="memcore", memcore_read=payload,
@@ -6680,7 +6350,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 self.assertEqual(result.state_updates["memory_retrieval"]["confirmed_snippets"], [snippet])
 
         raw_text = '【摘要回忆】用户引用的原文\nmemory_id: "raw-quote"'
-        result = retrieval_engine._build_retrieve_memory_tool_result(
+        result = memory_results._build_retrieve_memory_tool_result(
             query="原文", entity_anchors=[], topic_terms=[], time_hint=None, source_layers=["raw"],
             memory_facets=[], about_roles=[], within_memory_id="", snippets=[raw_text], retrieval_result={},
             retrieval_backend="memcore", memcore_read={"ok": True, "navigation": [
@@ -6721,7 +6391,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                 "truncated": False,
             }
         )
-        tool_result = retrieval_engine.execute_retrieve_memory_tool(
+        tool_result = memory_results.execute_retrieve_memory_tool(
             _ToolFakeEngine(memcore_manager=memcore_manager),
             call={"query": "完整证据"},
             context=_tool_context(),
@@ -6764,21 +6434,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         engine = _ToolFakeEngine(memcore_manager=memcore_manager, retrieval_service=retrieval_service)
 
         with patch.object(config, "MEMORY_BACKEND", "memcore"), patch.object(config, "MEMCORE_SHADOW_COMPARE", False):
-            result = retrieval_engine.execute_retrieve_memory_tool(
+            result = memory_results.execute_retrieve_memory_tool(
                 engine,
                 call={"query": "可乐"},
                 context=_tool_context(),
             )
 
-        self.assertIn("没有返回额外匹配", result.followup_context)
-        self.assertIn("不等于当前可见上下文中没有相关记录", result.followup_context)
-        self.assertIn("若已有足够的明确证据，直接据此回答", result.followup_context)
-        self.assertIn("只有现有证据仍不足", result.followup_context)
-        self.assertIn("若核对后仍无明确证据", result.followup_context)
-        self.assertNotIn("请自然说明没有想起可靠线索", result.followup_context)
+        self.assertIn(memory_results.EMPTY_RETRIEVAL_FOLLOWUP_GUIDANCE, result.followup_context)
         self.assertIn("status=empty；returned=0", result.followup_context)
         self.assertIn("read_memory_timeline", result.followup_context)
-        self.assertIn("角色标注", result.followup_context)
         self.assertEqual(retrieval_service.calls, [])
         state = result.state_updates["memory_retrieval"]
         self.assertEqual(state["retrieval_backend"], "memcore")
@@ -6824,7 +6488,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
         engine = _ToolFakeEngine(memcore_manager=memcore_manager, retrieval_service=retrieval_service)
 
         with patch.object(config, "MEMORY_BACKEND", "memcore"), patch.object(config, "MEMCORE_SHADOW_COMPARE", False):
-            result = retrieval_engine.execute_retrieve_memory_tool(
+            result = memory_results.execute_retrieve_memory_tool(
                 engine,
                 call={"query": "可乐"},
                 context=_tool_context(),
@@ -6911,27 +6575,27 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             first = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="现在的问题",
-                recent_raw=[{"role": "user", "content": "LEGACY RAW", "timestamp": 1712400000}],
-                recent_episodic_summaries=[{"diary_summary": "LEGACY EPISODIC", "timestamp": 1712400000}],
-                recent_semantic_summaries=[{"semantic_summary": "LEGACY SEMANTIC", "timestamp": 1712400000}],
-                confirmed_snippets=[],
-                now_ts=1712400000,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="现在的问题",
+                    recent_raw=[{"role": "user", "content": "LEGACY RAW", "timestamp": 1712400000}],
+                    confirmed_snippets=[],
+                    now_ts=1712400000,
+                    character_pack_id="char",
+                ),
             )
             second = response_builder.prepare_context(
                 engine,
-                session_id="s2",
-                profile_user_id="u1",
-                user_message="另一个会话的问题",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1712400001,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s2",
+                    profile_user_id="u1",
+                    user_message="另一个会话的问题",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1712400001,
+                    character_pack_id="char",
+                ),
             )
 
         captured = engine.prompt_builder.calls[0]
@@ -6956,10 +6620,10 @@ class MemcoreIntegrationTests(unittest.TestCase):
     def test_qq_actor_relation_decorates_only_the_current_request_tail(self) -> None:
         current_text = (
             "time: 2026-09-02 周三 13:04\n"
-            "actor: Cvelomy9. (id=qq:2660153472)\n"
+            "actor: FixtureMember. (id=qq:900080008)\n"
             "target: assistant\n"
             "text:\n"
-            "  刚才发生的互动：Cvelomy9.在 QQ 里戳了戳你的头像。"
+            "  刚才发生的互动：FixtureMember.在 QQ 里戳了戳你的头像。"
         )
         projection_messages = [
             {
@@ -6989,23 +6653,23 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             response_builder.prepare_context(
                 engine,
-                session_id="qq_group:427674145",
-                profile_user_id="qq:987654321",
-                user_message="刚才发生的互动：Cvelomy9.在 QQ 里戳了戳你的头像。",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1788325497,
-                character_pack_id="reimu",
-                client_context=qq_context,
-                current_user_source_id="current",
-                current_actor_relation="participant",
+                request=ContextRequest(
+                    session_id="qq_group:800020002",
+                    profile_user_id="qq:987654321",
+                    user_message="刚才发生的互动：FixtureMember.在 QQ 里戳了戳你的头像。",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1788325497,
+                    character_pack_id="reimu",
+                    client_context=qq_context,
+                    current_user_source_id="current",
+                    current_actor_relation="participant",
+                ),
             )
 
         rendered = engine.prompt_builder.calls[0]["current_message_text"]
         self.assertIn(
-            "actor: Cvelomy9. (id=qq:2660153472)\nactor_relation: participant",
+            "actor: FixtureMember. (id=qq:900080008)\nactor_relation: participant",
             rendered,
         )
         self.assertIn("戳了戳你的头像", rendered)
@@ -7071,15 +6735,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="继续实现",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1712400000,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="继续实现",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1712400000,
+                    character_pack_id="char",
+                ),
             )
 
         self.assertEqual(len(manager.catalog_calls), 1)
@@ -7142,16 +6806,16 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="继续实现",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1712400000,
-                character_pack_id="char",
-                current_user_source_id="current",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="继续实现",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1712400000,
+                    character_pack_id="char",
+                    current_user_source_id="current",
+                ),
             )
 
         self.assertEqual(len(result["post_user_turns"]), 1)
@@ -7179,7 +6843,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
             "active_turn_message_source_ids": [],
         }
 
-        shaped, base = response_builder._shape_capability_catalog_projection(
+        shaped, base = tool_catalog._shape_capability_catalog_projection(
             projection,
             compaction_generation=3,
         )
@@ -7208,7 +6872,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                         {
                             "id": "call-image",
                             "type": "function",
-                            "function": {"name": "load_material", "arguments": "{}"},
+                            "function": {"name": "load_images", "arguments": "{}"},
                         }
                     ],
                 },
@@ -7257,17 +6921,17 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="当前问题",
-                recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题"}],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
-                current_user_source_id="current",
-                post_user_turns=prepared_turns,
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="当前问题",
+                    recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题"}],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                    current_user_source_id="current",
+                    post_user_turns=prepared_turns,
+                ),
             )
 
         post_user = result["post_user_turns"]
@@ -7330,17 +6994,17 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             response_builder.prepare_context(
                 engine,
-                session_id="qq-group",
-                profile_user_id="qq-group",
-                user_message="当前消息",
-                recent_raw=[{"source_id": "current", "role": "user", "content": "当前消息"}],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                client_context=qq_context,
-                resource_manifest=resource_manifest,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="qq-group",
+                    profile_user_id="qq-group",
+                    user_message="当前消息",
+                    recent_raw=[{"source_id": "current", "role": "user", "content": "当前消息"}],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    client_context=qq_context,
+                    resource_manifest=resource_manifest,
+                    character_pack_id="char",
+                ),
             )
 
         mode_prompt = str(engine.prompt_builder.calls[0]["mode_prompt_override"])
@@ -7392,15 +7056,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         ):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="当前问题",
-                recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题"}],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="当前问题",
+                    recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题"}],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                ),
             )
 
         self.assertEqual(len(memcore_manager.compact_calls), 1)
@@ -7473,15 +7137,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         ):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="当前问题",
-                recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题"}],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="当前问题",
+                    recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题"}],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                ),
             )
 
         budget = result["prompt_budget"]
@@ -7532,15 +7196,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"), patch.object(config, "MEMCORE_SHADOW_COMPARE", True):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="当前问题",
-                recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题", "timestamp": 100}],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="当前问题",
+                    recent_raw=[{"source_id": "current", "role": "user", "content": "当前问题", "timestamp": 100}],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                ),
             )
 
         self.assertEqual(result["memcore_projection_shadow"]["status"], "match")
@@ -7621,15 +7285,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="当前问题",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="当前问题",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                ),
             )
 
         history_start = int(result["memcore_history_start_index"])
@@ -7662,15 +7326,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="当前问题",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="当前问题",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                ),
             )
 
         self.assertEqual(result["memcore_projection_failure"]["status"], "unavailable")
@@ -7697,7 +7361,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                         {
                             "id": "call-search",
                             "type": "function",
-                            "function": {"name": "exec_run", "arguments": '{"command":"search"}'},
+                            "function": {"name": "run_command", "arguments": '{"command":"search"}'},
                         }
                     ],
                 },
@@ -7748,23 +7412,23 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="查一首歌",
-                recent_raw=[
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="查一首歌",
+                    recent_raw=[
                     {"source_id": current_source_id, "role": "user", "content": "查一首歌"},
                     {"source_id": "preface", "role": "assistant", "content": "我去查。"},
                 ],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
-                current_user_source_id=current_source_id,
-                post_user_turns=[
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                    current_user_source_id=current_source_id,
+                    post_user_turns=[
                     dict(projection_messages[1]["payload"]),
                     dict(projection_messages[2]["payload"]),
                 ],
+                ),
             )
 
         self.assertNotIn("memcore_projection_failure", result)
@@ -7799,7 +7463,7 @@ class MemcoreIntegrationTests(unittest.TestCase):
                     {
                         "id": "call-search",
                         "type": "function",
-                        "function": {"name": "exec_run", "arguments": '{"command":"search"}'},
+                        "function": {"name": "run_command", "arguments": '{"command":"search"}'},
                     }
                 ],
             },
@@ -7809,20 +7473,20 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="查一首歌",
-                recent_raw=[
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="查一首歌",
+                    recent_raw=[
                     {"source_id": "current", "role": "user", "content": "查一首歌"},
                     {"source_id": "preface", "role": "assistant", "content": "我去查。"},
                 ],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=100,
-                character_pack_id="char",
-                current_user_source_id="current",
-                post_user_turns=post_user_turns,
+                    confirmed_snippets=[],
+                    now_ts=100,
+                    character_pack_id="char",
+                    current_user_source_id="current",
+                    post_user_turns=post_user_turns,
+                ),
             )
 
         self.assertNotIn("memcore_projection_failure", result)
@@ -7903,15 +7567,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
             with patch.object(config, "MEMORY_BACKEND", "memcore"):
                 response_builder.prepare_context(
                     engine,
-                    session_id="s1",
-                    profile_user_id="u1",
-                    user_message="现在的问题",
-                    recent_raw=[current],
-                    recent_episodic_summaries=[],
-                    recent_semantic_summaries=[],
-                    confirmed_snippets=[],
-                    now_ts=1712400000,
-                    character_pack_id="char",
+                    request=ContextRequest(
+                        session_id="s1",
+                        profile_user_id="u1",
+                        user_message="现在的问题",
+                        recent_raw=[current],
+                        confirmed_snippets=[],
+                        now_ts=1712400000,
+                        character_pack_id="char",
+                    ),
                 )
 
             captured = engine.prompt_builder.kwargs
@@ -7937,15 +7601,15 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="现在的问题",
-                recent_raw=[{"role": "user", "content": "LEGACY RAW", "timestamp": 1712400000}],
-                recent_episodic_summaries=[{"diary_summary": "LEGACY EPISODIC", "timestamp": 1712400000}],
-                recent_semantic_summaries=[{"semantic_summary": "LEGACY SEMANTIC", "timestamp": 1712400000}],
-                confirmed_snippets=[],
-                now_ts=1712400000,
-                character_pack_id="char",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="现在的问题",
+                    recent_raw=[{"role": "user", "content": "LEGACY RAW", "timestamp": 1712400000}],
+                    confirmed_snippets=[],
+                    now_ts=1712400000,
+                    character_pack_id="char",
+                ),
             )
 
         self.assertEqual(result["memcore_projection_failure"]["status"], "unavailable")
@@ -8002,18 +7666,18 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"), patch.object(config, "MEMCORE_SHADOW_COMPARE", True):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="真实插件事件",
-                recent_raw=[{"role": "user", "content": "LEGACY RAW MUST STAY OUT", "timestamp": 1712400000}],
-                recent_episodic_summaries=[{"diary_summary": "LEGACY EPISODIC", "timestamp": 1712400000}],
-                recent_semantic_summaries=[{"semantic_summary": "LEGACY SEMANTIC", "timestamp": 1712400000}],
-                confirmed_snippets=["AUTOMATIC RETRIEVAL MUST STAY OUT"],
-                now_ts=1712400000,
-                character_pack_id="char",
-                extra_user_context="PLUGIN INSTRUCTION",
-                stable_system_context="STABLE PLUGIN SYSTEM",
-                prompt_scope="plugin_event",
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="真实插件事件",
+                    recent_raw=[{"role": "user", "content": "LEGACY RAW MUST STAY OUT", "timestamp": 1712400000}],
+                    confirmed_snippets=["AUTOMATIC RETRIEVAL MUST STAY OUT"],
+                    now_ts=1712400000,
+                    character_pack_id="char",
+                    extra_user_context="PLUGIN INSTRUCTION",
+                    stable_system_context="STABLE PLUGIN SYSTEM",
+                    prompt_scope="plugin_event",
+                ),
             )
 
         captured = engine.prompt_builder.kwargs
@@ -8104,19 +7768,19 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="插件事件",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1712400000,
-                prompt_scope="plugin_event",
-                extra_user_context="TURN CONTEXT",
-                client_context=ClientProtocolContext(
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="插件事件",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1712400000,
+                    prompt_scope="plugin_event",
+                    extra_user_context="TURN CONTEXT",
+                    client_context=ClientProtocolContext(
                     requested_mode=ClientMode.QQ_TEXT,
                     effective_mode=ClientMode.QQ_TEXT,
+                ),
                 ),
             )
 
@@ -8190,18 +7854,18 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             response_builder.prepare_context(
                 engine,
-                session_id="desktop-session",
-                profile_user_id="master",
-                user_message="看看工作区",
-                recent_raw=[{"source_id": "current", "role": "user", "content": "看看工作区"}],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1712400000,
-                client_context=ClientProtocolContext(
+                request=ContextRequest(
+                    session_id="desktop-session",
+                    profile_user_id="master",
+                    user_message="看看工作区",
+                    recent_raw=[{"source_id": "current", "role": "user", "content": "看看工作区"}],
+                    confirmed_snippets=[],
+                    now_ts=1712400000,
+                    client_context=ClientProtocolContext(
                     requested_mode=ClientMode.DESKTOP_PET,
                     effective_mode=ClientMode.DESKTOP_PET,
                     capabilities=("speech_segments", "tts", "tool_actions"),
+                ),
                 ),
             )
 
@@ -8269,18 +7933,18 @@ class MemcoreIntegrationTests(unittest.TestCase):
         with patch.object(config, "MEMORY_BACKEND", "memcore"):
             result = response_builder.prepare_context(
                 engine,
-                session_id="s1",
-                profile_user_id="u1",
-                user_message="聊聊魔理沙",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=1712400000,
-                character_pack_id="char",
-                client_context=ClientProtocolContext(
+                request=ContextRequest(
+                    session_id="s1",
+                    profile_user_id="u1",
+                    user_message="聊聊魔理沙",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=1712400000,
+                    character_pack_id="char",
+                    client_context=ClientProtocolContext(
                     requested_mode=ClientMode.QQ_TEXT,
                     effective_mode=ClientMode.QQ_TEXT,
+                ),
                 ),
             )
 
@@ -8786,11 +8450,11 @@ class MemcoreIntegrationTests(unittest.TestCase):
         lengths = []
         while value:
             lengths.append(len(value))
-            value = response_builder._drop_oldest_prompt_lines(value)
+            value = context_budget._drop_oldest_prompt_lines(value)
         self.assertTrue(all(later < earlier for earlier, later in zip(lengths, lengths[1:])))
 
     def test_final_prompt_cache_key_ignores_volatile_persona_and_tool_readiness_state(self) -> None:
-        from companion_v01.prompt_blocks import CURRENT_ASSISTANT_STATE_MARKER
+        from companion_v01.prompts.blocks import CURRENT_ASSISTANT_STATE_MARKER
 
         base = {
             "system_prompt": f"stable rules\n{CURRENT_ASSISTANT_STATE_MARKER}\nstate A",
@@ -8810,23 +8474,23 @@ class MemcoreIntegrationTests(unittest.TestCase):
         changed_tool_context = dict(base, tool_prompt_context_hash="tool-context-b")
 
         self.assertEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(base),
-            AkaneMemoryEngine._final_prompt_cache_key(changed_state),
+            AkaneMemoryEngine._generation_cache_key(base),
+            AkaneMemoryEngine._generation_cache_key(changed_state),
         )
         self.assertEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(base),
-            AkaneMemoryEngine._final_prompt_cache_key(changed_tools),
+            AkaneMemoryEngine._generation_cache_key(base),
+            AkaneMemoryEngine._generation_cache_key(changed_tools),
         )
         self.assertEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(base),
-            AkaneMemoryEngine._final_prompt_cache_key(changed_scope),
+            AkaneMemoryEngine._generation_cache_key(base),
+            AkaneMemoryEngine._generation_cache_key(changed_scope),
         )
         self.assertEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(base),
-            AkaneMemoryEngine._final_prompt_cache_key(changed_dynamic_event),
+            AkaneMemoryEngine._generation_cache_key(base),
+            AkaneMemoryEngine._generation_cache_key(changed_dynamic_event),
         )
         interleaved_keys = {
-            AkaneMemoryEngine._final_prompt_cache_key(
+            AkaneMemoryEngine._generation_cache_key(
                 dict(
                     base,
                     prompt_scope=scope,
@@ -8842,23 +8506,23 @@ class MemcoreIntegrationTests(unittest.TestCase):
         }
         self.assertEqual(len(interleaved_keys), 1)
         self.assertNotEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(base),
-            AkaneMemoryEngine._final_prompt_cache_key(changed_stable_system),
+            AkaneMemoryEngine._generation_cache_key(base),
+            AkaneMemoryEngine._generation_cache_key(changed_stable_system),
         )
         self.assertNotEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(base),
-            AkaneMemoryEngine._final_prompt_cache_key(changed_conversation),
+            AkaneMemoryEngine._generation_cache_key(base),
+            AkaneMemoryEngine._generation_cache_key(changed_conversation),
         )
         self.assertEqual(
-            AkaneMemoryEngine._final_prompt_cache_key(base),
-            AkaneMemoryEngine._final_prompt_cache_key(changed_tool_context),
+            AkaneMemoryEngine._generation_cache_key(base),
+            AkaneMemoryEngine._generation_cache_key(changed_tool_context),
         )
-        with patch("companion_v01.engine.FINAL_PROMPT_CACHE_LAYOUT_VERSION", "responses-next-layout"):
-            changed_layout_key = AkaneMemoryEngine._final_prompt_cache_key(base)
-        self.assertNotEqual(AkaneMemoryEngine._final_prompt_cache_key(base), changed_layout_key)
-        self.assertTrue(AkaneMemoryEngine._final_prompt_cache_key(changed_scope).startswith("chat:final:"))
+        with patch('companion_v01.engine.PROMPT_CACHE_LAYOUT_VERSION', "responses-next-layout"):
+            changed_layout_key = AkaneMemoryEngine._generation_cache_key(base)
+        self.assertNotEqual(AkaneMemoryEngine._generation_cache_key(base), changed_layout_key)
+        self.assertTrue(AkaneMemoryEngine._generation_cache_key(changed_scope).startswith("chat:final:"))
         self.assertEqual(
-            AkaneMemoryEngine._final_response_max_attempts(changed_scope),
+            AkaneMemoryEngine._generation_max_attempts(),
             max(1, int(getattr(config, "CHAT_MODEL_DECISION_MAX_ATTEMPTS", 3) or 3)),
         )
 
@@ -8930,7 +8594,7 @@ class _CaptureBatchManager:
         return {"ok": True, "status": "completed", "exchanges": []}
 
 
-def _exec_trace_result(status: str, *, followup: str, tool_type: str = "exec_run") -> ToolExecutionResult:
+def _exec_trace_result(status: str, *, followup: str, tool_type: str = "run_command") -> ToolExecutionResult:
     return ToolExecutionResult(
         tool_type=tool_type,
         stream_events=[
@@ -8951,7 +8615,7 @@ def _exec_trace_result(status: str, *, followup: str, tool_type: str = "exec_run
         },
     )
 class MemcoreExecClosedLoopTests(unittest.TestCase):
-    """Phase 5.4: exec_run exchanges settle through the same MemCore path as any tool."""
+    """run_command uses the shared tool path, including legacy card readback."""
 
     def _record(
         self,
@@ -8982,7 +8646,7 @@ class MemcoreExecClosedLoopTests(unittest.TestCase):
         shaped: str = "",
     ) -> tuple[dict[str, Any], ToolExecutionResult, str]:
         call = tool_call or {
-            "type": "exec_run",
+            "type": "run_command",
             "command": "echo hi",
             TOOL_INVOCATION_ID_FIELD: "call_exec_1",
         }
@@ -9001,7 +8665,7 @@ class MemcoreExecClosedLoopTests(unittest.TestCase):
         )
         self.assertEqual(len(exchanges), 1)
         exchange = exchanges[0]
-        self.assertEqual(exchange["tool_name"], "exec_run")
+        self.assertEqual(exchange["tool_name"], "run_command")
         self.assertEqual(exchange["result"], followup)
         self.assertEqual(exchange["result_status"], "success")
 
@@ -9032,7 +8696,7 @@ class MemcoreExecClosedLoopTests(unittest.TestCase):
                 self.assertEqual(exchanges[0]["result"], followup)
                 self.assertEqual(exchanges[0]["result_status"], "success")
 
-    def test_running_exec_run_is_not_projected_as_error(self) -> None:
+    def test_running_exec_run_stays_accepted_without_faking_success(self) -> None:
         manager = _CaptureBatchManager()
         exchanges = self._record(
             manager,
@@ -9045,7 +8709,7 @@ class MemcoreExecClosedLoopTests(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(exchanges[0]["result_status"], "success")
+        self.assertEqual(exchanges[0]["result_status"], "accepted")
 
     def test_exec_terminal_statuses_are_preserved_in_memcore_observation(self) -> None:
         cases = {
@@ -9064,176 +8728,181 @@ class MemcoreExecClosedLoopTests(unittest.TestCase):
                 self.assertEqual(exchanges[0]["result_status"], status)
                 self.assertIn(followup, str(exchanges[0]["result"]))
 
-    def test_completed_exec_run_keeps_real_state_after_assistant_final(self) -> None:
-        """After settlement the observation still carries the exec terminal status."""
+    def test_final_closes_turn_without_changing_exec_result_status(self) -> None:
+        """Final closes the turn without changing the exec terminal status."""
 
-        from memcore import memory_system
-        from companion_v01.memcore_integration.manager import MemcoreManager
+        from companion_v01.memcore_integration.runtime import MemcoreManager
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-                manager = MemcoreManager(
-                    backend="memcore",
-                    storage_path=Path(temp_dir) / "exec.sqlite3",
-                    visible_scope="conversation",
-                    enable_flavor=False,
-                    shadow_compare=False,
-                    llm=_FakeLLM(),
-                    embedding_provider=_FakeEmbeddingProvider(),
+            manager = MemcoreManager(
+                backend="memcore",
+                storage_path=Path(temp_dir) / "exec.sqlite3",
+                visible_scope="conversation",
+                enable_flavor=False,
+                shadow_compare=False,
+                llm=_FakeLLM(),
+                embedding_provider=_FakeEmbeddingProvider(),
+            )
+            try:
+                opened = manager.begin_input_turn(
+                    {"source_id": "user-exec", "content": "跑个命令", "timestamp": 100},
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
                 )
-                try:
-                    opened = manager.begin_input_turn(
-                        {"source_id": "user-exec", "content": "跑个命令", "timestamp": 100},
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    turn_id = str(opened.get("turn_id") or "")
-                    batch = manager.record_tool_batch(
-                        exchanges=[
-                            {
-                                "tool_name": "exec_run",
-                                "tool_call_id": "call-exec-1",
-                                "tool_input": {"command": "echo hi"},
-                                "result": "命令已执行完成（exit_code=0）。\nstdout：\nhi",
-                                "source": "exec_run",
-                                "timestamp": 101,
-                                "source_id_prefix": "tooltrace-exec",
-                                "result_status": "success",
-                            }
-                        ],
-                        turn_id=turn_id,
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    self.assertTrue(batch["ok"], batch)
-                    observation_sid = str(batch["exchanges"][0]["tool_result_source_id"] or "")
-                    manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    completed = manager.complete_input_turn(
-                        turn_id=turn_id,
-                        assistant_record={"source_id": "assistant-final", "content": "完成了。", "timestamp": 102},
-                        memory_metadata={},
-                        provider_output_raw="完成了。",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        provider_profile="openai",
-                        provider_projection={"role": "assistant", "content": "完成了。"},
-                    )
-                    self.assertTrue(completed["ok"], completed)
-                    system = manager._get_system(
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    entries = manager._store.get_turn_entries(namespace=system.namespace, turn_id=turn_id)
-                    observation = next(
-                        (entry for entry in entries if str(getattr(entry, "source_id", "") or "") == observation_sid),
-                        None,
-                    )
-                    self.assertIsNotNone(observation)
-                    self.assertEqual(str(observation.kind or ""), "tool.exec_run.result")
-                    self.assertEqual(
-                        str((observation.trace_metadata or {}).get("status") or ""),
-                        "success",
-                    )
-                    self.assertNotIn("C:\\", json.dumps(dict(observation.payload or {}), ensure_ascii=False))
-                    self.assertNotIn("secret", json.dumps(dict(observation.payload or {}), ensure_ascii=False))
-                finally:
-                    manager.close()
+                turn_id = str(opened.get("turn_id") or "")
+                batch = manager.record_tool_batch(
+                    exchanges=[
+                        {
+                            "tool_name": "run_command",
+                            "tool_call_id": "call-exec-1",
+                            "tool_input": {"command": "echo hi"},
+                            "result": "命令已执行完成（exit_code=0）。\nstdout：\nhi",
+                            "source": "run_command",
+                            "timestamp": 101,
+                            "source_id_prefix": "tooltrace-exec",
+                            "result_status": "success",
+                        }
+                    ],
+                    turn_id=turn_id,
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                self.assertTrue(batch["ok"], batch)
+                observation_sid = str(batch["exchanges"][0]["tool_result_source_id"] or "")
+                manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                completed = manager.complete_input_turn(
+                    turn_id=turn_id,
+                    assistant_record={"source_id": "assistant-final", "content": "完成了。", "timestamp": 102},
+                    memory_metadata={},
+                    provider_output_raw="完成了。",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    provider_profile="openai",
+                    provider_projection={"role": "assistant", "content": "完成了。"},
+                )
+                self.assertTrue(completed["ok"], completed)
+                system = manager._get_system(
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                self.assertEqual(system.get_turn(turn_id).status.value, "closed")
+                self.assertEqual(system.settlement_metrics(), [])
+                entries = manager._store.get_turn_entries(namespace=system.namespace, turn_id=turn_id)
+                observation = next(
+                    (entry for entry in entries if str(getattr(entry, "source_id", "") or "") == observation_sid),
+                    None,
+                )
+                self.assertIsNotNone(observation)
+                self.assertEqual(str(observation.kind or ""), "tool.run_command.result")
+                self.assertEqual(
+                    str((observation.trace_metadata or {}).get("status") or ""),
+                    "success",
+                )
+                self.assertNotIn("C:\\", json.dumps(dict(observation.payload or {}), ensure_ascii=False))
+                self.assertNotIn("secret", json.dumps(dict(observation.payload or {}), ensure_ascii=False))
+            finally:
+                manager.close()
 
-    def test_long_exec_run_result_becomes_reloadable_card_after_assistant_final(self) -> None:
-        from companion_v01.memcore_integration.manager import MemcoreManager
+    def test_historical_long_exec_result_card_keeps_safe_reload_coordinates(self) -> None:
+        from companion_v01.memcore_integration.runtime import MemcoreManager
 
         long_output = "BEGIN|" + ("x" * 1200) + "|END"
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-                manager = MemcoreManager(
-                    backend="memcore",
-                    storage_path=Path(temp_dir) / "exec_card.sqlite3",
-                    visible_scope="conversation",
-                    enable_flavor=False,
-                    shadow_compare=False,
-                    llm=_FakeLLM(),
-                    embedding_provider=_FakeEmbeddingProvider(),
+            manager = MemcoreManager(
+                backend="memcore",
+                storage_path=Path(temp_dir) / "exec_card.sqlite3",
+                visible_scope="conversation",
+                enable_flavor=False,
+                shadow_compare=False,
+                llm=_FakeLLM(),
+                embedding_provider=_FakeEmbeddingProvider(),
+            )
+            try:
+                opened = manager.begin_input_turn(
+                    {"source_id": "user-exec-long", "content": "跑一个长命令", "timestamp": 100},
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
                 )
-                try:
-                    opened = manager.begin_input_turn(
-                        {"source_id": "user-exec-long", "content": "跑一个长命令", "timestamp": 100},
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    turn_id = str(opened.get("turn_id") or "")
-                    batch = manager.record_tool_batch(
-                        exchanges=[
-                            {
-                                "tool_name": "exec_run",
-                                "tool_call_id": "call-exec-long",
-                                "tool_input": {"command": "gen"},
-                                "result": f"命令已执行完成（exit_code=0）。\nstdout：\n{long_output}",
-                                "source": "exec_run",
-                                "timestamp": 101,
-                                "source_id_prefix": "tooltrace-exec-long",
-                                "result_status": "success",
-                            }
-                        ],
-                        turn_id=turn_id,
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    self.assertTrue(batch["ok"], batch)
-                    manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    completed = manager.complete_input_turn(
-                        turn_id=turn_id,
-                        assistant_record={"source_id": "assistant-long", "content": "跑完了。", "timestamp": 102},
-                        memory_metadata={},
-                        provider_output_raw="跑完了。",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        provider_profile="openai",
-                        provider_projection={"role": "assistant", "content": "跑完了。"},
-                    )
-                    self.assertTrue(completed["ok"], completed)
-                    projection = manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
-                    self.assertEqual(len(tool_payloads), 1)
-                    content = str(tool_payloads[0].get("content") or "")
-                    self.assertIn("[compact_reloadable]", content)
-                    self.assertIn("time: ", content)
-                    self.assertIn("tool: exec_run", content)
-                    self.assertIn("status: success", content)
-                    self.assertEqual(tool_payloads[0].get("tool_call_id"), "call-exec-long")
-                    self.assertIn("source_id:", content)
-                    for redundant_field in ("call_id:", "stored_utf8_bytes:", "result_hash:", "reload:"):
-                        self.assertNotIn(redundant_field, content)
-                    self.assertNotIn(long_output, content)
-                    self.assertNotIn("BEGIN|", content)
-                finally:
-                    manager.close()
+                turn_id = str(opened.get("turn_id") or "")
+                batch = manager.record_tool_batch(
+                    exchanges=[
+                        {
+                            "tool_name": "run_command",
+                            "tool_call_id": "call-exec-long",
+                            "tool_input": {"command": "gen"},
+                            "result": f"命令已执行完成（exit_code=0）。\nstdout：\n{long_output}",
+                            "source": "run_command",
+                            "timestamp": 101,
+                            "source_id_prefix": "tooltrace-exec-long",
+                            "result_status": "success",
+                        }
+                    ],
+                    turn_id=turn_id,
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                self.assertTrue(batch["ok"], batch)
+                manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                completed = manager.complete_input_turn(
+                    turn_id=turn_id,
+                    assistant_record={"source_id": "assistant-long", "content": "跑完了。", "timestamp": 102},
+                    memory_metadata={},
+                    provider_output_raw="跑完了。",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    provider_profile="openai",
+                    provider_projection={"role": "assistant", "content": "跑完了。"},
+                )
+                self.assertTrue(completed["ok"], completed)
+                system = manager._get_system(
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                seed_historical_settlement(system, turn_id=turn_id)
+                projection = manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
+                self.assertEqual(len(tool_payloads), 1)
+                content = str(tool_payloads[0].get("content") or "")
+                self.assertIn("[compact_reloadable]", content)
+                self.assertIn("time: ", content)
+                self.assertIn("tool: run_command", content)
+                self.assertIn("status: success", content)
+                self.assertEqual(tool_payloads[0].get("tool_call_id"), "call-exec-long")
+                self.assertIn(f"source_id: {batch['exchanges'][0]['tool_result_source_id']}", content)
+                for redundant_field in ("call_id:", "stored_utf8_bytes:", "result_hash:", "reload:"):
+                    self.assertNotIn(redundant_field, content)
+                self.assertNotIn(long_output, content)
+                self.assertNotIn("BEGIN|", content)
+            finally:
+                manager.close()
 
     def test_checkpoint_file_action_stays_complete_while_short_result_stays_inline(self) -> None:
         """A normal file write needs no special summary tool or fake card ID."""
 
-        from companion_v01.memcore_integration.manager import MemcoreManager
+        from companion_v01.memcore_integration.runtime import MemcoreManager
 
         checkpoint = (
             "# CONTINUATION\n"
@@ -9245,73 +8914,72 @@ class MemcoreExecClosedLoopTests(unittest.TestCase):
         )
         short_result = "文件已生成：gen_checkpoint（CONTINUATION.md）。"
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-                manager = MemcoreManager(
-                    backend="memcore",
-                    storage_path=Path(temp_dir) / "checkpoint.sqlite3",
-                    visible_scope="conversation",
-                    enable_flavor=False,
-                    shadow_compare=False,
-                    llm=_FakeLLM(),
-                    embedding_provider=_FakeEmbeddingProvider(),
+            manager = MemcoreManager(
+                backend="memcore",
+                storage_path=Path(temp_dir) / "checkpoint.sqlite3",
+                visible_scope="conversation",
+                enable_flavor=False,
+                shadow_compare=False,
+                llm=_FakeLLM(),
+                embedding_provider=_FakeEmbeddingProvider(),
+            )
+            try:
+                opened = manager.begin_input_turn(
+                    {"source_id": "user-checkpoint", "content": "继续长程任务", "timestamp": 100},
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
                 )
-                try:
-                    opened = manager.begin_input_turn(
-                        {"source_id": "user-checkpoint", "content": "继续长程任务", "timestamp": 100},
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    turn_id = str(opened.get("turn_id") or "")
-                    batch = manager.record_tool_batch(
-                        exchanges=[
-                            {
-                                "tool_name": "compose_file",
-                                "tool_call_id": "call-checkpoint",
-                                "tool_input": {
-                                    "output_format": "md",
-                                    "output_title": "CONTINUATION",
-                                    "content_markdown": checkpoint,
-                                },
-                                "result": short_result,
-                                "source": "native_openai",
-                                "timestamp": 101,
-                                "source_id_prefix": "tooltrace-checkpoint",
-                                "result_status": "success",
-                            }
-                        ],
-                        turn_id=turn_id,
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    self.assertTrue(batch["ok"], batch)
-                    manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    completed = manager.complete_input_turn(
-                        turn_id=turn_id,
-                        assistant_record={"source_id": "assistant-checkpoint", "content": "尚未完成。", "timestamp": 102},
-                        memory_metadata={},
-                        provider_output_raw="尚未完成。",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        provider_profile="openai",
-                        provider_projection={"role": "assistant", "content": "尚未完成。"},
-                    )
-                    self.assertTrue(completed["ok"], completed)
-                    projection = manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                finally:
-                    manager.close()
+                turn_id = str(opened.get("turn_id") or "")
+                batch = manager.record_tool_batch(
+                    exchanges=[
+                        {
+                            "tool_name": "compose_file",
+                            "tool_call_id": "call-checkpoint",
+                            "tool_input": {
+                                "output_format": "md",
+                                "output_title": "CONTINUATION",
+                                "content_markdown": checkpoint,
+                            },
+                            "result": short_result,
+                            "source": "native_openai",
+                            "timestamp": 101,
+                            "source_id_prefix": "tooltrace-checkpoint",
+                            "result_status": "success",
+                        }
+                    ],
+                    turn_id=turn_id,
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                self.assertTrue(batch["ok"], batch)
+                manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                completed = manager.complete_input_turn(
+                    turn_id=turn_id,
+                    assistant_record={"source_id": "assistant-checkpoint", "content": "尚未完成。", "timestamp": 102},
+                    memory_metadata={},
+                    provider_output_raw="尚未完成。",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    provider_profile="openai",
+                    provider_projection={"role": "assistant", "content": "尚未完成。"},
+                )
+                self.assertTrue(completed["ok"], completed)
+                projection = manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+            finally:
+                manager.close()
 
         payloads = [item["payload"] for item in projection["messages"]]
         action = next(payload for payload in payloads if payload.get("tool_calls"))
@@ -9321,114 +8989,115 @@ class MemcoreExecClosedLoopTests(unittest.TestCase):
         self.assertEqual(observation["content"], short_result)
         self.assertNotIn("[compact_reloadable]", observation["content"])
 
-    def test_exec_run_resource_result_survives_settlement_and_is_reloadable(self) -> None:
+    def test_historical_exec_resource_card_reloads_run_and_artifact_handles(self) -> None:
         """The exec resource loop's run_id + gen_* stay in the stored observation,
-        and the settled card keeps the reload path by source_id."""
-        from companion_v01.memcore_integration.manager import MemcoreManager
+        and the historical card keeps the reload path by source_id."""
+        from companion_v01.memcore_integration.runtime import MemcoreManager
 
         long_output = "命令已执行完成（exit_code=0，run_id=execrun_abcd）。\nstdout：\n" + ("x" * 1200)
         long_output += "\n已登记生成资源：gen_001(result.txt)。需要交付时调用 send_file(targets=[...])，不要自动替用户发送。"
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "compact_after_terminal"):
-                manager = MemcoreManager(
-                    backend="memcore",
-                    storage_path=Path(temp_dir) / "exec_resource.sqlite3",
-                    visible_scope="conversation",
-                    enable_flavor=False,
-                    shadow_compare=False,
-                    llm=_FakeLLM(),
-                    embedding_provider=_FakeEmbeddingProvider(),
+            manager = MemcoreManager(
+                backend="memcore",
+                storage_path=Path(temp_dir) / "exec_resource.sqlite3",
+                visible_scope="conversation",
+                enable_flavor=False,
+                shadow_compare=False,
+                llm=_FakeLLM(),
+                embedding_provider=_FakeEmbeddingProvider(),
+            )
+            try:
+                opened = manager.begin_input_turn(
+                    {"source_id": "user-exec-res", "content": "跑个命令并生成文件", "timestamp": 100},
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
                 )
-                try:
-                    opened = manager.begin_input_turn(
-                        {"source_id": "user-exec-res", "content": "跑个命令并生成文件", "timestamp": 100},
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    turn_id = str(opened.get("turn_id") or "")
-                    batch = manager.record_tool_batch(
-                        exchanges=[
-                            {
-                                "tool_name": "exec_run",
-                                "tool_call_id": "call-exec-res",
-                                "tool_input": {
-                                    "command": "gen",
-                                    "input_resources": [{"handle": "file_001", "as": "inputs/s.txt"}],
-                                    "output_globs": ["result.txt"],
-                                },
-                                "result": long_output,
-                                "source": "exec_run",
-                                "timestamp": 101,
-                                "source_id_prefix": "tooltrace-exec-res",
-                                "result_status": "success",
-                            }
-                        ],
-                        turn_id=turn_id,
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    self.assertTrue(batch["ok"], batch)
-                    observation_sid = str(batch["exchanges"][0]["tool_result_source_id"] or "")
-                    manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    manager.complete_input_turn(
-                        turn_id=turn_id,
-                        assistant_record={"source_id": "assistant-res", "content": "做完了。", "timestamp": 102},
-                        memory_metadata={},
-                        provider_output_raw="做完了。",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        provider_profile="openai",
-                        provider_projection={"role": "assistant", "content": "做完了。"},
-                    )
-                    projection = manager.build_context_projection(
-                        provider_profile="openai",
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
-                    self.assertEqual(len(tool_payloads), 1)
-                    card = str(tool_payloads[0].get("content") or "")
-                    self.assertIn("[compact_reloadable]", card)
-                    self.assertIn(f"source_id: {observation_sid}", card)
-                    self.assertEqual(tool_payloads[0].get("tool_call_id"), "call-exec-res")
-                    # The full content (run_id + gen_*) is preserved on the
-                    # observation and reachable through the card's reload key.
-                    system = manager._get_system(
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                    )
-                    entries = manager._store.get_turn_entries(namespace=system.namespace, turn_id=turn_id)
-                    observation = next(
-                        (entry for entry in entries if str(getattr(entry, "source_id", "") or "") == observation_sid),
-                        None,
-                    )
-                    self.assertIsNotNone(observation)
-                    stored = str(dict(observation.payload or {}).get("output") or "")
-                    self.assertIn("run_id=execrun_abcd", stored)
-                    self.assertIn("gen_001", stored)
-                    self.assertIn("send_file", stored)
-                    self.assertNotIn("C:\\", stored)
-                    expanded = manager.open_memory(
-                        profile_user_id="u1",
-                        session_id="s1",
-                        character_pack_id="char",
-                        arguments={"memory_id": observation_sid, "view": "content"},
-                    )
-                    self.assertTrue(expanded["ok"], expanded)
-                    self.assertIn("run_id=execrun_abcd", expanded["text"])
-                    self.assertIn("gen_001", expanded["text"])
-                finally:
-                    manager.close()
+                turn_id = str(opened.get("turn_id") or "")
+                batch = manager.record_tool_batch(
+                    exchanges=[
+                        {
+                            "tool_name": "run_command",
+                            "tool_call_id": "call-exec-res",
+                            "tool_input": {
+                                "command": "gen",
+                                "input_resources": [{"handle": "file_001", "as": "inputs/s.txt"}],
+                                "output_globs": ["result.txt"],
+                            },
+                            "result": long_output,
+                            "source": "run_command",
+                            "timestamp": 101,
+                            "source_id_prefix": "tooltrace-exec-res",
+                            "result_status": "success",
+                        }
+                    ],
+                    turn_id=turn_id,
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                self.assertTrue(batch["ok"], batch)
+                observation_sid = str(batch["exchanges"][0]["tool_result_source_id"] or "")
+                manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                completed = manager.complete_input_turn(
+                    turn_id=turn_id,
+                    assistant_record={"source_id": "assistant-res", "content": "做完了。", "timestamp": 102},
+                    memory_metadata={},
+                    provider_output_raw="做完了。",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    provider_profile="openai",
+                    provider_projection={"role": "assistant", "content": "做完了。"},
+                )
+                self.assertTrue(completed["ok"], completed)
+                system = manager._get_system(
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                seed_historical_settlement(system, turn_id=turn_id)
+                projection = manager.build_context_projection(
+                    provider_profile="openai",
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                )
+                tool_payloads = [m for m in projection.get("payloads") or [] if m.get("role") == "tool"]
+                self.assertEqual(len(tool_payloads), 1)
+                card = str(tool_payloads[0].get("content") or "")
+                self.assertIn("[compact_reloadable]", card)
+                self.assertIn(f"source_id: {observation_sid}", card)
+                self.assertEqual(tool_payloads[0].get("tool_call_id"), "call-exec-res")
+                # The full content (run_id + gen_*) is preserved on the
+                # observation and reachable through the card's reload key.
+                entries = manager._store.get_turn_entries(namespace=system.namespace, turn_id=turn_id)
+                observation = next(
+                    (entry for entry in entries if str(getattr(entry, "source_id", "") or "") == observation_sid),
+                    None,
+                )
+                self.assertIsNotNone(observation)
+                stored = str(dict(observation.payload or {}).get("output") or "")
+                self.assertIn("run_id=execrun_abcd", stored)
+                self.assertIn("gen_001", stored)
+                self.assertIn("send_file", stored)
+                self.assertNotIn("C:\\", stored)
+                expanded = manager.open_memory(
+                    profile_user_id="u1",
+                    session_id="s1",
+                    character_pack_id="char",
+                    arguments={"memory_id": observation_sid, "view": "content"},
+                )
+                self.assertTrue(expanded["ok"], expanded)
+                self.assertIn("run_id=execrun_abcd", expanded["text"])
+                self.assertIn("gen_001", expanded["text"])
+            finally:
+                manager.close()
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from channelcore_onebot import OutboundActionResult
 
-from companion_v01.capability_registry import CapabilityRegistry, CapabilitySnapshot
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.tools.exposure.models import CapabilitySnapshot
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.onebot.model_actions import (
@@ -15,10 +16,10 @@ from companion_v01.channels.qq.onebot.model_actions import (
     authorize_model_onebot_action,
     model_onebot_capabilities,
 )
-from companion_v01.client_protocol import ClientMode
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.qq_onebot import OneBotActionToolHandler
+from companion_v01.channels.protocol import ClientMode
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.qq_onebot import OneBotActionToolHandler
 
 
 def _tool_context(*, request_context=None) -> ToolExecutionContext:

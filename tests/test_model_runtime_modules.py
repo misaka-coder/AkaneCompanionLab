@@ -1,4 +1,4 @@
-"""Guards for the model runtime's static boundaries and compatibility entry."""
+"""Model runtime ownership, connected modules and instance isolation."""
 import ast
 import builtins
 import symtable
@@ -6,19 +6,18 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from companion_v01 import llm_runtime
-from companion_v01.model_runtime import models
+from companion_v01.model_runtime import contracts, runtime
 
 ROOT = Path(__file__).resolve().parents[1] / 'companion_v01'
-ENTRY = ROOT / 'llm_runtime.py'
 PACKAGE = ROOT / 'model_runtime'
+ENTRY = PACKAGE / 'runtime.py'
 
 
 class ModelRuntimeModuleTests(unittest.TestCase):
     def test_module_contexts_have_no_unbound_global_names(self):
-        for path in PACKAGE.glob('*.py'):
+        for path in PACKAGE.rglob('*.py'):
             table = symtable.symtable(path.read_text(encoding='utf-8'), str(path), 'exec')
             bound = {symbol.get_name() for symbol in table.get_symbols()
                      if symbol.is_imported() or symbol.is_assigned() or symbol.is_namespace()}
@@ -34,7 +33,7 @@ class ModelRuntimeModuleTests(unittest.TestCase):
 
             check(table)
 
-    def test_implementation_is_reachable_without_importing_the_entry(self):
+    def test_runtime_connects_implementations_without_reverse_imports(self):
         graph = {}
 
         def visit(path):
@@ -48,14 +47,14 @@ class ModelRuntimeModuleTests(unittest.TestCase):
                 for _ in range(node.level - 1):
                     base = base.parent
                 dependency = base.joinpath(*(node.module or '').split('.')).with_suffix('.py')
-                if path.is_relative_to(PACKAGE):
+                if path != ENTRY and path.is_relative_to(PACKAGE):
                     self.assertNotEqual(dependency, ENTRY, f'{path.name} imports the runtime entry')
                 if dependency.is_relative_to(PACKAGE) and dependency.exists():
                     graph[path].add(dependency)
                     visit(dependency)
 
         visit(ENTRY)
-        expected = set(PACKAGE.glob('*.py')) - {PACKAGE / '__init__.py'}
+        expected = {path for path in PACKAGE.rglob('*.py') if path.name != '__init__.py'} - {ENTRY}
         self.assertEqual(set(graph) - {ENTRY}, expected, 'an implementation module is not connected')
         active, complete = set(), set()
 
@@ -71,15 +70,40 @@ class ModelRuntimeModuleTests(unittest.TestCase):
 
         check(ENTRY)
 
-    def test_entry_reexports_the_same_model_contracts(self):
-        for name in ('ModelBundle', 'ModelExecutionTarget', 'ProviderToolProfile',
-                     'NDJSONCallResult', 'ChatJSONResult', 'ChatJSONStreamResult', 'ChatTextResult'):
-            with self.subTest(name=name):
-                self.assertIs(getattr(llm_runtime, name), getattr(models, name))
+    def test_calls_use_shared_contracts_and_the_supplied_model_target(self):
+        def completion(text):
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content=text), finish_reason='stop',
+            )])
+
+        create = Mock(side_effect=[completion('{"text":"hello"}'), completion('hello')])
+        client = SimpleNamespace(
+            _akane_protocol='openai',
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        )
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            'companion_v01.model_runtime.runtime.build_llm_client', return_value=client,
+        ):
+            model = runtime.LLMRuntime(log_dir=temporary, config_module=SimpleNamespace())
+            target = contracts.ModelExecutionTarget(
+                role='chat', bundle=contracts.ModelBundle(client, 'chosen-model'),
+                model='chosen-model', reason='test-override',
+            )
+            result = model.call_chat_json_result(
+                system_prompt='system', user_prompt='hello', fallback={}, execution_target=target,
+            )
+            text = model.call_chat_text(
+                system_prompt='system', user_prompt='hello', execution_target=target,
+            )
+        self.assertIsInstance(result, contracts.ChatJSONResult)
+        self.assertEqual(result.parsed['text'], 'hello')
+        self.assertIsInstance(text, contracts.ChatTextResult)
+        self.assertEqual(text.text, 'hello')
+        self.assertEqual([call.kwargs['model'] for call in create.call_args_list], ['chosen-model'] * 2)
 
     def test_method_ownership_does_not_depend_on_mixin_order(self):
         owners = {}
-        for owner in llm_runtime.LLMRuntime.__mro__:
+        for owner in runtime.LLMRuntime.__mro__:
             if not owner.__module__.startswith('companion_v01.model_runtime.'):
                 continue
             for name, value in vars(owner).items():
@@ -91,13 +115,13 @@ class ModelRuntimeModuleTests(unittest.TestCase):
 
     def test_log_directory_follows_the_supplied_instance_configuration(self):
         with tempfile.TemporaryDirectory() as temporary, patch(
-            'companion_v01.llm_runtime.build_llm_client',
+            'companion_v01.model_runtime.runtime.build_llm_client',
             side_effect=lambda **kwargs: SimpleNamespace(_akane_protocol='openai'),
         ):
             root = Path(temporary)
-            first = llm_runtime.LLMRuntime(config_module=SimpleNamespace(LOG_DIR=str(root / 'first')))
-            second = llm_runtime.LLMRuntime(config_module=SimpleNamespace(LOG_DIR=str(root / 'second')))
-            explicit = llm_runtime.LLMRuntime(
+            first = runtime.LLMRuntime(config_module=SimpleNamespace(LOG_DIR=str(root / 'first')))
+            second = runtime.LLMRuntime(config_module=SimpleNamespace(LOG_DIR=str(root / 'second')))
+            explicit = runtime.LLMRuntime(
                 config_module=SimpleNamespace(LOG_DIR=str(root / 'configured')),
                 log_dir=root / 'explicit',
             )

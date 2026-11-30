@@ -1,210 +1,77 @@
-from __future__ import annotations
+"""Single-Bot service container and public turn/lifecycle entrypoints."""
 
-import hashlib
-import json
+from __future__ import annotations
+from .prompts.assembly import ModelContextMixin
+from .replies.normalization import ReplyOutputMixin
+from .memcore_integration.writes.metadata import MemoryMetadataMixin
+from .engine_services.vision import VisionEngineMixin
+from .engine_services.visual_state import VisualStateMixin
+from .agent.generation.failures import GenerationInputFailureMixin
+from .agent.generation.request import GenerationEvidenceMixin
+
 import logging
-import re
 import threading
 import time
-import uuid
-from contextvars import ContextVar, copy_context
+from contextvars import copy_context
 from pathlib import Path
-from typing import Any, Callable, Generator, Mapping
+from typing import Any, Callable, Generator
 
 import config
-from memcore import memory_metadata_has_signal as memcore_metadata_has_signal
 
-from .artifact_system import ArtifactContainerService
-from .artifact_broker import ArtifactBroker
-from .attachment_inbox import AttachmentInboxService
-from .attachment_ingest import AttachmentIngestService
+from .materials.references.transfer import ArtifactBroker
 from .background_tasks import BackgroundTaskRunner
-from .capability_adapters import McpStdioCapabilityAdapter
-from .capability_registry import (
-    CapabilityRegistry,
-    CapabilitySelection,
-    CapabilitySnapshot,
-    ExecutorBroker,
-    ServerLocalOfferIndex,
-    is_document_attachment,
-    is_document_generated_file,
-    is_media_attachment,
-    is_media_generated_file,
-    resolve_capability_disclosures,
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.tools.exposure.offers import ServerLocalOfferIndex
+from companion_v01.instances.profiles import InstanceContext, build_local_default_instance_context
+from companion_v01.instances.binding import InstanceRuntimeLayout, require_instance_owned_path
+from .model_runtime.runtime import LLMRuntime
+from .model_runtime.requests.cancellation import ModelRequestCancelled
+from companion_v01.channels.protocol import (
+    DESKTOP_PET_DEFAULT_CAPABILITIES,
 )
-from . import desktop_pet_engine
-from .tool_batch import execute_tool_batch, cancelled_tool_result
-from .turn_coordination import cancellation_requested, current_cancellation_check
-from .tool_continuation import can_finish_tool_batch
-from .embedding_provider import BaseEmbeddingProvider, CachedEmbeddingProvider, HashedEmbeddingProvider
-from .generated_files import GeneratedFileService
-from .local_media_executor import LocalMediaExecutorClient
-from .image_materials import SessionImageMaterialResolver
-from . import gift_engine
-from .gift_system import GiftSystemService
-from .instance_profile import InstanceContext, build_local_default_instance_context
-from .instance_runtime import InstanceRuntimeLayout, require_instance_owned_path
-from . import media_bridge_engine
-from .huggingface_provider import HuggingFaceEmbeddingProvider
-from .jina_embedding_provider import (
-    DEFAULT_JINA_EMBEDDING_BASE_URL,
-    DEFAULT_JINA_EMBEDDING_MODEL,
-    JinaEmbeddingProvider,
-)
-from .remote_embedding_provider import RemoteEmbeddingProvider
-from .llm_runtime import LLMRuntime, ModelRequestCancelled
-from .client_protocol import ClientCapability, ClientMode, ClientProtocolContext, DESKTOP_PET_DEFAULT_CAPABILITIES
-from .execution_specs import EXEC_TOOL_SPEC_BY_ID
-from .care_runtime import CareModulePort, normalize_desktop_care_config
-from .desktop_pet_character_resources import load_character_care_config
-from .desktop_music_timeline import DesktopMusicTimelineService
-from .deployment_security import QQChannelRuntimeConfig
-from . import desktop_context_engine
-from .mode_profiles import ModeProfileRegistry
-from .output_adapters import OutputAdapterRegistry
-from .persona_config import PERSONA
-from .engine_services.turn_completion import complete_turn
-from .engine_services.turn_contracts import DeferredTurn
-from .engine_services.turn_preparation import prepare_turn
-from .engine_services.turn_rounds import run_turn_rounds
-from .engine_services.turn_transport import TurnTransportMixin
+from companion_v01.care.runtime import CareModulePort
+from companion_v01.music.feature import MusicFeature
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.channels.modes import ModeProfileRegistry
+from .replies.client_projection import OutputAdapterRegistry
+from companion_v01.characters.profiles import PERSONA
+from .agent.runtime import run_turn
+from .embeddings.assembly import EmbeddingFactoryMixin
+from .embeddings.diagnostics import EmbeddingDiagnosticsMixin
 from .engine_services.service_factories import (
     ServiceFactoryMixin,
 )
-from .engine_services.media_vision_routing import (
-    MediaVisionAndRoutingMixin,
-)
-from .engine_services.prompt_context import (
-    PromptContextMixin,
-)
-from .engine_services.output_formatting import (
-    OutputFormattingMixin,
-)
-from .engine_services.desktop_care_pet import (
-    DesktopCareAndPetMixin,
-)
-from .engine_services.memcore_turn_pipeline import (
-    MEMORY_ANNOTATION_STATUS_FIELD,
-    MEMORY_METADATA_PRESENT_FIELD,
-    _MEMCORE_OPEN_TURN_GUARD,
-    MemcoreTurnPipelineMixin,
-)
+from .care.feature import CareFeature
+from .conversation.private.scope import current_private_scope, desktop_care_scope
+from .agent.turns.context import coerce_bool
+from .engine_services.materials import MaterialServiceFactoryMixin, MaterialInputsMixin
+from companion_v01.channels.desktop.inbound.attachments import DesktopAttachmentIngressMixin
+from companion_v01.channels.desktop.delivery.material_files import DesktopMaterialFilesMixin
+from companion_v01.channels.desktop.views.materials import DesktopMaterialPanelMixin
+from .channels.desktop.material_actions import DesktopMaterialActionsMixin
+from .channels.qq.inbound.attachment_ingest import QQAttachmentIngressMixin
+from .memcore_integration.writes.guards import _MEMCORE_OPEN_TURN_GUARD
+from .memcore_integration.host import MemoryHostMixin
 from .engine_services.tool_execution import (
-    MEDIA_PRESET_ROUTING,
     ToolExecutionMixin,
 )
-from .engine_services.final_response_streamer import (
-    FINAL_RESPONSE_TEMPERATURE,
-    FINAL_RESPONSE_RECOVERY_FEEDBACK,
-    FINAL_RESPONSE_EXTERNAL_TEXT_FEEDBACK,
-    FINAL_TOOL_PROTOCOL_RECOVERY_FEEDBACK,
-    FINAL_RESPONSE_PLAIN_TEXT_FEEDBACK,
-    FINAL_PROMPT_CACHE_LAYOUT_VERSION,
-    FinalResponseStreamerMixin,
-)
-from .persona_system import PersonaCardService
-from .prompt_blocks import CURRENT_ASSISTANT_STATE_MARKER
-from .prompt_builder import PromptBuilder
-from .prompt_profiles import PromptModule, PromptProfileRegistry
-from .plugin_api import (
-    AFTER_TOOL_CALL_HOOK,
-    BEFORE_TOOL_CALL_HOOK,
-    PluginHookEnvelope,
-    PluginToolCallSnapshot,
-    PluginToolResultSnapshot,
-)
-from .plugin_text_presentation import apply_plugin_text_presentation_policy
-from .plugin_event_delivery import apply_plugin_notification_output_policy
-from . import final_output_engine
-from .local_capability_config import load_capability_config
-from .retrieval_types import RetrievalPipelineResult
-from . import retrieval_engine
-from .resource_manifest import ResourceManifest
-from .runtime_settings import BotSettingsView
-from .sticker_assets import StickerAssetService
-from . import tool_orchestration_engine
-from .tool_invocation import NATIVE_ANTHROPIC
-from .tool_invocation import NATIVE_OPENAI
-from .tool_invocation import NATIVE_REASONING_CONTENT_FIELD, NATIVE_TOOL_CALL_FIELD, NATIVE_TOOL_CALLS_FIELD
-from services import provider_continuation as continuation
-from .tool_invocation import TOOL_MODEL_ARGUMENTS_FIELD, TOOL_MODEL_NAME_FIELD
-from .tool_invocation import TOOL_INVOCATION_ID_FIELD
-from .tool_invocation import (
-    TOOL_CAPABILITY_SELECTION_FIELD,
-    TOOL_EXECUTION_RECEIPT_FIELD,
-    TOOL_EXECUTION_RECEIPTS_FIELD,
-)
-from .tool_invocation import TOOL_SOURCE_FIELD
-from .tool_runtime import (
-    AdapterCapabilityToolHandler,
-    BaseToolHandler,
-    BrowserPageToolHandler,
-    ClearAttachmentFocusToolHandler,
-    BrowseMemoryToolHandler,
-    DesktopSatelliteToolHandler,
-    FetchMediaFromUrlToolHandler,
-    InspectAttachmentToolHandler,
-    InspectGeneratedFileToolHandler,
-    InspectMediaInfoToolHandler,
-    ListWorkspaceToolHandler,
-    LoadCharacterContextToolHandler,
-    LoadMaterialToolHandler,
-    ManageGeneratedFileToolHandler,
-    OpenBrowserToolHandler,
-    OpenMusicSearchToolHandler,
-    ReadAttachmentSectionToolHandler,
-    OpenMemoryToolHandler,
-    ReadMemoryTimelineToolHandler,
-    ReadWorkspaceToolHandler,
-    RegisterWorkspaceItemsToolHandler,
-    RetrieveMemoryToolHandler,
-    RetryAttachmentToolHandler,
-    SendFileToolHandler,
-    SendStickerToolHandler,
-    ToolExecutionContext,
-    ToolExecutionResult,
-    WebSearchToolHandler,
-)
-from . import visual_context_engine
-from .vision_service import VisionObservationService
-from .store import MemoryStore, normalize_character_pack_id
-from .text_utils import (
-    detect_time_of_day_from_text,
-    extract_semantic_tags,
-    infer_time_of_day,
-    normalize_text,
-    parse_joined_tags,
-    render_chat_line,
-    render_chat_timeline,
-    timestamp_to_datetime_label,
-    timestamp_to_date_label,
-)
-from .vector_entry_builder import (
-    build_raw_vector_entry,
-    build_semantic_summary_vector_entry,
-    build_summary_vector_entry,
-)
-from .vector_store import VectorStore
-from .vision_observation_router import VisionObservationRouter
-from .workspace_files import WorkspaceFileService
+from .agent.generation.runtime import ModelGenerationMixin
+from companion_v01.characters.persona_cards import PersonaCardService
+from .agent.execution_rhythm import ExecutionRhythmService
+from .prompts.builder import PromptBuilder
+from .prompts.profiles import PromptProfileRegistry
+from charpack_core.resource_manifest import ResourceManifest
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.characters.stickers import StickerAssetService
 
-
-# Same-turn model-decision retry feedback. The retry request must reuse
-# the original user message, current images, MemCore timeline, completed
-# tool_call/tool_result and the same stable system prefix and cache key; the
-# only addition is this host feedback appended once at the tail. It is
-# request-scoped (never written into long-term history) and clearly marked as
-# host feedback, not a user message. The canonical text (including the tool
-# protocol and last-resort notes) lives in
-# engine_services/final_response_constants.py and is imported above; a second
-# copy here silently drifts from the text the policy actually appends.
-# Wire text that carries any JSON structure (braces or a quoted JSON key)
-# is treated as (possibly damaged) JSON, never as complete plain text.
-_JSON_FRAGMENT_RE = re.compile(r'[{}]|"[A-Za-z_][A-Za-z0-9_]*"\s*:')
-_TEXT_TOOL_PROTOCOL_RE = re.compile(
-    r"(?is)(?:DSML.{0,160}(?:tool_calls?|invoke|parameter)|"
-    r"(?:tool_calls?|invoke|parameter).{0,160}DSML)"
-)
+from .engine_services import visual_state
+from companion_v01.vision.service import VisionObservationService
+from .store import MemoryStore
+from .collaboration.service import CollaborationService
+from .goals.service import GoalService
+from .questions import QuestionService
+from .engine_services.vision import VisionObservationRouter
 
 
 class _ContextBoundGenerator:
@@ -262,7 +129,7 @@ logger = logging.getLogger("akane.engine")
 # Bump only when the stable final-request layout changes incompatibly. Keeping
 # the version inside the routing digest prevents a provider cache bucket built
 # from an older prefix layout from shadowing a newly stabilized conversation.
-FINAL_PROMPT_CACHE_LAYOUT_VERSION = "responses-unified-timeline-v3"
+PROMPT_CACHE_LAYOUT_VERSION = "responses-unified-timeline-v3"
 
 
 
@@ -303,17 +170,42 @@ def resolve_engine_memcore_storage_path(
     return Path(configured) if configured else Path(engine_dir) / "memcore_v01.db"
 
 
+from .agent.controls.input_recording import TurnSteeringMemoryMixin
+from .agent.turns.images import AgentImageInputsMixin
+from companion_v01.channels.desktop.inbound.screen_frames import DesktopScreenInputsMixin
+
+from .agent.turns.persistence import TurnPersistenceMixin
+from .initiative.outcome import InitiativeOutcomeMixin
+
 class AkaneMemoryEngine(
-    TurnTransportMixin,
-    FinalResponseStreamerMixin,
+    ModelGenerationMixin,
     ToolExecutionMixin,
-    MemcoreTurnPipelineMixin,
-    DesktopCareAndPetMixin,
-    OutputFormattingMixin,
-    PromptContextMixin,
-    MediaVisionAndRoutingMixin,
+    MemoryHostMixin,
+    TurnSteeringMemoryMixin,
+    TurnPersistenceMixin,
+    InitiativeOutcomeMixin,
+    AgentImageInputsMixin,
+    DesktopScreenInputsMixin,
+    QQAttachmentIngressMixin,
+    DesktopAttachmentIngressMixin,
+    DesktopMaterialFilesMixin,
+    DesktopMaterialPanelMixin,
+    DesktopMaterialActionsMixin,
+    ReplyOutputMixin,
+    ModelContextMixin,
+    MemoryMetadataMixin,
+    VisionEngineMixin,
+    VisualStateMixin,
+    GenerationInputFailureMixin,
+    GenerationEvidenceMixin,
+    MaterialInputsMixin,
+    MaterialServiceFactoryMixin,
+    EmbeddingFactoryMixin,
+    EmbeddingDiagnosticsMixin,
     ServiceFactoryMixin,
 ):
+    _coerce_bool = staticmethod(coerce_bool)
+
     def __init__(
         self,
         base_dir: Path,
@@ -327,13 +219,18 @@ class AkaneMemoryEngine(
         qq_channel_config: QQChannelRuntimeConfig | None = None,
         capability_offer_source: Any = None,
         settings: BotSettingsView | None = None,
-        user_assets_public_prefix: str = "/user-assets",
+        memcore_profiles_store: Any = None,
+        memcore_context_profiles: Any = None,
+        collaboration_bot_id: str = "",
+        conversation_reference_resolver: Callable[[str], Any] | None = None,
     ):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.instance_context = instance_context or build_local_default_instance_context()
         self.runtime_layout = runtime_layout
         self.settings = settings or BotSettingsView.from_config(config)
+        self.memcore_profiles_store = memcore_profiles_store
+        self.memcore_context_profiles = memcore_context_profiles
         artifact_data_root = runtime_layout.data_root if runtime_layout is not None else self.base_dir.resolve().parent
         self.artifact_broker = ArtifactBroker(
             instance_id=self.instance_context.instance_id,
@@ -370,16 +267,26 @@ class AkaneMemoryEngine(
         self.capability_offer_source = capability_offer_source
         self.resource_manifest = resource_manifest
         self.desktop_pet_character_resources = desktop_pet_character_resources
-        self.care_module = CareModulePort.from_feature(
-            enabled=bool(self.instance_context.features.care),
-            storage_path=self.base_dir / "care_runtime.json",
-            reset_baseline_on_start=not self.instance_context.is_compatibility_default,
-            known_conversations=lambda: self.store.list_care_conversation_origins(
-                master_qq=getattr(getattr(self, "owner_private_policy", None), "master_qq", "")),
+        self.care_feature = CareFeature(
+            resources=desktop_pet_character_resources,
+            module=CareModulePort.from_feature(
+                enabled=bool(self.instance_context.features.care),
+                storage_path=self.base_dir / "care_runtime.json",
+                reset_baseline_on_start=not self.instance_context.is_compatibility_default,
+                known_conversations=lambda: self.store.list_care_conversation_origins(
+                    master_qq=getattr(getattr(self, "owner_private_policy", None), "master_qq", "")),
+            ),
         )
         self.store = MemoryStore(self.base_dir)
+        self.collaboration = CollaborationService(
+            self.store.db_path, bot_id=collaboration_bot_id or self.instance_context.instance_id, engine=self,
+            store=self.store.collaboration_store, reference_resolver=conversation_reference_resolver,
+        )
+        self.goal_service = GoalService(store=self.store)
+        self.question_service = QuestionService(store=self.store)
+        rhythm_config_dir = runtime_layout.config_dir if runtime_layout is not None else self.base_dir
+        self.execution_rhythm_service = ExecutionRhythmService(rhythm_config_dir / "execution_rhythm.json")
         self.embedding_provider = self._build_embedding_provider()
-        self.vector_store = None
         self.llm = LLMRuntime(
             log_dir=self.logs_dir,
             instance_id=self.instance_context.instance_id,
@@ -387,68 +294,31 @@ class AkaneMemoryEngine(
             config_module=config,
         )
         self.memcore_manager = self._build_memcore_manager()
-        self.gift_service = GiftSystemService(
-            self.base_dir / "user_assets",
-            store=self.store,
-            llm=self.llm,
-            public_prefix=user_assets_public_prefix,
-        )
+        if self.memcore_manager is not None:
+            self.memcore_manager.note_store = self.store
+            self.memcore_manager.recover_experience_notes()
         self.background_tasks = BackgroundTaskRunner(
             {
                 "attachment": int(getattr(config, "BACKGROUND_ATTACHMENT_WORKERS", 3) or 3),
                 "timeline": int(getattr(config, "BACKGROUND_TIMELINE_WORKERS", 1) or 1),
                 "host-jobs": int(getattr(config, "BACKGROUND_HOST_JOB_WORKERS", 2) or 2),
-                "subagents": int(getattr(config, "BACKGROUND_HOST_JOB_WORKERS", 2) or 2),
+                "subagents": int(getattr(config, "BACKGROUND_SUBAGENT_WORKERS", 0)),
             },
             default_workers=int(getattr(config, "BACKGROUND_DEFAULT_WORKERS", 1) or 1),
         )
         self.memory_timeline_service = None
-        self.workspace_file_service = WorkspaceFileService(
-            root_dir=self.workspace_root,
-            store=self.store,
-            max_read_bytes=int(
-                getattr(config, "AKANE_WORKSPACE_MAX_READ_BYTES", 64 * 1024 * 1024) or (64 * 1024 * 1024)
-            ),
-        )
-        attachment_workspace_dir = self.workspace_file_service.layer_dir("Inbox")
-        generated_workspace_dir = self.workspace_file_service.layer_dir("Outputs")
-        self.attachment_inbox_service = AttachmentInboxService(
-            store=self.store,
-            base_dir=attachment_workspace_dir,
-            legacy_base_dirs=[self.base_dir / "attachment_inbox_files"],
-            workspace_uri_resolver=self.workspace_file_service.resolve_file_uri,
-            material_trace_recorder=self._record_attachment_material_trace,
-        )
+        self.workspace_file_service = self._get_workspace_file_service()
+        self.attachment_inbox_service = self._get_attachment_inbox_service()
         if self.settings.vision_enabled:
             self.vision_observation_router: VisionObservationRouter | None = VisionObservationRouter(
                 store=self.store,
-                gift_service=self.gift_service,
                 attachment_service=self.attachment_inbox_service,
             )
         else:
             self.vision_observation_router = None
-        self.artifact_service = ArtifactContainerService(
-            store=self.store,
-            public_path_builder=self.gift_service._build_public_path,
-        )
         self.persona_card_service = PersonaCardService(store=self.store)
         self.local_media_executor = self._create_local_media_executor()
-        self.generated_file_service = GeneratedFileService(
-            base_dir=generated_workspace_dir,
-            store=self.store,
-            attachment_service=self.attachment_inbox_service,
-            legacy_base_dirs=[self.base_dir / "generated_files"],
-            ensure_storage_ready=self.workspace_file_service.ensure_layout,
-            work_dir=self.base_dir / "generated_work",
-        )
-        self.desktop_music_timeline_service = DesktopMusicTimelineService(
-            store=self.store,
-            generated_file_service=self.generated_file_service,
-            background_tasks=self.background_tasks,
-            vocal_preparer=self._prepare_timeline_vocals,
-            transcriber=self._prepare_timeline_transcript,
-        )
-        self.gift_assets = self.gift_service
+        self.generated_file_service = self._get_generated_file_service()
         sticker_assets_dir = (
             Path(getattr(resource_manifest, "assets_dir"))
             if resource_manifest is not None and getattr(resource_manifest, "assets_dir", None)
@@ -460,8 +330,6 @@ class AkaneMemoryEngine(
                 self.base_dir / "vision_cache",
                 store=self.store,
                 resource_manifest=self.resource_manifest,
-                gift_assets_dir=self.base_dir / "user_assets",
-                gift_assets_public_prefix=user_assets_public_prefix,
                 on_observation_ready=(
                     self.vision_observation_router.handle if self.vision_observation_router is not None else None
                 ),
@@ -470,17 +338,7 @@ class AkaneMemoryEngine(
             )
         else:
             self.vision_service = None
-        self.attachment_ingest_service = AttachmentIngestService(
-            base_dir=attachment_workspace_dir,
-            store=self.store,
-            attachment_service=self.attachment_inbox_service,
-            vision_service=self.vision_service,
-            background_tasks=self.background_tasks,
-            legacy_base_dirs=[self.base_dir / "attachment_inbox_files"],
-            ensure_storage_ready=self.workspace_file_service.ensure_layout,
-            workspace_uri_resolver=self.workspace_file_service.resolve_file_uri,
-            qq_channel_config=self.qq_channel_config,
-        )
+        self.attachment_ingest_service = self._get_attachment_ingest_service()
         self.prompt_builder = PromptBuilder(
             PERSONA,
             stable_system_blocks_provider=self.stable_system_blocks_provider,
@@ -488,13 +346,16 @@ class AkaneMemoryEngine(
         self.mode_profile_registry = ModeProfileRegistry()
         self.prompt_profile_registry = PromptProfileRegistry()
         self.output_adapters = OutputAdapterRegistry()
-        from .mcp_host_manager import McpHostManager, McpManagementService
+        from companion_v01.mcp.runtime import McpHostManager
+        from companion_v01.mcp.management import McpManagementService
+        from companion_v01.tools.orchestration.workspace import OrchestrationWorkspaceStore
 
         self.mcp_host_manager = McpHostManager()
         self.mcp_management_service = McpManagementService(
             base_dir=self.capability_config_base_dir,
             manager=self.mcp_host_manager,
         )
+        self.orchestration_workspaces = OrchestrationWorkspaceStore()
         self.tool_handlers = self._build_tool_handlers()
         # Server-local offer index for all concrete in-process handlers. Static
         # handlers are always ready; handlers with capability_status() are probed.
@@ -505,30 +366,51 @@ class AkaneMemoryEngine(
             server_offer_index=_server_offer_index,
         )
         self.executor_broker = ExecutorBroker(capability_offer_source)
-        self._embedding_reindex_lock = threading.RLock()
-        self._embedding_reindex_stop = threading.Event()
-        self._embedding_reindex_thread: threading.Thread | None = None
+        from .plugins.host_services.program import ProgramCapabilityCaller
+        self.program_capabilities = ProgramCapabilityCaller(
+            resolve_handlers=self._resolve_tool_handlers,
+            resolve_selection=self._resolve_capability_selection,
+            broker=self.executor_broker,
+        )
+        self.music_feature = MusicFeature(
+            store=self.store, materials=self.generated_file_service,
+            caller=self.program_capabilities, background_tasks=self.background_tasks,
+        )
         self._close_lock = threading.RLock()
         self._closed = False
         self._close_status: dict[str, Any] | None = None
-        self._embedding_reindex_status = {
-            "state": "disabled" if self._memcore_owns_legacy_vector_index() or self.vector_store is None else "idle",
-            "processed": 0,
-            "total": 0,
-            "started_at": 0.0,
-            "finished_at": 0.0,
-            "error": "memcore_owns_legacy_vector_index" if self._memcore_owns_legacy_vector_index() else "",
-            "collection_name": str(getattr(self.vector_store, "collection_name", "")),
-        }
-        self._maybe_start_embedding_reindex()
 
-    def reset(self) -> None:
-        self.store.reset()
-        if hasattr(self, "vector_store") and self.vector_store is not None:
-            self.vector_store.reset()
-        self.gift_service.reset()
-        if self.vision_service is not None:
-            self.vision_service.reset()
+    def get_care_module(self) -> CareModulePort:
+        care = getattr(self, "care_feature", None)
+        return care.module if care is not None else CareModulePort.disabled("not_configured")
+
+    def care_feature_status(self) -> dict[str, Any]:
+        return self.get_care_module().status_payload()
+
+    def care_enabled_for_context(self, *, character_pack_id, client_context) -> bool:
+        care = getattr(self, "care_feature", None)
+        return care is not None and care.enabled_for_context(
+            character_pack_id=character_pack_id, client_context=client_context)
+
+    @desktop_care_scope
+    def build_desktop_care_snapshot(self, *, profile_user_id, character_pack_id,
+                                   session_id="", legacy_state=None, now_ms=None):
+        if getattr(self, "care_feature", None) is None:
+            return self.get_care_module().disabled_result()
+        return self.care_feature.build_desktop_care_snapshot(
+            scope=current_private_scope(self), profile_user_id=profile_user_id,
+            character_pack_id=character_pack_id, session_id=session_id,
+            legacy_state=legacy_state, now_ms=now_ms)
+
+    @desktop_care_scope
+    def manage_desktop_care_action(self, *, profile_user_id, character_pack_id,
+                                  action, item_id="", session_id="", request_id="", now_ms=None):
+        if getattr(self, "care_feature", None) is None:
+            return self.get_care_module().disabled_result()
+        return self.care_feature.manage_desktop_care_action(
+            scope=current_private_scope(self), profile_user_id=profile_user_id,
+            character_pack_id=character_pack_id, action=action, item_id=item_id,
+            session_id=session_id, request_id=request_id, now_ms=now_ms)
 
     def reload_model_services(
         self,
@@ -555,7 +437,7 @@ class AkaneMemoryEngine(
             client_mode=client_mode,
             character_pack_id=character_pack_id,
         )
-        return visual_context_engine.build_resource_manifest(
+        return visual_state.build_resource_manifest(
             self,
             profile_user_id=profile_user_id,
             resource_manifest=resource_manifest,
@@ -565,7 +447,8 @@ class AkaneMemoryEngine(
     def request_shutdown(self) -> None:
         """Signal cooperative workers before bounded shutdown joins begin."""
 
-        self._embedding_reindex_stop.set()
+        from .model_runtime.cooldown import retire_runtime
+        retire_runtime(getattr(self, "llm", None))
         subagents = getattr(self, "host_subagent_jobs", None)
         if subagents is not None:
             subagents.request_shutdown()
@@ -576,25 +459,17 @@ class AkaneMemoryEngine(
                 request_execution_shutdown()
             except Exception:
                 logger.warning("execution provider shutdown signal failed")
-        memcore_manager = getattr(self, "memcore_manager", None)
-        request_shutdown = getattr(memcore_manager, "request_shutdown", None)
-        if callable(request_shutdown):
-            request_shutdown()
+        # MemCore stops accepting writes when signalled. Its close below owns
+        # that signal, after attachment and vision workers have finished writing.
 
     def close(self) -> dict[str, Any]:
         """Stop all known writers before the process can be replaced/migrated."""
 
         with self._close_lock:
-            if self._closed:
-                return dict(
-                    self._close_status
-                    or {
-                        "status": "degraded",
-                        "reason": "writer_shutdown_in_progress",
-                        "failures": ["shutdown_in_progress"],
-                    }
-                )
+            if self._closed and not (self._close_status or {}).get("retryable"):
+                return self.close_status()
             self._closed = True
+            self._close_status = None
         self.request_shutdown()
 
         failures: list[str] = []
@@ -604,23 +479,6 @@ class AkaneMemoryEngine(
             value = max(0.0, deadline - time.monotonic())
             return min(value, cap) if cap is not None else value
 
-        browser_handler = (getattr(self, "tool_handlers", {}) or {}).get("browser_page")
-        browser_close = getattr(browser_handler, "close", None)
-        if callable(browser_close):
-            try:
-                if browser_close(timeout=remaining(cap=5.0)) is False:
-                    failures.append("browser_page_close_failed")
-            except Exception:
-                failures.append("browser_page_close_failed")
-
-        mcp_host_manager = getattr(self, "mcp_host_manager", None)
-        if mcp_host_manager is not None:
-            try:
-                if not mcp_host_manager.close(timeout=remaining(cap=5.0)):
-                    failures.append("mcp_host_manager_timeout")
-            except Exception:
-                failures.append("mcp_host_manager_close_failed")
-
         background_tasks = getattr(self, "background_tasks", None)
         if background_tasks is not None:
             try:
@@ -629,45 +487,56 @@ class AkaneMemoryEngine(
             except Exception:
                 failures.append("background_tasks_close_failed")
 
-        for name in ("vision_service",):
-            service = getattr(self, name, None)
+        if not failures:
+            service = getattr(self, "vision_service", None)
             close = getattr(service, "close", None)
             if callable(close):
                 try:
                     if close(timeout=remaining(cap=5.0)) is False:
-                        failures.append(f"{name}_timeout")
+                        failures.append("vision_service_timeout")
                 except Exception:
-                    failures.append(f"{name}_close_failed")
+                    failures.append("vision_service_close_failed")
 
-        thread = getattr(self, "_embedding_reindex_thread", None)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=remaining(cap=5.0))
-        if thread is not None and thread.is_alive():
-            failures.append("embedding_reindex_timeout")
+        if not failures:
+            browser_handler = (getattr(self, "tool_handlers", {}) or {}).get("browser_page")
+            browser_close = getattr(browser_handler, "close", None)
+            if callable(browser_close):
+                try:
+                    if browser_close(timeout=remaining(cap=5.0)) is False:
+                        failures.append("browser_page_close_failed")
+                except Exception:
+                    failures.append("browser_page_close_failed")
+
+            mcp_host_manager = getattr(self, "mcp_host_manager", None)
+            if mcp_host_manager is not None:
+                try:
+                    if not mcp_host_manager.close(timeout=remaining(cap=5.0)):
+                        failures.append("mcp_host_manager_timeout")
+                except Exception:
+                    failures.append("mcp_host_manager_close_failed")
 
         memcore_manager = getattr(self, "memcore_manager", None)
-        if memcore_manager is not None:
+        if not failures and memcore_manager is not None:
             try:
                 if not memcore_manager.close(timeout=remaining()):
                     failures.append("memcore_close_deferred")
             except Exception:
                 failures.append("memcore_close_failed")
-        vector_store = getattr(self, "vector_store", None)
-        if vector_store is not None and "embedding_reindex_timeout" not in failures:
-            try:
-                vector_store.close()
-            except Exception:
-                failures.append("vector_store_close_failed")
         # The shared model belongs to the engine, not any one memory namespace.
         # Keep it alive if a writer or background worker has not drained yet.
         if not failures:
-            for client in self.__dict__.pop("_subagent_route_clients", {}).values():
+            clients = self.__dict__.get("_subagent_route_clients", {})
+            for key, client in list(clients.items()):
                 close = getattr(client, "close", None)
                 if callable(close):
                     try:
                         close()
                     except Exception:
                         failures.append("subagent_client_close_failed")
+                        continue
+                # Failed clients remain reachable for the next close attempt;
+                # successful clients must not be closed twice.
+                clients.pop(key, None)
             embedding_close = getattr(getattr(self, "embedding_provider", None), "close", None)
             if callable(embedding_close):
                 try:
@@ -679,10 +548,43 @@ class AkaneMemoryEngine(
             "status": "stopped" if not failures else "degraded",
             "reason": "closed" if not failures else "writer_shutdown_incomplete",
             "failures": failures,
+            # Drainable resources retain their state after both timeout and
+            # exception. Keep dependent resources open and permit another try.
+            # Browser/MCP shutdown currently latch closed before draining:
+            # retrying them could report success without proving the drain.
+            "retryable": bool(failures) and all(
+                failure in {
+                    "background_tasks_timeout", "background_tasks_close_failed",
+                    "vision_service_timeout", "vision_service_close_failed",
+                    "memcore_close_deferred",
+                    "memcore_close_failed", "subagent_client_close_failed",
+                    "embedding_close_incomplete", "embedding_close_failed",
+                }
+                for failure in failures
+            ),
         }
+        if failures:
+            # Restart preparation can only report a generic reason; keep the
+            # concrete writer names here so a failed drain stays diagnosable.
+            logger.warning("engine shutdown incomplete failures=%s", ",".join(failures))
+            if "background_tasks_timeout" in failures:
+                logger.warning("background shutdown pending lanes=%s", background_tasks.snapshot()["lanes"])
         with self._close_lock:
             self._close_status = dict(result)
         return result
+
+    def close_status(self) -> dict[str, Any]:
+        """Return the recorded shutdown result without repeating the close."""
+
+        with self._close_lock:
+            if self._closed and self._close_status is None:
+                return {
+                    "status": "degraded",
+                    "reason": "writer_shutdown_in_progress",
+                    "failures": ["shutdown_in_progress"],
+                    "retryable": True,
+                }
+            return dict(self._close_status or {})
 
     def _build_memcore_manager(self):
         try:
@@ -734,29 +636,11 @@ class AkaneMemoryEngine(
         self.settings = current
         return current
 
-    def mark_generated_file_delivery(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        generated_id: str,
-        delivery_status: str,
-        timestamp: int | None = None,
-    ) -> dict[str, Any] | None:
-        return media_bridge_engine.mark_generated_file_delivery(
-            self,
-            profile_user_id=profile_user_id,
-            session_id=session_id,
-            generated_id=generated_id,
-            delivery_status=delivery_status,
-            timestamp=timestamp,
-        )
 
     def process_turn(self, payload: dict[str, Any]) -> dict[str, Any]:
-        from .plugin_invocation_scope import plugin_turn_scope
-        from .owner_private_session import private_turn_scope
+        from .conversation.private.scope import private_turn_scope
 
-        with plugin_turn_scope(self), private_turn_scope(self, payload):
+        with private_turn_scope(self, payload):
             return self._process_turn_scoped(payload)
 
     def _process_turn_scoped(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -788,34 +672,7 @@ class AkaneMemoryEngine(
                 "speech_segments": [], "tool_events": [], "npc_turns": [],
                 "execution_cancellations": []}
 
-    def _run_turn_core(
-        self,
-        payload: dict[str, Any],
-        *,
-        mode: str,
-        _precommitted_memcore_turn: dict[str, str] | None = None,
-        _voice_playback_context: str = "",
-    ) -> Generator[dict[str, Any], None, dict[str, Any]]:
-        """Single authoritative turn mainline shared by sync and stream entries.
-
-        ``process_turn`` drains this generator and returns its value; the
-        streaming entry forwards every yielded event and returns the same value.
-        Only streaming mode emits user-visible events; sync mode must never
-        yield (the sync drain raises if that invariant breaks).
-        """
-        turn = prepare_turn(
-            self, payload, mode=mode,
-            _precommitted_memcore_turn=_precommitted_memcore_turn,
-            _voice_playback_context=_voice_playback_context,
-        )
-        if isinstance(turn, DeferredTurn):
-            if str(mode or "").strip() == "stream":
-                yield {"type": "final", "payload": turn.output}
-            return turn.output
-        outcome = yield from run_turn_rounds(self, turn)
-        if outcome.stopped_output is not None:
-            return outcome.stopped_output
-        return (yield from complete_turn(self, turn, outcome.state))
+    _run_turn_core = run_turn
 
 
     def process_voice_turn_stream(
@@ -852,6 +709,9 @@ class AkaneMemoryEngine(
                 "transient_user_message": True,
                 "transient_assistant_message": True,
                 "client_capabilities": [*DESKTOP_PET_DEFAULT_CAPABILITIES, "speech_units_v1"],
+                # The realtime voice loop always speaks its reply; the capability
+                # alone would not say so.
+                "voice_output_enabled": True,
             },
             _precommitted_memcore_turn={
                 "source_id": normalized_source_id,
@@ -892,6 +752,7 @@ class AkaneMemoryEngine(
                 "transient_assistant_message": True,
                 "voice_speculative_candidate": True,
                 "client_capabilities": [*DESKTOP_PET_DEFAULT_CAPABILITIES, "speech_units_v1"],
+                "voice_output_enabled": True,
             },
             **({"_voice_playback_context": playback_context} if playback_context else {}),
         )
@@ -916,7 +777,7 @@ class AkaneMemoryEngine(
         payload: dict[str, Any],
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
-        from .owner_private_session import private_turn_scope
+        from .conversation.private.scope import private_turn_scope
 
         with private_turn_scope(self, payload):
             yield from self._process_turn_stream_inner(payload, **kwargs)
@@ -931,24 +792,22 @@ class AkaneMemoryEngine(
         guard_token = _MEMCORE_OPEN_TURN_GUARD.set({})
         exit_reason = "turn_stream_scope_exited_open"
         try:
-            from .plugin_invocation_scope import plugin_turn_scope
 
-            with plugin_turn_scope(self):
-                core = self._run_turn_core(
-                    payload,
-                    mode="stream",
-                    _precommitted_memcore_turn=_precommitted_memcore_turn,
-                    **({"_voice_playback_context": _voice_playback_context} if _voice_playback_context else {}),
-                )
-                from .owner_private_session import current_private_scope
-                private = current_private_scope(self)
-                try:
-                    for event in core:
-                        if private and private.proactive_guard:
-                            private.proactive_guard.before_event(event)
-                        yield event
-                finally:
-                    core.close()
+            core = self._run_turn_core(
+                payload,
+                mode="stream",
+                _precommitted_memcore_turn=_precommitted_memcore_turn,
+                **({"_voice_playback_context": _voice_playback_context} if _voice_playback_context else {}),
+            )
+            from .conversation.private.scope import current_private_scope
+            private = current_private_scope(self)
+            try:
+                for event in core:
+                    if private and private.proactive_guard:
+                        private.proactive_guard.before_event(event)
+                    yield event
+            finally:
+                core.close()
         except ModelRequestCancelled:
             exit_reason = "turn_scope_revoked"
             output = self._cancelled_model_turn_output()

@@ -12,25 +12,25 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.generated_files import GeneratedFileService
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.plugin_contribution_policy import TrustedReadNetworkContributionPolicy
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
+from companion_v01.materials.generated.service import GeneratedFileService
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.plugins.contributions.policy import TrustedReadNetworkContributionPolicy
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
 from companion_v01.store import MemoryStore
-from companion_v01.tool_invocation import (
+from companion_v01.tools.protocol.invocation import (
     NATIVE_OPENAI,
     TOOL_INVOCATION_ID_FIELD,
     TOOL_MODEL_NAME_FIELD,
     TOOL_SOURCE_FIELD,
 )
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

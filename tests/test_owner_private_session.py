@@ -5,11 +5,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from companion_v01.owner_private_session import OwnerPrivateSessionPolicy, memory_scope
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.memory_read_policy import MemoryReadPolicy
-from companion_v01.engine_services.response_builder import _shape_capability_catalog_projection
+from companion_v01.conversation.private.scope import OwnerPrivateSessionPolicy, memory_scope
+from companion_v01.conversation.references import ConversationReferenceAuthority
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.memcore_integration.retrieval.access import MemoryReadPolicy
+from companion_v01.prompts.context.tool_catalog import _shape_capability_catalog_projection
 from tests.test_memory_conversation_selection import _Embedding
 
 
@@ -17,7 +17,7 @@ class OwnerPrivateSessionTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.refs = PluginConversationReferenceAuthority(Path(self.temp.name) / "refs.key", instance_id="one")
+        self.refs = ConversationReferenceAuthority(Path(self.temp.name) / "refs.key", instance_id="one")
         self.manager = SimpleNamespace()
         self.policy = OwnerPrivateSessionPolicy(enabled=True, master_qq="12345", references=self.refs, manager=self.manager)
         self.desktop = {"user_id": "desktop-session", "real_user_id": "master", "character_pack_id": "cecilia", "client_mode": "desktop_pet"}
@@ -52,7 +52,7 @@ class OwnerPrivateSessionTests(unittest.TestCase):
 
     def test_private_material_handles_are_shared_but_unverified_access_is_not(self):
         from companion_v01.store import MemoryStore
-        from companion_v01.owner_private_session import private_asset_scope
+        from companion_v01.conversation.private.scope import private_asset_scope
         store = MemoryStore(Path(self.temp.name)/"files")
         self.policy.store = store
         qq = store.add_attachment_inbox_item(profile_user_id="master", session_id="master", origin_name="qq.pdf")
@@ -73,7 +73,7 @@ class OwnerPrivateSessionTests(unittest.TestCase):
     def test_voice_continues_shared_history_and_releases_turn_after_settlement(self):
         from dataclasses import replace
         from tests.test_voice_runtime_production import VoiceRuntimeProductionTests, _ThinkingEngine, _Adapter, _open_request, _commit_realtime_turn
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         helper = VoiceRuntimeProductionTests()
         manager = helper._manager(Path(self.temp.name))
         self.addCleanup(manager.close)
@@ -107,7 +107,7 @@ class OwnerPrivateSessionTests(unittest.TestCase):
 
     def test_shared_project_selection_keeps_same_owner_and_rejects_unsigned_alias(self):
         from companion_v01.store import MemoryStore
-        from companion_v01.project_workspace import ProjectWorkspaceService
+        from companion_v01.project_workspaces.service import ProjectWorkspaceService
         store = self.policy.store = MemoryStore(Path(self.temp.name) / "host-projects")
         service = ProjectWorkspaceService(store=store, execution_workspace_root=Path(self.temp.name) / "work")
         qq = service.scope_for(profile_user_id="master", session_id="master", client_mode="qq_text")
@@ -124,9 +124,9 @@ class OwnerPrivateSessionTests(unittest.TestCase):
 
     def test_background_worker_restores_signed_scope_after_foreground_ends(self):
         from concurrent.futures import ThreadPoolExecutor
-        from companion_v01.host_tool_jobs import HostToolJobRuntime
-        from companion_v01.host_jobs import HostJobOwner
-        from companion_v01.owner_private_session import current_private_scope
+        from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+        from companion_v01.jobs.contracts import HostJobOwner
+        from companion_v01.conversation.private.scope import current_private_scope
         engine = SimpleNamespace(owner_private_policy=self.policy,
             _resolve_payload_character_pack_id=lambda payload: payload['character_pack_id'])
         worker = HostToolJobRuntime.__new__(HostToolJobRuntime)
@@ -142,8 +142,8 @@ class OwnerPrivateSessionTests(unittest.TestCase):
         self.assertEqual(job.owner.session_id, "desktop-session")
 
     def test_voice_lease_waits_for_both_barge_in_and_worker_tail(self):
-        from companion_v01.turn_coordination import TurnCoordinator
-        from companion_v01.voice_runtime.private_session import PrivateVoiceLease
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
+        from companion_v01.voice.runtime.private_session import PrivateVoiceLease
         async def run():
             coordinator = TurnCoordinator()
             lease = PrivateVoiceLease(coordinator, "cecilia")
@@ -171,7 +171,7 @@ class OwnerPrivateSessionTests(unittest.TestCase):
 
     def test_voice_activity_replay_does_not_restart_private_cooldown(self):
         from companion_v01.store import MemoryStore
-        from companion_v01.voice_runtime.private_session import PrivateVoiceMemory
+        from companion_v01.voice.runtime.private_session import PrivateVoiceMemory
         store = self.policy.store = MemoryStore(Path(self.temp.name) / "voice-activity")
         manager = SimpleNamespace(record_voice_projection=lambda record, **kwargs: {"ok": True, "status": "ok"})
         port = PrivateVoiceMemory(manager, self.policy, self.desktop)
@@ -185,8 +185,8 @@ class OwnerPrivateSessionTests(unittest.TestCase):
         from dataclasses import replace
         from tests.test_voice_runtime_production import (VoiceRuntimeProductionTests, _ThinkingEngine, _TTSClient,
                                                           _Adapter, _open_request, _commit_realtime_turn)
-        from companion_v01.voice_runtime import VOICE_PLAYBACK_OUTPUT_MODE
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.voice.playback.contracts import VOICE_PLAYBACK_OUTPUT_MODE
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         helper = VoiceRuntimeProductionTests()
         manager = helper._manager(Path(self.temp.name))
         self.addCleanup(manager.close)
@@ -231,7 +231,7 @@ class OwnerPrivateSessionTests(unittest.TestCase):
         from dataclasses import replace
         from tests.test_voice_runtime_production import (VoiceRuntimeProductionTests, _ThinkingEngine, _Adapter,
                                                          _open_request, _commit_realtime_turn)
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         helper = VoiceRuntimeProductionTests()
         manager = helper._manager(Path(self.temp.name))
         self.addCleanup(manager.close)
@@ -401,7 +401,7 @@ class OwnerPrivateSessionTests(unittest.TestCase):
         self.assertEqual(store.owner_private_activity(character_pack_id="cecilia"), {"last_user_at": 120, "last_reply_at": 121})
 
     def test_other_client_input_does_not_interrupt_optional_turn(self):
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         async def run():
             coordinator = TurnCoordinator()
             async with coordinator.hold("master", "master", actor_id="same-owner", channel="qq", turn_kind="plugin_event") as token:
@@ -412,8 +412,8 @@ class OwnerPrivateSessionTests(unittest.TestCase):
         asyncio.run(run())
 
     def test_new_owner_input_cancels_unsent_proactive_only(self):
-        from companion_v01.turn_coordination import cancellation_requested
-        from companion_v01.model_request_control import ModelRequestCancelled
+        from companion_v01.agent.controls.cancellation import cancellation_requested
+        from companion_v01.model_runtime.requests.cancellation import ModelRequestCancelled
         qq = {"user_id": "master", "real_user_id": "master", "character_pack_id": "cecilia", "client_mode": "qq_text",
               "_memory_qq_ref": self.refs.issue_qq(profile_user_id="master", session_id="master",
                                                     character_pack_id="cecilia", user_id=12345, group_id=0)}
@@ -442,10 +442,11 @@ class OwnerPrivateSessionTests(unittest.TestCase):
         from contextlib import redirect_stdout
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-        from companion_v01.deployment_security import AdminWriteAuth
-        from companion_v01.desktop_conversation_auth import DesktopConversationAuth, build_desktop_conversation_auth_router
+        from companion_v01.host.security.deployment import AdminWriteAuth
+        from companion_v01.channels.desktop.auth import DesktopConversationAuth
+        from companion_v01.routes.desktop_auth import build_desktop_conversation_auth_router
         from companion_v01.routes.think import build_think_router
-        from companion_v01.turn_coordination import TurnCoordinator
+        from companion_v01.agent.controls.coordinator import TurnCoordinator
         from tests.test_backend_route_modules import FakeGuard, FakeRuntimeMetrics
         captured = []
         coordinator = TurnCoordinator()

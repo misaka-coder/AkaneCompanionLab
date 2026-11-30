@@ -98,7 +98,7 @@ resolved_chain_ready = isinstance(getattr(QuotedMessage, 'mentions', None), prop
 raise SystemExit(0 if required <= names and channel_ready and resolved_chain_ready else 1)
 "@ 2>$null
     if ($LASTEXITCODE -ne 0) { return $false }
-    # Verify actual V6 authorship, not just the package version or exported names.
+    # Verify provider authorship and measured compaction, not only package versions.
     & $PythonPath (Join-Path $PSScriptRoot "check_memcore_runtime_contract.py") 2>$null | Out-Null
     return ($LASTEXITCODE -eq 0)
 }

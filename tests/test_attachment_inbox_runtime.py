@@ -8,19 +8,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01 import attachment_inbox
-from companion_v01.attachment_inbox import AttachmentInboxService
+from companion_v01.materials.inbox.service import AttachmentInboxService
 from companion_v01.store import MemoryStore
 
 
-ROOT = Path(__file__).resolve().parents[1] / "companion_v01"
-ENTRY = ROOT / "attachment_inbox.py"
-PACKAGE = ROOT / "attachment_inbox_runtime"
+ROOT = Path(__file__).resolve().parents[1] / "companion_v01/materials"
+ENTRY = ROOT / "inbox/service.py"
+PACKAGE = ROOT / "inbox"
 
 
 class AttachmentInboxBoundaryTests(unittest.TestCase):
     def test_modules_do_not_depend_on_unbound_globals(self):
-        for path in PACKAGE.glob("*.py"):
+        for path in ROOT.rglob("*.py"):
             table = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
             bound = {symbol.get_name() for symbol in table.get_symbols()
                      if symbol.is_imported() or symbol.is_assigned() or symbol.is_namespace()}
@@ -50,14 +49,35 @@ class AttachmentInboxBoundaryTests(unittest.TestCase):
                 for _ in range(node.level - 1):
                     base = base.parent
                 dependency = base.joinpath(*(node.module or "").split(".")).with_suffix(".py")
-                if path.is_relative_to(PACKAGE):
+                if path != ENTRY:
                     self.assertNotEqual(dependency, ENTRY, f"{path.name} imports the entry")
-                if dependency.is_relative_to(PACKAGE) and dependency.exists():
+                if dependency.is_relative_to(ROOT) and dependency.exists():
                     graph[path].add(dependency)
                     visit(dependency)
 
         visit(ENTRY)
-        self.assertEqual(set(graph) - {ENTRY}, set(PACKAGE.glob("*.py")) - {PACKAGE / "__init__.py"})
+        expected = set(PACKAGE.glob("*.py")) - {ENTRY, PACKAGE / "__init__.py"}
+        internal = {path for path in graph if path.parent == PACKAGE} - {ENTRY}
+        # Some inbox modules are consumed directly by peers outside this package
+        # (engine_services/vision.py reads image observations). Those imports are
+        # real entries too, so reachability is the union of both.
+        external = set()
+        for path in ROOT.parent.rglob("*.py"):
+            if path.parent == PACKAGE:
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.ImportFrom) or not node.level:
+                    continue
+                base = path.parent
+                for _ in range(node.level - 1):
+                    base = base.parent
+                dependency = base.joinpath(*(node.module or "").split(".")).with_suffix(".py")
+                if dependency.parent == PACKAGE and dependency.exists():
+                    external.add(dependency)
+        external -= {ENTRY, PACKAGE / "__init__.py"}
+        self.assertEqual(internal | external, expected)
+        self.assertTrue(any(path.parent == ROOT / "reading" for path in graph))
+        self.assertTrue(any(path.parent == ROOT / "context" for path in graph))
         active, complete = set(), set()
 
         def check(path):
@@ -72,19 +92,22 @@ class AttachmentInboxBoundaryTests(unittest.TestCase):
 
         check(ENTRY)
 
-    def test_original_constant_exports_keep_their_identity(self):
-        from companion_v01.attachment_inbox_runtime import definitions
-        for name in (
-            "ACTIVE_ATTACHMENT_STATUSES", "READY_ATTACHMENT_STATUSES", "AUTO_FOCUS_BATCH_SECONDS",
-            "DEFAULT_WORKSPACE_CHAR_BUDGET", "WORKSPACE_ITEM_CHAR_BUDGET", "WORKSPACE_MAX_TARGETS",
-            "AUTO_FOCUS_MAX_ITEMS", "INTERNAL_ATTACHMENT_DETAIL_KEYS", "NATIVE_IMAGE_MEDIA_TYPES", "logger",
+    def test_context_and_lifecycle_use_the_authoritative_contract_constants(self):
+        from companion_v01.materials.inbox import contracts as definitions
+        from companion_v01.materials.inbox import lifecycle
+        from companion_v01.materials.context import attachments, focus
+        for owner, names in (
+            (attachments, ("ACTIVE_ATTACHMENT_STATUSES", "DEFAULT_WORKSPACE_CHAR_BUDGET")),
+            (focus, ("WORKSPACE_ITEM_CHAR_BUDGET", "INTERNAL_ATTACHMENT_DETAIL_KEYS")),
+            (lifecycle, ("READY_ATTACHMENT_STATUSES", "AUTO_FOCUS_BATCH_SECONDS", "AUTO_FOCUS_MAX_ITEMS")),
         ):
-            self.assertIs(getattr(attachment_inbox, name), getattr(definitions, name))
+            for name in names:
+                self.assertIs(getattr(owner, name), getattr(definitions, name))
 
     def test_service_methods_have_a_single_owner_and_caches_belong_to_the_instance(self):
         owners = {}
         for owner in AttachmentInboxService.__mro__:
-            if not owner.__module__.startswith("companion_v01.attachment_inbox"):
+            if not owner.__module__.startswith("companion_v01.materials."):
                 continue
             for name, value in vars(owner).items():
                 if name.startswith("__") or not callable(value):
@@ -111,7 +134,7 @@ class AttachmentInboxBoundaryTests(unittest.TestCase):
                     detail={"file_kind": "txt", "line_count": index, "text_preview": f"BODY-{index}" * 500},
                     timestamp=110 + index,
                 )
-            with patch("companion_v01.attachment_inbox_runtime.context.DEFAULT_WORKSPACE_CHAR_BUDGET", 1800):
+            with patch("companion_v01.materials.context.attachments.DEFAULT_WORKSPACE_CHAR_BUDGET", 1800):
                 prompt = service.build_prompt_context(profile_user_id="p1", session_id="s1")
             self.assertIn("旁边的材料清单 Manifest", prompt)
             manifest = prompt.split("旁边的材料清单 Manifest", 1)[1]

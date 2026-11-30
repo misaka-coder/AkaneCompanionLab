@@ -45,6 +45,7 @@ dependencies = [
  "tauri-plugin-http",
  "tokio",
  "tokio-tungstenite",
+ "webview2-com",
  "windows",
  "zip",
 ]

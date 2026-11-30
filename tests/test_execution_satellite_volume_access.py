@@ -9,19 +9,19 @@ from unittest.mock import patch
 
 import config
 
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.desktop_satellite import DesktopSatelliteService
-from companion_v01.desktop_satellite_specs import (
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.tools.definitions.desktop import (
     DESKTOP_SATELLITE_TOOL_SPECS,
     SYSTEM_MEDIA_CONTROL_TOOL_SPEC,
     SYSTEM_VOLUME_TOOL_SPEC,
     desktop_satellite_spec,
 )
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_orchestration_engine import execute_tool_invocation
-from companion_v01.tool_runtime import DesktopSatelliteToolHandler
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.tools.handlers.adapters import DesktopSatelliteToolHandler
 
 SPEC = SYSTEM_VOLUME_TOOL_SPEC
 
@@ -126,6 +126,7 @@ class SatelliteChannelAccessTests(unittest.TestCase):
             request_context = {"qq_delivery_context": {"is_group": True, "group_id": 123, "user_id": user_id}}
         else:
             request_context = {"qq_delivery_context": {"is_group": False, "user_id": user_id}}
+        request_context.update(client_mode="qq_text", actor_stable_id=f"qq:{user_id}" if user_id else "")
         return execute_tool_invocation(
             self.engine,
             invocation=invocation,
@@ -176,7 +177,7 @@ class SatelliteChannelAccessTests(unittest.TestCase):
         self.assertEqual(result.stream_events[0]["reason"], "device_action_requires_owner")
 
     def test_owner_group_reaches_broker_for_reads_and_actions(self) -> None:
-        from companion_v01.capability_registry import BrokerExecutionResult
+        from companion_v01.execution.broker.contracts import BrokerExecutionResult
         for tool, arguments in (
             ("desktop_context_snapshot", {}),
             ("system_volume", {"action": "get"}),
@@ -190,6 +191,26 @@ class SatelliteChannelAccessTests(unittest.TestCase):
                 dispatch.assert_called_once()
                 self.assertEqual(envelope.status, "ok")
                 self.assertEqual(result.stream_events[0]["status"], "succeeded")
+
+    def test_current_actor_not_saved_reply_sender_controls_dispatch(self) -> None:
+        from companion_v01.execution.broker.contracts import BrokerExecutionResult
+        for actor, sender, allowed in (("qq:20002", 10001, False), ("", 10001, False),
+                                       ("qq:10001", 20002, True), ("qq:10001", 0, True)):
+            with self.subTest(actor=actor, sender=sender), patch.object(
+                self.engine.executor_broker, "execute",
+                return_value=BrokerExecutionResult(status="succeeded", reason="", data={"verified": True}),
+            ) as dispatch:
+                result, envelope = execute_tool_invocation(
+                    self.engine, invocation=_invocation("desktop_context_snapshot", {}),
+                    profile_user_id="qq_group_shared_123", session_id="qq_group_shared_123",
+                    character_pack_id="", visual_payload={}, now_ts=0,
+                    request_context={"client_mode": "qq_text", "actor_stable_id": actor,
+                        "qq_delivery_context": {"is_group": True, "group_id": 123, "user_id": sender}},
+                )
+                self.assertEqual(dispatch.call_count, int(allowed))
+                self.assertEqual(envelope.status, "ok" if allowed else "error")
+                if not allowed:
+                    self.assertEqual(result.stream_events[0]["reason"], "device_action_requires_owner")
 
     def test_group_missing_actor_or_owner_fails_closed_before_dispatch(self) -> None:
         for owner, sender in (("10001", 0), ("", 10001), ("not-configured", 10001)):

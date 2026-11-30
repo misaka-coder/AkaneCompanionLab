@@ -9,8 +9,8 @@ from typing import Any
 from fastapi import Request
 
 from akane_plugin import PluginInvocationContext
-from companion_v01.plugin_api import DIRECT_CONVERSATION_EVENT, GROUP_CONVERSATION_EVENT, POKE_CONVERSATION_EVENT
-from companion_v01.plugin_turn_intents import PluginTurnError
+from akane_plugin import DIRECT_CONVERSATION_EVENT, GROUP_CONVERSATION_EVENT, POKE_CONVERSATION_EVENT
+from companion_v01.conversation.intents import HostTurnError
 
 
 class QQPluginInputBridge:
@@ -39,7 +39,7 @@ class QQPluginInputBridge:
         required = bool(marker.get("_plugin_inbound_required"))
         key = str(marker.get("_plugin_inbound_turn_id") or "")
         if required and (self.plugin_turn_router is None or not key):
-            raise PluginTurnError("agent_turn_scope_expired")
+            raise HostTurnError("agent_turn_scope_expired")
         return self.plugin_turn_router.inbound(self.invocation_context(context), inbound_turn_id=key,
             required=required) if self.plugin_turn_router else nullcontext("")
 

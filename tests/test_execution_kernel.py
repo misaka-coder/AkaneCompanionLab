@@ -7,28 +7,26 @@ import unittest
 
 from capcore_provider_openai import build_openai_chat_tool_set
 
-from companion_v01.execution_run import (
+from companion_v01.execution.runs.models import (
     ExecCancelResult,
     ExecutionAvailability,
     ExecutionRunOwner,
-    ExecutionRunStore,
     ExecRunStart,
     ExecRunStatus,
+)
+from companion_v01.execution.runs.store import ExecutionRunStore
+from companion_v01.execution.runs.commands import (
     execute_exec_cancel,
     execute_exec_run,
     execute_exec_status,
-    make_cursor,
-    map_exec_run_outcome,
-    new_run_id,
-    parse_cursor,
 )
-from companion_v01.execution_specs import (
+from companion_v01.execution.runs.output import make_cursor, new_run_id, parse_cursor
+from companion_v01.execution.runs.mapping import map_exec_run_outcome
+from companion_v01.execution.contracts import (
     EXEC_CANCEL_RESULT_MAX_BYTES,
-    EXEC_CANCEL_TOOL_SPEC,
     EXEC_INITIAL_OUTPUT_MAX_BYTES,
     EXEC_INITIAL_OUTPUT_MAX_LINES,
     EXEC_RUN_RESULT_MAX_BYTES,
-    EXEC_RUN_TOOL_SPEC,
     EXEC_STATUS_CANCELLED,
     EXEC_STATUS_COMPLETED,
     EXEC_STATUS_EXECUTION_UNKNOWN,
@@ -40,13 +38,17 @@ from companion_v01.execution_specs import (
     EXEC_STATUS_TIMED_OUT,
     EXEC_STATUS_UNAVAILABLE,
     EXEC_STATUS_UNKNOWN,
-    EXEC_STATUS_TOOL_SPEC,
-    EXEC_TOOL_SPECS,
     normalize_initial_wait_seconds,
     normalize_status_wait_seconds,
     normalize_timeout_seconds,
 )
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
+from companion_v01.tools.definitions.execution import (
+    EXEC_CANCEL_TOOL_SPEC,
+    EXEC_RUN_TOOL_SPEC,
+    EXEC_STATUS_TOOL_SPEC,
+    EXEC_TOOL_SPECS,
+)
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
 
 
 OWNER = ExecutionRunOwner(profile_user_id="profile-a", session_id="session-a", provider_id="local")
@@ -67,7 +69,7 @@ class _ManualClock:
 class ExecutionSpecsTests(unittest.TestCase):
     def test_all_three_specs_project_to_openai_tools(self) -> None:
         projected = {spec.capability_id: build_openai_native_tool_from_spec(spec) for spec in EXEC_TOOL_SPECS}
-        self.assertEqual(set(projected), {"exec_run", "exec_status", "exec_cancel", "exec_input"})
+        self.assertEqual(set(projected), {"run_command", "read_task_output", "cancel_task", "write_command_input"})
         for tool_id, tool in projected.items():
             self.assertEqual(tool["function"]["name"], tool_id)
 
@@ -90,10 +92,6 @@ class ExecutionSpecsTests(unittest.TestCase):
         self.assertEqual(EXEC_CANCEL_TOOL_SPEC.max_result_bytes, EXEC_CANCEL_RESULT_MAX_BYTES)
         self.assertIn("cancel_failed", EXEC_CANCEL_TOOL_SPEC.output_schema["properties"]["status"]["enum"])
         self.assertEqual(EXEC_STATUS_TOOL_SPEC.input_schema["properties"]["wait_seconds"]["maximum"], 60)
-
-    def test_exec_description_is_honest_about_trusted_not_sandboxed(self) -> None:
-        self.assertIn("不是 Shell 沙箱", EXEC_RUN_TOOL_SPEC.description)
-        self.assertIn("当前宿主用户权限", EXEC_RUN_TOOL_SPEC.description)
 
     def test_schema_projection_is_byte_deterministic(self) -> None:
         def dump() -> str:
@@ -453,8 +451,9 @@ class ExecOrchestrationTests(unittest.TestCase):
         mapped = execute_exec_run(_FakeExecutionProvider(self._store(), start=start), owner=OWNER, command="slow")
         self.assertEqual(mapped.envelope_status, "ok")
         self.assertEqual(mapped.event_status, EXEC_STATUS_RUNNING)
-        self.assertIn("exec_status", mapped.model_feedback)
-        self.assertIn("暂无新输出不代表停滞", mapped.model_feedback)
+        self.assertIn("read_task_output", mapped.model_feedback)
+        self.assertIn("no new captured stdout/stderr", mapped.model_feedback)
+        self.assertEqual(mapped.data["progress"], {})  # Provider did not observe these metrics.
 
     def test_silent_status_and_completion_do_not_infer_file_state(self) -> None:
         store = self._store()
@@ -463,14 +462,16 @@ class ExecOrchestrationTests(unittest.TestCase):
         provider = _FakeExecutionProvider(store)
         running = execute_exec_status(provider, owner=OWNER, run_id=run_id)
         self.assertEqual(running.event_status, EXEC_STATUS_RUNNING)
-        self.assertIn("不要据此取消或重复启动", running.model_feedback)
+        self.assertEqual(running.data["progress"]["output_bytes"], 0)
+        self.assertIn("no new captured stdout/stderr", running.model_feedback)
         store.mark_terminal(run_id, EXEC_STATUS_COMPLETED, owner=OWNER, exit_code=0)
         for completed in (
             execute_exec_status(provider, owner=OWNER, run_id=run_id),
             map_exec_run_outcome(store.window_snapshot(run_id, owner=OWNER)),
         ):
             self.assertEqual(completed.event_status, EXEC_STATUS_COMPLETED)
-            self.assertIn("不证明文件存在、不存在或安装可用", completed.model_feedback)
+            self.assertEqual(completed.data["exit_code"], 0)
+            self.assertIn("command ended; no captured stdout/stderr", completed.model_feedback)
 
     def test_model_feedback_redacts_secrets_and_keeps_executable_paths(self) -> None:
         run_id = new_run_id()

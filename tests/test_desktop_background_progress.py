@@ -9,11 +9,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.routes.desktop_turn_events import DesktopTurnEventRelay, process_background_desktop_turn
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.channels.desktop.delivery.events import DesktopTurnEventRelay
+from companion_v01.channels.desktop.turns import process_background_desktop_turn
 from companion_v01.routes.think import build_think_router
-from companion_v01.session_inbox import SessionInboxStore
-from companion_v01.turn_coordination import cancellation_scope
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.agent.controls.cancellation import cancellation_scope
 from tests.test_plugin_agent_events import turn_intent
 
 PAYLOAD = {"user_id": "desk", "real_user_id": "owner", "character_pack_id": "cecilia", "message": "work"}

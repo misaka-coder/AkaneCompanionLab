@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import zipfile
 
-from companion_v01.document_material import MaterialError, read_document_material
+from companion_v01.materials.reading.document_process import MaterialError, read_document_material
 
 
 class DocumentMaterialTests(unittest.TestCase):

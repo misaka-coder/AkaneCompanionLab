@@ -1,5 +1,7 @@
 # 角色引擎拆分蓝图 V1
 
+> 后续更新：本文中的旧媒体赠礼/收藏、礼物观察与相关 store 接口已经退役，不应按此旧设计重新接线。现行边界见[退役记录](legacy_media_gifts_retirement_v1.md)。
+
 ## 目标
 
 这份蓝图回答一个核心问题：
@@ -91,9 +93,9 @@
   - 会话、消息、提醒、礼物、视觉缓存等持久层。
 - [companion_v01/resource_manifest.py](../companion_v01/resource_manifest.py)
   - 资源协议、运行时 manifest、视觉对象解析。
-- [companion_v01/gift_system](../companion_v01/gift_system)
+- [旧媒体赠礼退役记录](legacy_media_gifts_retirement_v1.md)
   - 礼物仓储、处理器、投影、决策上下文。
-- [companion_v01/vision_service.py](../companion_v01/vision_service.py)
+- [视觉观察与图片输入地图](../companion_v01/vision/README.md)
   - 场景 / 礼物 / 服装观察卡。
 - [companion_v01/tool_runtime.py](../companion_v01/tool_runtime.py)
   - 工具协议与 handler 体系。

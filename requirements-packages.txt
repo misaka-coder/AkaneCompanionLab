@@ -12,5 +12,5 @@ capcore-provider-native-tools==0.1.0
 capcore-provider-openai==0.1.0
 capcore-provider-anthropic==0.1.0
 # Distribution name differs from the import name (`memcore`).
-memcore-kernel==0.1.7
+memcore-kernel==0.1.38
 voicecore==0.1.1

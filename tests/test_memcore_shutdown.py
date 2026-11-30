@@ -5,7 +5,7 @@ import threading
 import unittest
 
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.memcore_integration.runtime import MemcoreManager
 
 
 class _Closable:
@@ -21,9 +21,8 @@ class _Closable:
 
 
 class MemcoreShutdownTests(unittest.TestCase):
-    def test_engine_shutdown_signals_execution_and_memcore_before_joining(self) -> None:
+    def test_engine_shutdown_signals_execution_without_revoking_pending_memory_writes(self) -> None:
         engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
-        engine._embedding_reindex_stop = threading.Event()
         execution = _Closable()
         memcore = _Closable()
         engine.execution_provider = execution
@@ -31,9 +30,8 @@ class MemcoreShutdownTests(unittest.TestCase):
 
         engine.request_shutdown()
 
-        self.assertTrue(engine._embedding_reindex_stop.is_set())
         self.assertTrue(execution.shutdown_requested)
-        self.assertTrue(memcore.shutdown_requested)
+        self.assertFalse(memcore.shutdown_requested)
 
     @staticmethod
     def _manager_with_running_future() -> tuple[MemcoreManager, Future, _Closable, _Closable]:
@@ -47,6 +45,7 @@ class MemcoreShutdownTests(unittest.TestCase):
         manager._deferred_close = False
         manager._available = True
         manager._systems = {}
+        manager._branch_stores = {}
         manager._session_llms = {}
         manager._session_token_limits = {}
         manager._index_warmup_futures = {}

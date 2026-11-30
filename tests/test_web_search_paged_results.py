@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.web_browser import WebSearchToolHandler
-from companion_v01.local_capability_config import save_mcp_server_config
-from companion_v01.mcp_stdio_discoverer import McpStdioDiscoveryError
+import config
+
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.web_browser import WebSearchToolHandler
+from companion_v01.capabilities.configuration.mcp import save_mcp_server_config
+from companion_v01.mcp.contracts import McpStdioDiscoveryError
 
 
 class FakeSearchRestClient:
@@ -42,6 +45,15 @@ def _context(profile_user_id: str = "p1", session_id: str = "s1") -> ToolExecuti
 
 
 class WebSearchPagedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These cases describe the AnySearch path; never let the ambient .env pick DeepSeek.
+        provider = patch.object(config, "WEB_SEARCH_PROVIDER", "anysearch")
+        provider.start()
+        self.addCleanup(provider.stop)
+        key = patch.object(config, "DEEPSEEK_SEARCH_API_KEY", "")
+        key.start()
+        self.addCleanup(key.stop)
+
     def test_oversized_mcp_response_remains_an_explicit_transport_failure(self) -> None:
         class OversizedMcpCaller:
             async def __call__(self, **_kwargs):
@@ -53,7 +65,7 @@ class WebSearchPagedTests(unittest.TestCase):
             })
             rest = FakeSearchRestClient({})
             handler = WebSearchToolHandler(config_base_dir=directory, mcp_tool_caller=OversizedMcpCaller(),
-                anysearch_rest_client=rest, readiness_probe_in_background=False)
+                search_rest_client=rest, readiness_probe_in_background=False)
             result = handler.execute(call={"type": "web_search", "action": "extract", "url": "https://example.test/paper"}, context=_context())
 
         self.assertEqual(result.state_updates["web_search_reason"], "mcp_response_too_large")
@@ -66,7 +78,7 @@ class WebSearchPagedTests(unittest.TestCase):
         temp_dir = tempfile.mkdtemp(prefix="akane_ws_search_")
         return WebSearchToolHandler(
             config_base_dir=temp_dir,
-            anysearch_rest_client=client,
+            search_rest_client=client,
             readiness_probe_in_background=False,
         )
 
@@ -181,7 +193,7 @@ class WebSearchPagedTests(unittest.TestCase):
             handler = WebSearchToolHandler(
                 config_base_dir=temp_dir,
                 mcp_tool_caller=mcp,
-                anysearch_rest_client=rest,
+                search_rest_client=rest,
                 readiness_probe_in_background=True,
             )
 
@@ -256,7 +268,7 @@ class WebSearchPagedTests(unittest.TestCase):
         if position == -1:
             return ""
         body = followup[position + len(marker):]
-        for tail in ("\n正文还有未展示部分。", "\n已读完本次提取到的全部正文"):
+        for tail in ("\n正文还有未展示部分", "\n已读完本次提取到的全部正文"):
             cut = body.find(tail)
             if cut != -1:
                 body = body[:cut]

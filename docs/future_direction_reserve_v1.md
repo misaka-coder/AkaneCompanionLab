@@ -10,13 +10,13 @@
 - 明确哪些现在就能做，哪些应当暂缓
 - 确保未来扩展时，不会堵死架构上的后路
 
-当前储备方向基于以下既有能力：
+当前储备方向参考以下能力与历史设计（旧媒体赠礼已[退役](legacy_media_gifts_retirement_v1.md)，不再作为现有能力）：
 
 - 礼物流转系统：[gift_flow_constitution_v1.md](gift_flow_constitution_v1.md)
 - 图片礼物投影：[image_gift_projection_v1.md](image_gift_projection_v1.md)
 - 视觉感知系统：[vision_perception_blueprint_v1.md](vision_perception_blueprint_v1.md)
 - 角色引擎蓝图：[character_engine_blueprint_v1.md](character_engine_blueprint_v1.md)
-- 桌宠 / Live2D 风险评估：[desktop_live2d_risk_assessment_v1.md](desktop_live2d_risk_assessment_v1.md)
+- 桌宠 / Live2D 风险评估：[早期评估（历史）](archive/desktop_transition/desktop_live2d_risk_assessment_v1.md)
 
 ---
 
@@ -183,7 +183,7 @@
 - 渲染适配层
 - 最后才是 Live2D
 
-参考：[desktop_live2d_risk_assessment_v1.md](desktop_live2d_risk_assessment_v1.md)
+参考：[早期桌宠与 Live2D 风险评估（历史）](archive/desktop_transition/desktop_live2d_risk_assessment_v1.md)
 
 ---
 

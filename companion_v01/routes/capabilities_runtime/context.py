@@ -7,10 +7,10 @@ from typing import Any, Callable
 
 from fastapi import Request
 
-from ...capability_approval import CapabilityApprovalStore
-from ...capability_registry import ExecutorBroker
-from ...host_workflow_jobs import HostWorkflowJobRuntime
-from ...music_lyrics import OnlineLyricsService
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.jobs.workflows.runtime import HostWorkflowJobRuntime
+from companion_v01.music.lyrics.service import OnlineLyricsService
 from .definitions import LogEvent, ProviderHealthChecker, ProviderTtsTestRunner, McpToolDiscoverer
 
 

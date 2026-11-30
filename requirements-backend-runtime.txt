@@ -1,8 +1,16 @@
 # Pure text/API backend. Optional vector, document, media and browser packages
 # remain in requirements-runtime.txt; local ML remains in requirements-ml.txt.
 fastapi
+# Local installation of bundled service wheels (no network build isolation).
+setuptools>=77
+wheel>=0.41
+# The bundled default provider is installed in both profiles; include its query
+# dependency in offline wheelhouse generation as well as normal resolution.
+syncedlyrics>=1,<2
 python-multipart
 uvicorn
+# V8 worker for capability_exec.
+mini-racer==0.14.1
 openai
 requests
 PyYAML

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -85,7 +86,7 @@ def _assert_artifact(spec: PackageSpec, artifact: Path) -> None:
             if packed_handle is None:
                 continue
             packed_text = packed_handle.read().decode("utf-8", errors="ignore").lower().replace("\\\\", "\\")
-            if any(root in packed_text for root in ("f:/akane", "f:\\akane", "f:/cache", "f:\\cache")):
+            if re.search(r"(?i)\b[a-z]:[/\\]+(?:akane|cache)(?:[/\\]|\b)", packed_text):
                 raise RuntimeError(f"{spec.name}:artifact_contains_machine_path:{packed_member.name}")
     normalized = raw.replace("\\", "/").lower()
     if "file:../" in normalized or "link:../" in normalized:

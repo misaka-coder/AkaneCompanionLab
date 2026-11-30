@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from companion_v01.capability_adapters.manifest_loader import load_manifest
-from companion_v01.capability_adapters.types import CapabilityManifest, InvalidManifest
+from capcore import load_manifest
+from capcore import CapabilityManifest, InvalidManifest
 
 
 FIXTURES = Path(__file__).resolve().parent.parent / "docs" / "fixtures" / "capability_adapter_m1"

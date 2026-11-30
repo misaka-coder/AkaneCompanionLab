@@ -12,7 +12,9 @@ from unittest.mock import patch
 import httpx
 from fastapi import FastAPI
 
-from companion_v01.routes.capabilities import build_capabilities_router, _run_provider_tts_test
+from companion_v01.capabilities.configuration.mcp import McpServerConfigResolution
+from companion_v01.routes.capabilities import build_capabilities_router
+from companion_v01.routes.capabilities_runtime.tts_probe import _run_provider_tts_test
 
 
 class CapabilityRouteModuleTests(unittest.TestCase):
@@ -130,7 +132,7 @@ class CapabilityRouteCallbackTests(unittest.IsolatedAsyncioTestCase):
             return {"tools": []}
 
         with (
-            patch("companion_v01.routes.capabilities_runtime.mcp.get_mcp_server_runtime_config", return_value={"serverId": "fixture", "enabled": True}),
+            patch("companion_v01.routes.capabilities_runtime.mcp.resolve_mcp_server_runtime_config", return_value=McpServerConfigResolution({"serverId": "fixture", "enabled": True})),
             patch("companion_v01.routes.capabilities_runtime.mcp.save_mcp_server_discovery", return_value={"ok": True}) as persist,
         ):
             result = await _discover_mcp_server_tools(

@@ -6,8 +6,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from companion_v01.extension_management import PluginSelectionStore
-from companion_v01.plugin_service_dependencies import provider_bindings
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.plugins.contributions.dependencies import provider_bindings
 
 
 def main():

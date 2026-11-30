@@ -111,7 +111,7 @@ class VerificationEntrypointTests(unittest.TestCase):
             [stage["name"] for stage in stages],
             [
                 "python-lint", "python-full-regression", "windows-bootstrap-contract",
-                "desktop-control-center", "desktop-instance-storage",
+                "desktop-workbench", "desktop-instance-storage",
                 "desktop-pet-boundaries", "desktop-pet-runtime", "desktop-workspace-import",
                 "desktop-window-physics", "desktop-workshop-modules", "desktop-workshop-state",
                 "desktop-scene-contracts", "desktop-scene-tests",

@@ -38,6 +38,8 @@ pub(crate) async fn import_dropped_files(
     session_id: String,
     real_user_id: String,
     character_pack_id: String,
+    workbench: Option<bool>,
+    agent_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if paths.is_empty() {
         return Ok(serde_json::json!({"ok": false, "reason": "no_paths"}));
@@ -46,10 +48,16 @@ pub(crate) async fn import_dropped_files(
         return Ok(serde_json::json!({"ok": false, "reason": "too_many_files"}));
     }
     let mut import_url = verified_workspace_base_url(&app, &backend_url, &bot_id).await?;
+    let is_workbench = workbench.unwrap_or(false);
+    let endpoint = if is_workbench { vec!["workbench", "attachments"] } else { vec!["desktop-pet", "workspace", "import-file"] };
     import_url
         .path_segments_mut()
         .map_err(|_| "backend_url_invalid".to_string())?
-        .extend(["desktop-pet", "workspace", "import-file"]);
+        .extend(endpoint);
+    let admin_token = if is_workbench {
+        crate::backend::policy::resolve_admin_token(&crate::runtime::config::runtime_instance_id()?,
+            std::env::var(crate::runtime::config::ADMIN_TOKEN_ENV).ok()).map_err(str::to_string)?
+    } else { None };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -113,8 +121,11 @@ pub(crate) async fn import_dropped_files(
             .text("session_id", session_id.clone())
             .text("real_user_id", real_user_id.clone())
             .text("character_pack_id", character_pack_id.clone())
+            .text("agent_id", agent_id.clone().unwrap_or_default())
             .part("files", part);
-        let response = match client.post(import_url.clone()).multipart(form).send().await {
+        let mut request = client.post(import_url.clone()).multipart(form);
+        if let Some(token) = &admin_token { request = request.bearer_auth(token); }
+        let response = match request.send().await {
             Ok(value) => value,
             Err(_) => {
                 skipped_items

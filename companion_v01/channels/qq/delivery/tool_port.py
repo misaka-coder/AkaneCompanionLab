@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from companion_v01.media_audio_urls import resolve_public_audio_url
+from companion_v01.network.audio import resolve_public_audio_url
 
 
 class QQToolDeliveryPort:

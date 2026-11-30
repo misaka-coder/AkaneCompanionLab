@@ -1,5 +1,7 @@
 # Petdesk Operator Guide M54
 
+历史操作指南（2026-07-08，M54并汇入后继M55—61）；2026-11-08第108组独立全文核验后原位保全，真实测试及bundle导出/审计直接读取本路径。正文的current、默认路径、恢复建议与Next Step只属于当时外部petdesk-runtime兼容工具链，不是当前Next桌宠主线或本机配置保证。当前见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)及[同组入口](archive/README.md#petdesk-操作与发布工具链)。startup资源HTTP通过不等于窗口已绘制或音频已听到，CheckOnly/DryRun须按具体脚本判断；不得据旧指南自动重建、启动、停止进程、验收模型或导出。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

@@ -13,19 +13,14 @@ pub fn user_input_generation() -> u64 {
         0
     }
 }
+#[cfg(all(test, windows))]
+pub(crate) fn simulate_user_activity() {
+    // Exercise the real generation counter without installing global hooks.
+    monitor::simulate_user_activity();
+}
 #[cfg(windows)]
 pub fn input_quiet() -> bool {
     monitor::input_quiet()
-}
-pub fn start_input_monitor() -> bool {
-    #[cfg(windows)]
-    {
-        monitor::start()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 pub fn input_enabled() -> bool {
     #[cfg(windows)]

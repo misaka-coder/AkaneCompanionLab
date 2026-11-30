@@ -1,7 +1,7 @@
 import { getActiveCharacterPackId } from "../character-profile.js";
 import { SCREEN_OBSERVATION_DEFAULTS, normalizeScreenObservationSettings } from "../screen-observation.js";
 import { cloneCareState } from "../care-feature.js";
-import { LOCAL_DEFAULT_INSTANCE_ID, DEFAULT_BACKEND_URL, PROFILE_USER_ID, PROACTIVE_WAKE_DEFAULT_SEC, MUSIC_PLAY_MODES, SCALE_MIN, SCALE_MAX, PROACTIVE_WAKE_MIN_SEC, PROACTIVE_WAKE_MAX_SEC } from './constants.js';
+import { LOCAL_DEFAULT_INSTANCE_ID, DEFAULT_BACKEND_URL, PROFILE_USER_ID, PROACTIVE_WAKE_DEFAULT_SEC, MUSIC_PLAY_MODES, SCALE_MIN, SCALE_MAX, PROACTIVE_WAKE_MIN_SEC, PROACTIVE_WAKE_MAX_SEC, OPACITY_MIN, OPACITY_MAX } from './constants.js';
 import { getProfileDefaultOutfit, getProfileDefaultEmotion, normalizeCharacterPackId } from './profile.js';
 import { clamp, normalizeBackendUrl, generateSessionId, formatError } from './utils.js';
 
@@ -40,6 +40,7 @@ export function createStateController({
     voiceEnabled: false,
     voiceInputEnabled: true,
     voiceVolume: 0.85,
+    musicVolume: 0.85,
     screenVisionEnabled: false,
     ...SCREEN_OBSERVATION_DEFAULTS,
     proactiveWakeEnabled: false,
@@ -47,8 +48,7 @@ export function createStateController({
     hitTestEnabled: true,
     hitboxOverlay: false,
     care: null,
-    musicPlayMode: MUSIC_PLAY_MODES[0],
-    musicVolumeNormalization: true
+    musicPlayMode: MUSIC_PLAY_MODES[0]
   };
   Object.assign(state, { ...DEFAULT_STATE, characters: {} });
 
@@ -64,6 +64,7 @@ export function createStateController({
       screenVisionMode: _retiredMode, screenVisionIntervalSec: _retiredInterval,
       desktopContextEnabled: _retiredDesktopContext, clipboardContextEnabled: _retiredClipboard,
       voiceSpeed: _retiredVoiceSpeed, wakeWord: _retiredWakeWord, wakeSensitivity: _retiredWakeSensitivity,
+      musicVolumeNormalization: _retiredMusicVolumeNormalization,
       ...incoming
     } = value ?? {};
     const scale = clamp(Number(incoming.scale ?? DEFAULT_STATE.scale), SCALE_MIN, SCALE_MAX);
@@ -77,7 +78,7 @@ export function createStateController({
       width: null,
       height: null,
       scale,
-      opacity: clamp(Number(incoming.opacity ?? DEFAULT_STATE.opacity), 0.55, 1),
+    opacity: clamp(Number(incoming.opacity ?? DEFAULT_STATE.opacity), OPACITY_MIN, OPACITY_MAX),
       skipTaskbar: Boolean(incoming.skipTaskbar ?? DEFAULT_STATE.skipTaskbar),
       alwaysOnTop: Boolean(incoming.alwaysOnTop ?? DEFAULT_STATE.alwaysOnTop),
       clickThrough: false,
@@ -92,6 +93,7 @@ export function createStateController({
       voiceEnabled: Boolean(incoming.voiceEnabled ?? DEFAULT_STATE.voiceEnabled),
       voiceInputEnabled: Boolean(incoming.voiceInputEnabled ?? DEFAULT_STATE.voiceInputEnabled),
       voiceVolume: clamp(Number(incoming.voiceVolume ?? DEFAULT_STATE.voiceVolume), 0, 1),
+      musicVolume: clamp(Number(incoming.musicVolume ?? DEFAULT_STATE.musicVolume), 0, 1),
       screenVisionEnabled: Boolean(incoming.screenVisionEnabled ?? DEFAULT_STATE.screenVisionEnabled),
       ...normalizeScreenObservationSettings(incoming),
       proactiveWakeEnabled: Boolean(incoming.proactiveWakeEnabled ?? DEFAULT_STATE.proactiveWakeEnabled),
@@ -101,11 +103,7 @@ export function createStateController({
       hitTestEnabled: Boolean(incoming.hitTestEnabled ?? DEFAULT_STATE.hitTestEnabled),
       hitboxOverlay: Boolean(incoming.hitboxOverlay ?? DEFAULT_STATE.hitboxOverlay),
       care: cloneCareState(incoming.care),
-      musicPlayMode: normalizeMusicPlayMode(incoming.musicPlayMode),
-      musicVolumeNormalization: normalizeBooleanSetting(
-        incoming.musicVolumeNormalization,
-        DEFAULT_STATE.musicVolumeNormalization
-      )
+      musicPlayMode: normalizeMusicPlayMode(incoming.musicPlayMode)
     };
   }
 
@@ -135,7 +133,7 @@ export function createStateController({
       width: null,
       height: null,
       scale: clamp(Number(value.scale ?? DEFAULT_STATE.scale), SCALE_MIN, SCALE_MAX),
-      opacity: clamp(Number(value.opacity ?? DEFAULT_STATE.opacity), 0.55, 1),
+    opacity: clamp(Number(value.opacity ?? DEFAULT_STATE.opacity), OPACITY_MIN, OPACITY_MAX),
       care: cloneCareState(value.care),
       updatedAt: Math.max(0, Math.round(Number(value.updatedAt || value.updated_at || 0)))
     };

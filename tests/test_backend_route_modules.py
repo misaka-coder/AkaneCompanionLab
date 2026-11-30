@@ -18,23 +18,28 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 import config
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.attachment_ingest import AttachmentIngestService
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.materials.ingest.service import AttachmentIngestService
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.care_runtime import CareModulePort
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.care.runtime import CareModulePort
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.desktop_pet_contract import DESKTOP_PET_CONTRACT_VERSION, DESKTOP_PET_RESOURCE_CONTRACT_VERSION
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.host_jobs import HostJobStore
-from companion_v01.host_workflow_jobs import HostWorkflowJobRuntime, WorkflowJobAssetStore
-from companion_v01.local_capability_config import save_provider_config, save_voice_profile_config
-from companion_v01.local_workflow_execution import WorkflowExecutionAsset, WorkflowExecutionRequest
-from companion_v01.mcp_stdio_discoverer import McpStdioToolCaller, McpStdioToolDiscoverer
-from companion_v01.media_bridge_engine import prefetch_remote_media_links_for_message
-from companion_v01.music_lyrics import parse_lrc_segments
-from companion_v01.plugin_api import PluginQQCommandResult
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from companion_v01.channels.desktop.contracts import (
+    DESKTOP_PET_CONTRACT_VERSION,
+    DESKTOP_PET_RESOURCE_CONTRACT_VERSION,
+)
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.workflows.runtime import HostWorkflowJobRuntime
+from companion_v01.jobs.workflows.assets import WorkflowJobAssetStore
+from companion_v01.capabilities.configuration.providers import save_provider_config
+from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
+from capcore_adapter_comfyui.execution import WorkflowExecutionAsset, WorkflowExecutionRequest
+from companion_v01.mcp.transport.stdio import McpStdioToolCaller, McpStdioToolDiscoverer
+from companion_v01.materials.ingest.links import prefetch_remote_media_links_for_message
+from companion_v01.music.lyrics.lrc import parse_lrc_segments
+from akane_plugin import PluginQQCommandResult
 from companion_v01.routes.capabilities import build_capabilities_router
 from companion_v01.routes.control_center import (
     build_control_center_router,
@@ -42,15 +47,13 @@ from companion_v01.routes.control_center import (
 )
 from companion_v01.routes.core import build_core_router
 from companion_v01.routes.desktop_pet import build_desktop_pet_router
-from companion_v01.routes.gifts import build_gifts_router
 from companion_v01.routes.qq import build_qq_router
-from companion_v01.routes.sessions import build_sessions_router
 from companion_v01.routes.think import build_think_router
 from companion_v01.routes.voice import build_voice_router
-from companion_v01.session_inbox import SessionInboxStore
+from companion_v01.conversation.inbox.service import SessionInboxStore
 from companion_v01.store import MemoryStore
-from companion_v01.tool_runtime import ToolMetadata
-from companion_v01.turn_coordination import TurnCoordinator
+from companion_v01.tools.contracts import ToolMetadata
+from companion_v01.agent.controls.coordinator import TurnCoordinator
 
 QQ_BOT_FIXTURE_ID = 10001
 QQ_USER_FIXTURE_ID = 10003
@@ -151,97 +154,6 @@ class FakeGuard:
             "active_thinks": 0,
             "used_today": 1,
         }
-
-
-class FakeStore:
-    def __init__(self) -> None:
-        self.sessions: dict[tuple[str, str], dict[str, Any]] = {}
-        self.last_character_pack_id: str | None = None
-        self.messages: list[dict[str, Any]] = [{"seq_no": 1, "role": "assistant", "content": "hello"}]
-
-    def ensure_session(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        character_pack_id: str = "",
-        display_title: str | None = None,
-    ) -> dict[str, Any]:
-        self.last_character_pack_id = character_pack_id
-        existing = self.sessions.get((profile_user_id, session_id))
-        if existing is not None:
-            existing_character = str(existing.get("character_pack_id") or "")
-            requested_character = str(character_pack_id or "")
-            if existing_character and requested_character and existing_character != requested_character:
-                raise ValueError(
-                    "session_character_mismatch:"
-                    f" session_id={session_id} existing={existing_character} requested={requested_character}"
-                )
-        session = {
-            "profile_user_id": profile_user_id,
-            "session_id": session_id,
-            "character_pack_id": character_pack_id,
-            "display_title": display_title or session_id,
-        }
-        self.sessions[(profile_user_id, session_id)] = session
-        return session
-
-    def get_session(self, profile_user_id: str, session_id: str) -> dict[str, Any] | None:
-        return self.sessions.get((profile_user_id, session_id))
-
-    def get_character_session(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        character_pack_id: str = "",
-    ) -> dict[str, Any] | None:
-        self.last_character_pack_id = character_pack_id
-        session = self.sessions.get((profile_user_id, session_id))
-        if session and str(session.get("character_pack_id") or "") == character_pack_id:
-            return session
-        return None
-
-    def list_sessions(
-        self,
-        *,
-        profile_user_id: str,
-        limit: int,
-        character_pack_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        self.last_character_pack_id = character_pack_id
-        return [
-            session
-            for (stored_profile, _session_id), session in self.sessions.items()
-            if stored_profile == profile_user_id
-            and (character_pack_id is None or str(session.get("character_pack_id") or "") == character_pack_id)
-        ][:limit]
-
-    def get_session_messages(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        character_pack_id: str | None = None,
-        limit: int,
-        before_seq: int | None = None,
-    ) -> list[dict[str, Any]]:
-        self.last_character_pack_id = character_pack_id
-        messages = [
-            item for item in self.messages
-            if before_seq is None or int(item.get("seq_no") or 0) < before_seq
-        ]
-        return messages[-limit:]
-
-    def get_latest_eval_turn_for_session(
-        self,
-        *,
-        profile_user_id: str,
-        session_id: str,
-        character_pack_id: str | None = None,
-    ) -> dict[str, Any]:
-        self.last_character_pack_id = character_pack_id
-        return {"final_json": {"emotion": "normal"}}
 
 
 def resolve_query(request: Request) -> tuple[str, str]:
@@ -382,112 +294,6 @@ class BackendRouteModuleTests(unittest.TestCase):
         self.assertEqual(captured["character_pack_id"], "mika_pack")
         self.assertEqual(payload["clients"]["desktop_pet"]["contract_version"], DESKTOP_PET_RESOURCE_CONTRACT_VERSION)
         self.assertEqual(payload["clients"]["desktop_pet"]["default_outfit"], "cat")
-
-    def test_sessions_router_ensures_session_without_real_store(self) -> None:
-        runtime = FakeRuntimeMetrics()
-        engine = SimpleNamespace(store=FakeStore())
-        app = FastAPI()
-        app.include_router(
-            build_sessions_router(
-                engine=engine,
-                runtime_metrics=runtime,
-                log_event=lambda *_args, **_kwargs: None,
-                resolve_identity_from_query=resolve_query,
-                resolve_identity_from_payload=resolve_payload,
-            )
-        )
-
-        response = TestClient(app).post(
-            "/sessions/ensure",
-            json={
-                "user_id": "desktop",
-                "real_user_id": "master",
-                "display_title": "Desktop",
-                "character_pack_id": "kaju",
-            },
-        )
-
-        self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertEqual(payload["session"]["session_id"], "desktop")
-        self.assertEqual(payload["session"]["character_pack_id"], "kaju")
-        self.assertEqual(payload["session"]["display_title"], "Desktop")
-        self.assertEqual(payload["latest_final_json"], {"emotion": "normal"})
-        self.assertEqual(payload["message_page"], {"limit": 120, "has_more": False, "next_before_seq": None})
-        self.assertEqual(engine.store.last_character_pack_id, "kaju")
-        self.assertIn(("sessions_ensure", True), runtime.observed)
-
-    def test_sessions_router_rejects_cross_character_session_reuse(self) -> None:
-        runtime = FakeRuntimeMetrics()
-        store = FakeStore()
-        store.sessions[("master", "desktop")] = {
-            "profile_user_id": "master",
-            "session_id": "desktop",
-            "character_pack_id": "reimu",
-            "display_title": "Reimu",
-        }
-        engine = SimpleNamespace(store=store)
-        app = FastAPI()
-        app.include_router(
-            build_sessions_router(
-                engine=engine,
-                runtime_metrics=runtime,
-                log_event=lambda *_args, **_kwargs: None,
-                resolve_identity_from_query=resolve_query,
-                resolve_identity_from_payload=resolve_payload,
-            )
-        )
-
-        response = TestClient(app).post(
-            "/sessions/ensure",
-            json={
-                "user_id": "desktop",
-                "real_user_id": "master",
-                "display_title": "Akane",
-                "character_pack_id": "akane_v1",
-            },
-        )
-
-        self.assertEqual(response.status_code, 409)
-        payload = response.json()
-        self.assertEqual(payload["error"], "session_character_mismatch")
-        self.assertEqual(store.sessions[("master", "desktop")]["character_pack_id"], "reimu")
-        self.assertIn(("sessions_ensure", False), runtime.observed)
-
-    def test_sessions_router_pages_older_messages_without_mutating_session(self) -> None:
-        runtime = FakeRuntimeMetrics()
-        store = FakeStore()
-        store.ensure_session(profile_user_id="master", session_id="desktop", character_pack_id="reimu")
-        store.messages = [
-            {"seq_no": index, "role": "user" if index % 2 else "assistant", "content": f"message-{index}"}
-            for index in range(1, 151)
-        ]
-        engine = SimpleNamespace(store=store)
-        app = FastAPI()
-        app.include_router(
-            build_sessions_router(
-                engine=engine,
-                runtime_metrics=runtime,
-                log_event=lambda *_args, **_kwargs: None,
-                resolve_identity_from_query=resolve_query,
-                resolve_identity_from_payload=resolve_payload,
-            )
-        )
-
-        first = TestClient(app).get(
-            "/sessions/messages?user_id=desktop&real_user_id=master&character_pack_id=reimu&before_seq=91&limit=60"
-        )
-        second = TestClient(app).get(
-            "/sessions/messages?user_id=desktop&real_user_id=master&character_pack_id=reimu&before_seq=31&limit=60"
-        )
-
-        self.assertEqual(first.status_code, 200)
-        self.assertEqual([item["seq_no"] for item in first.json()["messages"]], list(range(31, 91)))
-        self.assertEqual(first.json()["message_page"], {"limit": 60, "has_more": True, "next_before_seq": 31})
-        self.assertEqual([item["seq_no"] for item in second.json()["messages"]], list(range(1, 31)))
-        self.assertEqual(second.json()["message_page"], {"limit": 60, "has_more": False, "next_before_seq": None})
-        self.assertEqual(store.sessions[("master", "desktop")]["character_pack_id"], "reimu")
-        self.assertIn(("sessions_messages", True), runtime.observed)
 
     def test_desktop_pet_care_routes_preserve_identity_and_return_snapshots(self) -> None:
         runtime = FakeRuntimeMetrics()
@@ -635,31 +441,6 @@ class BackendRouteModuleTests(unittest.TestCase):
                 self.assertEqual(response.json()["replacement"], "think.desktop_screen_frames")
 
 
-    def test_gifts_router_validates_upload_filename_and_lists_assets(self) -> None:
-        runtime = FakeRuntimeMetrics()
-        engine = SimpleNamespace(
-            list_gift_assets=lambda **_kwargs: [{"asset_id": "gift-1"}],
-        )
-        app = FastAPI()
-        app.include_router(
-            build_gifts_router(
-                engine=engine,
-                runtime_metrics=runtime,
-                log_event=lambda *_args, **_kwargs: None,
-                resolve_identity_from_query=resolve_query,
-                resolve_identity_from_payload=resolve_payload,
-            )
-        )
-        client = TestClient(app)
-
-        list_response = client.get("/gifts?user_id=desktop&real_user_id=master")
-        upload_response = client.post("/gifts/upload?user_id=desktop&real_user_id=master", content=b"")
-
-        self.assertEqual(list_response.status_code, 200)
-        self.assertEqual(list_response.json()["items"], [{"asset_id": "gift-1"}])
-        self.assertEqual(upload_response.status_code, 400)
-        self.assertEqual(upload_response.json()["detail"], "missing gift filename")
-
     def test_think_router_handles_once_and_stream_contract_with_fake_engine(self) -> None:
         runtime = FakeRuntimeMetrics()
         guard = FakeGuard()
@@ -743,13 +524,26 @@ class BackendRouteModuleTests(unittest.TestCase):
         self.assertEqual(guard.released, 1)
         self.assertEqual(runtime.observed, [("think_stream", False)])
 
+    def test_desktop_steer_rejects_admission_without_a_durable_queue(self) -> None:
+        offered = []
+        coordinator = SimpleNamespace(is_busy=lambda *_args: True,
+            offer_steer=lambda **kwargs: offered.append(kwargs) or {"ok": True, "status": "accepted"})
+        app = FastAPI()
+        app.include_router(build_think_router(engine=SimpleNamespace(), public_guard=FakeGuard(),
+            runtime_metrics=FakeRuntimeMetrics(), log_event=lambda *_args, **_kwargs: None,
+            turn_coordinator=coordinator))
+        response = TestClient(app).post("/think/steer", json={"user_id": "desktop", "message": "next input"})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["reason"], "agent_turn_queue_unavailable")
+        self.assertEqual(offered, [])
+
     def test_desktop_steer_is_claimed_durably_before_coordinator_accepts_it(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = SessionInboxStore(Path(temp_dir) / "inbox.db")
             queue = DurableSessionWorkQueue(store)
             offered: list[dict[str, Any]] = []
 
-            class Coordinator:
+            class Coordinator(TurnCoordinator):
                 @staticmethod
                 def is_busy(*_args, **_kwargs) -> bool:
                     return True
@@ -757,7 +551,8 @@ class BackendRouteModuleTests(unittest.TestCase):
                 @staticmethod
                 def offer_steer(**kwargs):
                     offered.append(dict(kwargs))
-                    return {"ok": True, "status": "accepted", "source_id": kwargs["source_id"]}
+                    return {"ok": True, "status": "accepted", "source_id": kwargs["source_id"],
+                            "turn_token": "desktop-steer-test-turn"}
 
             app = FastAPI()
             app.include_router(
@@ -1909,7 +1704,7 @@ class BackendRouteModuleTests(unittest.TestCase):
         steer_calls: list[dict[str, Any]] = []
         steer_mode = {"same_actor": False, "optional_turn": False}
 
-        class FakeCoordinator:
+        class FakeCoordinator(TurnCoordinator):
             @staticmethod
             def is_busy(*_args, **_kwargs) -> bool:
                 return True
@@ -1924,7 +1719,8 @@ class BackendRouteModuleTests(unittest.TestCase):
                     }
                 if steer_mode["same_actor"]:
                     steer_calls.append(dict(kwargs))
-                    return {"ok": True, "status": "accepted", "pending_count": 1}
+                    return {"ok": True, "status": "accepted", "pending_count": 1,
+                            "turn_token": "qq-steer-test-turn"}
                 return {"ok": False, "status": "busy_other_actor", "reason": "actor_mismatch"}
 
             @staticmethod
@@ -1967,6 +1763,12 @@ class BackendRouteModuleTests(unittest.TestCase):
             @staticmethod
             def json():
                 return {"status": "ok"}
+
+        # Stop acknowledgements run before the manually drained queue below.
+        # Keep every transport call in this fixture local to the test as well.
+        transport = patch("companion_v01.channels.qq.onebot.transport.requests.Session.request", return_value=FakeResponse())
+        transport.start()
+        self.addCleanup(transport.stop)
 
         app = FastAPI()
         app.include_router(
@@ -2398,8 +2200,8 @@ class BackendRouteModuleTests(unittest.TestCase):
         self.assertEqual(response.json()["reason"], "private", response.json())
         self.assertEqual(len(process_calls), 1)
         self.assertEqual(process_calls[0]["message"], "现在工作台还有东西吗")
-        self.assertIn("qq.reply_delivery: text", process_calls[0]["extra_context"])
-        self.assertIn("qq.master_qq:", process_calls[0]["extra_context"])
+        self.assertEqual(process_calls[0]["extra_context"], "")
+        self.assertIn("qq.master_qq:", process_calls[0]["stable_extra_context"])
         self.assertNotIn("工作台真实状态", process_calls[0]["extra_context"])
         mocked_post.assert_called_once()
 
@@ -3202,11 +3004,11 @@ class BackendRouteModuleTests(unittest.TestCase):
                 runtime_metrics=runtime,
                 logger=SimpleNamespace(exception=lambda *_args, **_kwargs: None),
                 log_event=lambda event_name, **kwargs: log_calls.append((event_name, kwargs)),
+                async_task_supervisor=SimpleNamespace(create_task=fake_create_task),
             )
         )
 
         with (
-            patch("companion_v01.channels.qq.assembly.asyncio.create_task", side_effect=fake_create_task),
             patch(
                 "companion_v01.channels.qq.onebot.transport.requests.Session.request", return_value=FakeResponse()
             ) as mocked_post,
@@ -3520,8 +3322,6 @@ class BackendRouteModuleTests(unittest.TestCase):
             build_resource_manifest=build_resource_manifest,
             build_desktop_pet_workspace_panel=build_workspace_panel,
             llm=SimpleNamespace(snapshot_metrics=lambda: {"requests_total": 3}),
-            vector_store=SimpleNamespace(count_entries=lambda: 42),
-            snapshot_embedding_reindex_status=lambda: {"total": 5, "processed": 2, "state": "idle"},
         )
 
         app = FastAPI()
@@ -3553,14 +3353,15 @@ class BackendRouteModuleTests(unittest.TestCase):
             "/desktop-pet/workspace/attachments/att-1/content", runtime["workspace"]["sections"]["files"][0]["url"]
         )
         self.assertEqual(runtime["resourceManifest"]["clients"]["desktop_pet"]["profile_user_id"], "master")
-        self.assertIn("akane_vector_entries 42", runtime["metrics"])
+        self.assertNotIn("akane_vector_entries", runtime["metrics"])
+        self.assertNotIn("akane_embedding_reindex_", runtime["metrics"])
         self.assertIn("akane_custom_total 2.0", runtime["metrics"])
         self.assertEqual(captured["resource_manifest"]["character_pack_id"], "mika_pack")
         self.assertEqual(captured["workspace"]["profile_user_id"], "master")
         self.assertIn(("control_center.snapshot", True), runtime_metrics.observed)
 
     def test_control_center_snapshot_exposes_execution_policy_and_resource_limits(self) -> None:
-        from companion_v01.execution_resource_policy import ExecutionResourcePolicy
+        from companion_v01.execution.policies.limits import ExecutionResourcePolicy
 
         policy_snapshot = {
             "policies": [
@@ -3586,8 +3387,6 @@ class BackendRouteModuleTests(unittest.TestCase):
             build_resource_manifest=lambda **_kwargs: {"schema_version": 1, "characters": {"outfits": []}},
             build_desktop_pet_workspace_panel=lambda **_kwargs: {"ok": True, "counts": {"files": 0, "outputs": 0, "tasks": 0}},
             llm=SimpleNamespace(snapshot_metrics=lambda: {}),
-            vector_store=SimpleNamespace(count_entries=lambda: 0),
-            snapshot_embedding_reindex_status=lambda: {"total": 0, "processed": 0, "state": "idle"},
         )
 
         app = FastAPI()
@@ -3723,8 +3522,6 @@ class BackendRouteModuleTests(unittest.TestCase):
                 "counts": {"files": 0, "outputs": 0, "tasks": 0},
             },
             llm=SimpleNamespace(snapshot_metrics=lambda: {"requests_total": 3}),
-            vector_store=SimpleNamespace(count_entries=lambda: 42),
-            snapshot_embedding_reindex_status=lambda: {"total": 0, "processed": 0, "state": "idle"},
         )
 
         app = FastAPI()
@@ -3798,8 +3595,6 @@ class BackendRouteModuleTests(unittest.TestCase):
                 "counts": {"files": 0, "outputs": 0, "tasks": 0},
             },
             llm=SimpleNamespace(snapshot_metrics=lambda: {"requests_total": 0}),
-            vector_store=SimpleNamespace(count_entries=lambda: 0),
-            snapshot_embedding_reindex_status=lambda: {"total": 0, "processed": 0, "state": "idle"},
         )
 
         app = FastAPI()
@@ -3857,8 +3652,6 @@ class BackendRouteModuleTests(unittest.TestCase):
                 "counts": {"files": 1, "outputs": 0, "tasks": 0},
             },
             llm=SimpleNamespace(snapshot_metrics=lambda: {"requests_total": 1}),
-            vector_store=SimpleNamespace(count_entries=lambda: 10),
-            snapshot_embedding_reindex_status=lambda: {"total": 0, "processed": 0, "state": "idle"},
         )
 
         app = FastAPI()
@@ -3917,7 +3710,7 @@ class BackendRouteModuleTests(unittest.TestCase):
 
         # metrics: prometheus text with real tracemalloc/llm/vector counts
         self.assertIsInstance(runtime["metrics"], str)
-        self.assertIn("akane_vector_entries", runtime["metrics"])
+        self.assertNotIn("akane_vector_entries", runtime["metrics"])
         self.assertIn("akane_tracemalloc", runtime["metrics"])
         self.assertIn("akane_llm_requests_total", runtime["metrics"])
 
@@ -3934,7 +3727,7 @@ class BackendRouteModuleTests(unittest.TestCase):
                             description="Use for multi-file coding projects.",
                             source="bundled",
                             revision="rev123",
-                            required_tools=("exec_run",),
+                            required_tools=("run_command",),
                             files=("references/checklist.md",),
                         ),
                     ),
@@ -3984,7 +3777,7 @@ class BackendRouteModuleTests(unittest.TestCase):
         self.assertEqual(payload["skills"]["catalogRevision"], "catalog123")
         self.assertEqual(payload["skills"]["summary"]["bundled"], 1)
         self.assertEqual(payload["skills"]["entries"][0]["name"], "coding-project")
-        self.assertEqual(payload["skills"]["entries"][0]["requiredTools"], ["exec_run"])
+        self.assertEqual(payload["skills"]["entries"][0]["requiredTools"], ["run_command"])
         self.assertNotIn("root", payload["skills"]["entries"][0])
 
         capabilities = payload["capabilities"]
@@ -4888,13 +4681,13 @@ for line in sys.stdin:
             )
         )
 
-        from companion_v01.tts_service import SynthesizedTTSResult
+        from companion_v01.voice.tts.service import SynthesizedTTSResult
         async def public_service(**request):
             self.assertEqual(request["voice"], {"provider": "provider.tts.edge", "profile_id": ""})
             self.assertEqual(request["context"].profile_user_id, "master")
             return SynthesizedTTSResult(b"edge:" + request["text"].encode(), "audio/mpeg",
                 "provider.tts.edge", "", "", "", "", origin={"plugin_id": "fixture.tts", "generation_id": "fixture-gen"})
-        with patch("companion_v01.tts_provider_runtime.synthesize_tts_service", side_effect=public_service):
+        with patch('companion_v01.voice.tts.providers.synthesize_tts_service', side_effect=public_service):
             response = TestClient(app).post("/tts", json={"text": "你好", "real_user_id": "master"})
 
         self.assertEqual(response.status_code, 200)
@@ -4940,7 +4733,7 @@ for line in sys.stdin:
         self.assertEqual(response.headers.get("x-akane-tts-reason"), "requested_voice_profile_missing")
 
     def test_tts_route_forwards_selected_voice_to_public_service_and_preserves_failure(self) -> None:
-        from companion_v01.tts_service import SynthesizedTTSResult, TTSServiceError
+        from companion_v01.voice.tts.service import SynthesizedTTSResult, TTSServiceError
         calls = []
         async def public_service(**request):
             calls.append(request)
@@ -4955,7 +4748,7 @@ for line in sys.stdin:
                 build_character_voice_preference=lambda _: {"provider": "gpt_sovits", "profileId": "character_voice"}))
             app.include_router(build_voice_router(engine=engine, config_module=SimpleNamespace(DATA_DIR=directory),
                 tts_client=None, runtime_metrics=FakeRuntimeMetrics(), log_event=lambda *_args, **_kwargs: None))
-            with TestClient(app) as client, patch("companion_v01.tts_provider_runtime.synthesize_tts_service", side_effect=public_service):
+            with TestClient(app) as client, patch('companion_v01.voice.tts.providers.synthesize_tts_service', side_effect=public_service):
                 payload = {"text": "测试", "real_user_id": "master", "session_id": "session", "character_pack_id": "character"}
                 response = client.post("/tts", json=payload)
                 self.assertEqual(response.status_code, 200, response.text)
@@ -5197,13 +4990,10 @@ for line in sys.stdin:
         self.assertEqual(disabled["status"], "disabled")
         self.assertEqual(disabled["reason"], "network_lyrics_disabled")
 
-        with (
-            tempfile.TemporaryDirectory() as temp_dir,
-            patch(
-                "companion_v01.music_lyrics.syncedlyrics_available",
-                return_value=False,
-            ),
-        ):
+        # No installed/active program service: the host must not fall back to
+        # importing a query library. Missing library in a service is tested in
+        # test_lyrics_plugin_service through the actual provider contract.
+        with tempfile.TemporaryDirectory() as temp_dir:
             missing_dep_app = FastAPI()
             missing_dep_app.include_router(
                 build_capabilities_router(
@@ -5222,7 +5012,7 @@ for line in sys.stdin:
             )
             self.assertFalse(missing_dep["ok"])
             self.assertEqual(missing_dep["status"], "unavailable")
-            self.assertEqual(missing_dep["reason"], "syncedlyrics_missing")
+            self.assertEqual(missing_dep["reason"], "lyrics_service_unavailable")
             self.assertEqual(missing_dep["segments"], [])
 
         calls: list[str] = []
@@ -6581,6 +6371,39 @@ for line in sys.stdin:
             self.assertEqual(len(checks), 1)
             self.assertIn(("capabilities.provider_health_check", True), runtime.observed)
             self.assertIn(("capabilities.provider_health_check", False), runtime.observed)
+
+    def test_capabilities_skills_route_returns_skill_catalog(self) -> None:
+        skill_entry = SimpleNamespace(
+            name="coding-project",
+            description="build and verify apps",
+            source="bundled",
+            revision="rev1",
+            required_tools=["run_command"],
+            files=["SKILL.md"],
+        )
+        fake_registry = SimpleNamespace(
+            snapshot=lambda: SimpleNamespace(
+                catalog_revision="rev1",
+                entries=[skill_entry],
+                diagnostics=[],
+            )
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            app = FastAPI()
+            app.include_router(
+                build_capabilities_router(
+                    engine=SimpleNamespace(tool_handlers={}, skill_registry=fake_registry),
+                    config_module=SimpleNamespace(DATA_DIR=temp_dir),
+                )
+            )
+            client = TestClient(app)
+            res = client.get("/capabilities/skills")
+            self.assertEqual(res.status_code, 200)
+            payload = res.json()
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["status"], "ready")
+            self.assertEqual(payload["summary"]["total"], 1)
+            self.assertEqual(payload["entries"][0]["name"], "coding-project")
 
 
 if __name__ == "__main__":

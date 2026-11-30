@@ -3,30 +3,40 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import itertools
 import threading
 import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from capcore import CapabilityDescriptor, CapabilityResult, CapabilityToolSpec
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.client_protocol import ClientMode
+from companion_v01.channels.protocol import ClientMode
 from companion_v01.engine_services.tool_hooks import ToolHooksMixin
-from companion_v01.executor_broker import ExecutorBroker
-from companion_v01.execution_wait import batch_wait_budget
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.native_tool_schema import build_openai_native_tool_from_spec
-from companion_v01.tool_batch import execute_tool_batch
-from companion_v01.tool_handlers.core import BaseToolHandler, ToolExecutionAdmission, ToolExecutionContext, ToolExecutionResult, ToolFollowupEnvelope, ToolMetadata
-from companion_v01.tool_handlers.execution import ExecStatusToolHandler, ExecCancelToolHandler
-from companion_v01.tool_handlers.adapters import AdapterCapabilityToolHandler
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolHandler
-from companion_v01.tool_invocation import ToolInvocation
-from companion_v01.tool_orchestration.execution import execute_tool_invocation, execute_tool_call
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.tools.scheduling.wait import batch_wait_budget
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.tools.protocol.schema import build_openai_native_tool_from_spec
+from companion_v01.tools.scheduling.batch import execute_tool_batch
+from companion_v01.tools.contracts import (
+    BaseToolHandler,
+    ToolExecutionAdmission,
+    ToolExecutionContext,
+    ToolExecutionResult,
+    ToolFollowupEnvelope,
+    ToolMetadata,
+)
+from companion_v01.tools.handlers.execution import ExecStatusToolHandler, ExecCancelToolHandler
+from companion_v01.tools.handlers.adapters import AdapterCapabilityToolHandler
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolHandler
+from companion_v01.tools.protocol.invocation import ToolInvocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation, execute_tool_call
 
 
 class BusinessTool(BaseToolHandler):
@@ -66,8 +76,8 @@ class BusinessTool(BaseToolHandler):
 
 class Engine(ToolHooksMixin):
     def __init__(self):
-        self.tool_handlers = {"exec_status": ExecStatusToolHandler(execution_provider=None),
-                              "exec_cancel": ExecCancelToolHandler(execution_provider=None)}
+        self.tool_handlers = {"read_task_output": ExecStatusToolHandler(execution_provider=None),
+                              "cancel_task": ExecCancelToolHandler(execution_provider=None)}
         self.executor_broker = ExecutorBroker(None)
 
     def _resolve_tool_handlers(self, **kwargs):
@@ -87,6 +97,10 @@ class ForegroundExecutionTests(unittest.TestCase):
             conversation_ref_issuer=lambda context: "signed-origin",
             terminal_callback=lambda job: self.published.append(job) or True)
         self.engine.host_tool_jobs = self.runtime
+        self.engine.job_store = self.store
+        # Production binds both command controls to the shared Job store.
+        for handler in self.engine.tool_handlers.values():
+            handler.reference_store = self.store
         self.owner = HostJobOwner("owner", "conversation")
         self.client = SimpleNamespace(effective_mode=ClientMode.QQ_TEXT)
         self.context = ToolExecutionContext(profile_user_id="owner", session_id="conversation", now_ts=123,
@@ -152,7 +166,7 @@ class ForegroundExecutionTests(unittest.TestCase):
         job_id = pending.state_updates["capability_execution"]["job_id"]
         self.assertIn(pending.state_updates["capability_execution"]["job_status"], {"queued", "running"})
         self.assertEqual(len(handler.calls), 1)
-        status = self.invoke("exec_status", {"run_id": job_id}, call_id="status-1")
+        status = self.invoke("read_task_output", {"run_id": job_id}, call_id="status-1")
         self.assertIn("running", status.followup_context)
         release.set(); self.idle()
         evidence = self.work.collect()
@@ -180,20 +194,20 @@ class ForegroundExecutionTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, .4)
         self.assertTrue(handler.started.wait(1))
         self.assertNotIn("background", handler.calls[0][0])
-        self.assertIn("job_id", pending.followup_context)
+        self.assertIn("task_ref=task", pending.followup_context)
 
     def test_mixed_read_batch_only_waits_for_foreground_and_all_default_share_budget(self):
         slow = self.add(BusinessTool("business.slow", release=threading.Event()))
         medium = self.add(BusinessTool("business.medium", delay=.04))
         calls = [{"type": slow.tool_type, "background": True}, {"type": medium.tool_type, "value": "B"}]
+        seq = itertools.count(1)
         def execute(call):
-            return execute_tool_call(self.engine, tool_call=call, profile_user_id="owner", session_id="conversation",
-                character_pack_id="cecilia", now_ts=123, visual_payload={}, client_context=self.client,
-                request_context=self.context.request_context)
+            return self.invoke(call["type"], {key: value for key, value in call.items() if key != "type"},
+                call_id=f"batch-call-{next(seq)}")
         started = time.monotonic()
         results = execute_tool_batch(calls, execute=execute, handler_for=lambda call: self.engine.tool_handlers[call["type"]], wait_seconds=.6)
         self.assertLess(time.monotonic() - started, .4)
-        self.assertIn("job_id", results[0].followup_context)
+        self.assertIn("task_ref=task", results[0].followup_context)
         self.assertEqual(results[1].followup_context, "actual:B")
         # Three default calls share one deadline, including pool queue time.
         third = self.add(BusinessTool("business.third", release=threading.Event()))
@@ -203,7 +217,7 @@ class ForegroundExecutionTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, .65)
         self.assertEqual(len(results), 3)
         self.assertEqual(results[0].followup_context, "actual:")
-        self.assertTrue(all("job_id" in item.followup_context for item in results[1:]))
+        self.assertTrue(all("task_ref=task" in item.followup_context for item in results[1:]))
 
     def test_unfinished_write_allows_independent_work_and_controls(self):
         write = self.add(BusinessTool("business.write", release=threading.Event(), read_only=False))
@@ -213,16 +227,45 @@ class ForegroundExecutionTests(unittest.TestCase):
         results = execute_tool_batch([{"type": write.tool_type}, {"type": read.tool_type, "background": True}],
             execute=execute, handler_for=lambda call: self.engine.tool_handlers[call["type"]], wait_seconds=.05)
         read_job_id = results[1].state_updates["capability_execution"]["job_id"]
-        read_result = self.invoke("exec_status", {"run_id": read_job_id, "wait_seconds": 2}, call_id="read-status")
+        read_result = self.invoke("read_task_output", {"run_id": read_job_id, "wait_seconds": 2}, call_id="read-status")
         self.assertIn("actual:", read_result.followup_context)
         self.assertEqual(len(read.calls), 1)
         self.assertFalse(write.release.is_set())
         job_id = results[0].state_updates["capability_execution"]["job_id"]
-        cancelled = self.invoke("exec_cancel", {"run_id": job_id}, call_id="cancel")
-        self.assertIn("cancelling", cancelled.followup_context)
+        with patch("companion_v01.jobs.tools.managed._CANCEL_CONFIRM_GRACE_SECONDS", .05):
+            cancelled = self.invoke("cancel_task", {"run_id": job_id}, call_id="cancel")
+        self.assertIn("termination_not_confirmed", cancelled.followup_context)
+        self.assertTrue(cancelled.state_updates["capability_execution"]["completion_suppressed"])
         self.assertEqual(self.store.get(job_id, owner=self.owner).status, "running")
         write.release.set(); self.idle()
         self.assertEqual(self.store.get(job_id, owner=self.owner).status, "succeeded")
+        self.assertEqual(self.store.get(job_id, owner=self.owner).completion_status, "silent")
+        self.runtime.completion_work.close(self.work)
+        self.assertFalse(any(job.job_id == job_id for job in self.published))
+
+    def test_cancel_confirms_cooperative_worker_and_keeps_result_queryable(self):
+        class CooperativeTool(BusinessTool):
+            def execute(self, *, call, context):
+                self.started.set()
+                deadline = time.monotonic() + 2
+                while not context.cancel_requested() and time.monotonic() < deadline:
+                    time.sleep(.005)
+                return ToolExecutionResult(tool_type=self.tool_type, followup_context="worker stopped",
+                    capability_result=CapabilityResult(status="cancelled", is_error=True, reason="cancelled"))
+
+        handler = self.add(CooperativeTool())
+        pending = self.invoke(handler.tool_type, {"background": True})
+        self.assertTrue(handler.started.wait(1))
+        reference = pending.state_updates["capability_execution"]["task_ref"]
+        result = self.invoke("cancel_task", {"task_ref": reference}, call_id="cancel")
+        self.assertEqual(result.state_updates["capability_execution"]["status"], "cancelled")
+        self.assertTrue(result.state_updates["capability_execution"]["completion_suppressed"])
+        self.idle()
+        self.assertEqual(self.published, [])
+        queried = self.invoke("read_task_output", {"task_ref": reference}, call_id="query")
+        self.assertIn("worker stopped", queried.followup_context)
+        repeated = self.invoke("cancel_task", {"task_ref": reference}, call_id="repeat-cancel")
+        self.assertEqual(repeated.state_updates["capability_execution"]["status"], "cancelled")
 
     def test_query_wait_suppresses_notice_and_pagination_survives_consumption(self):
         body = "完整正文。" * 6000 + "END"
@@ -231,8 +274,9 @@ class ForegroundExecutionTests(unittest.TestCase):
             followup_context=body, stream_events=[{"type": "result_presentation", "value": "only once"}])))
         pending = self.invoke(handler.tool_type, {"background": True})
         job_id = pending.state_updates["capability_execution"]["job_id"]
+        reference = pending.state_updates["capability_execution"]["task_ref"]
         timer = threading.Timer(.04, release.set); timer.start()
-        page = self.invoke("exec_status", {"run_id": job_id, "wait_seconds": 2}, call_id="wait")
+        page = self.invoke("read_task_output", {"task_ref": reference, "wait_seconds": 2}, call_id="wait")
         timer.join()
         self.assertIn("END", body)
         self.assertTrue(page.followup_envelope.producer_bounded)
@@ -241,7 +285,7 @@ class ForegroundExecutionTests(unittest.TestCase):
         chunks = [page.followup_context.split("\n", 1)[1]]
         cursor = page.state_updates["capability_execution"]["next_cursor"]
         while cursor:
-            page = self.invoke("exec_status", {"run_id": job_id, "cursor": cursor}, call_id=cursor)
+            page = self.invoke("read_task_output", {"task_ref": reference, "cursor": cursor}, call_id=cursor)
             chunks.append(page.followup_context.split("\n", 1)[1])
             self.assertEqual(page.stream_events, [])
             cursor = page.state_updates["capability_execution"]["next_cursor"]
@@ -268,10 +312,15 @@ class ForegroundExecutionTests(unittest.TestCase):
         self.idle()
         self.assertEqual(handler.calls[0][0]["background"], True)
         self.assertNotIn("host_background", handler.calls[0][0])
-        self.assertIn("job_id", pending.followup_context)
+        self.assertIn("task_ref=task", pending.followup_context)
 
     def test_native_mcp_and_plugin_host_flag_never_reaches_business_adapter(self):
-        from companion_v01.tool_invocation import TOOL_MODEL_ARGUMENTS_FIELD, TOOL_MODEL_NAME_FIELD, TOOL_SOURCE_FIELD, TOOL_INVOCATION_ID_FIELD
+        from companion_v01.tools.protocol.invocation import (
+            TOOL_MODEL_ARGUMENTS_FIELD,
+            TOOL_MODEL_NAME_FIELD,
+            TOOL_SOURCE_FIELD,
+            TOOL_INVOCATION_ID_FIELD,
+        )
         class Adapter:
             def __init__(self):
                 self.calls = []
@@ -294,7 +343,7 @@ class ForegroundExecutionTests(unittest.TestCase):
                     TOOL_SOURCE_FIELD: "native_openai", TOOL_INVOCATION_ID_FIELD: name},
                     profile_user_id="owner", session_id="conversation", character_pack_id="cecilia",
                     now_ts=123, visual_payload={}, client_context=self.client, request_context=self.context.request_context)
-                self.assertIn("job_id", actual.followup_context)
+                self.assertIn("task_ref=task", actual.followup_context)
                 self.idle()
                 self.assertEqual(len(adapter.calls), 1)
                 self.assertEqual(adapter.calls[0][1], {"value": "hello"})
@@ -313,7 +362,7 @@ class ForegroundExecutionTests(unittest.TestCase):
             job_id = first.state_updates["capability_execution"]["job_id"]
             self.assertEqual(second.state_updates["capability_execution"]["job_id"], job_id)
             self.assertEqual(self.store.get(job_id, owner=self.owner).status, "queued")
-            cancelled = self.invoke("exec_cancel", {"run_id": job_id}, call_id="cancel-queued")
+            cancelled = self.invoke("cancel_task", {"run_id": job_id}, call_id="cancel-queued")
             self.assertIn("cancelled", cancelled.followup_context)
         finally:
             release.set()
@@ -328,12 +377,12 @@ class ForegroundExecutionTests(unittest.TestCase):
         self.assertTrue(handler.started.wait(1))
         self.assertEqual(handler.calls[0][1].visual_payload["nested"]["value"], "original")
         job_id = pending.state_updates["capability_execution"]["job_id"]
-        denied = self.invoke("exec_status", {"run_id": job_id}, call_id="wrong-actor")
+        denied = self.invoke("read_task_output", {"run_id": job_id}, call_id="wrong-actor")
         self.assertIn("unavailable", denied.followup_context)
 
     def test_bound_desktop_branch_keeps_original_receipt_and_returns_without_waiting(self):
-        from companion_v01.executor_broker import BrokerExecutionResult
-        from companion_v01.tool_handlers.web_browser import OpenBrowserToolHandler
+        from companion_v01.execution.broker.contracts import BrokerExecutionResult
+        from companion_v01.tools.handlers.web_browser import OpenBrowserToolHandler
         release, entered = threading.Event(), threading.Event()
         observed = []
         class Broker:
@@ -352,7 +401,7 @@ class ForegroundExecutionTests(unittest.TestCase):
                 profile_user_id="owner", session_id="conversation", character_pack_id="cecilia",
                 now_ts=123, visual_payload={}, client_context=self.client, request_context=self.context.request_context)
             self.assertLess(time.monotonic() - started, .5)
-            self.assertIn("job_id", pending.followup_context)
+            self.assertIn("task_ref=task", pending.followup_context)
             self.assertTrue(entered.wait(1))
             self.assertEqual(observed[0]["receipt_value"]["instance_id"], "original-device")
             self.assertNotIn("background", observed[0]["arguments"])

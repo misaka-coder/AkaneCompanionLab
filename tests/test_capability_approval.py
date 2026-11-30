@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import unittest
 
-from companion_v01.capability_approval import CapabilityApprovalStore, normalize_approval_request_payload
+from companion_v01.capabilities.authorization.requests import (
+    CapabilityApprovalStore,
+    normalize_approval_request_payload,
+)
 
 
 class CapabilityApprovalTests(unittest.TestCase):

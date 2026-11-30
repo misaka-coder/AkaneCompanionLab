@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import unittest
 
 from services.tool_history import isolate_tool_history
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.memcore_integration.runtime import MemcoreManager
 
 
 def call(identifier="live"):
@@ -17,6 +17,63 @@ def pair(identifier="live"):
 
 
 class ToolHistoryIsolationTests(unittest.TestCase):
+    def test_hidden_owner_keeps_working_sources_and_interleaved_material_in_one_suffix(self):
+        from services import provider_continuation as continuation
+        from companion_v01.prompts.context.tool_catalog import _split_active_projection_turns
+        from memcore import stable_projection_hash
+
+        folded = pair("folded")
+        folded[0].pop("reasoning_content")
+        messages = [{"role": "user", "content": "prior task"}, *folded,
+                    {"role": "user", "content": "working summary"},
+                    {"role": "user", "content": "independent image material"}, *pair("new")]
+        groups = [["prior"], ["old-call"], ["old-result"], ["old-call", "old-result"],
+                  ["image"], ["new-call"], ["new-result"]]
+        owners = ["prior", "working.segment", "working.segment", "working.segment", "material", "hidden", "hidden"]
+        surface = {"version": "context_surface_v1", "provider_profile": "openai_chat",
+            "history_messages": messages, "current_message": None, "active_turn_messages": [],
+            "message_source_ids": groups, "message_projection_metadata": [
+                {"turn_id": owner, "source_ids": group} for owner, group in zip(owners, groups)]}
+        system = SimpleNamespace(
+            build_context_surface=lambda **kwargs: SimpleNamespace(as_dict=lambda: copy.deepcopy(surface), messages=messages),
+            build_open_turn_projection=lambda **kwargs: SimpleNamespace(messages=[
+                SimpleNamespace(source_ids=group) for group in (groups[1], groups[2], groups[5], groups[6])]))
+        manager = MemcoreManager.__new__(MemcoreManager)
+        manager._get_system_or_none = lambda **kwargs: system
+        result = manager.build_context_surface(provider_profile="responses", active_turn_id="hidden",
+                                              profile_user_id="alice", session_id="private")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["history_messages"], messages[:1])
+        self.assertEqual(result["active_turn_messages"], messages[1:])
+        self.assertEqual(result["messages"], messages)
+        self.assertEqual(result["message_source_ids"], groups)
+        self.assertEqual(result["message_projection_metadata"], surface["message_projection_metadata"])
+        self.assertEqual(result["projection_hash"], stable_projection_hash({key: result[key] for key in (
+            "version", "provider_profile", "history_messages", "current_message", "active_turn_messages")}))
+        prepared = [*pair("folded"), *pair("new")]
+        for message in prepared:
+            if continuation.batch(message):
+                message[continuation.FIELD] = {"calls": continuation.batch(message)}
+        overlaid = _split_active_projection_turns({**result,
+            "active_turn_message_source_ids": groups[1:],
+            "current_turn_messages": result["message_projection_metadata"][1:]}, prepared)
+        self.assertNotIn(continuation.FIELD, overlaid[0])
+        self.assertIn(continuation.FIELD, overlaid[-2])
+        self.assertEqual(overlaid[3], messages[4])
+
+    def test_hidden_surface_empty_owner_and_missing_source_do_not_guess_history(self):
+        from companion_v01.memcore_integration.projection.surfaces import split_hidden_turn_surface
+
+        prior = {"role": "user", "content": "prior task"}
+        surface = {"history_messages": [prior], "current_message": None, "active_turn_messages": [],
+                   "messages": [prior], "message_source_ids": [["prior"]]}
+        empty = split_hidden_turn_surface(surface, turn_id="new-hidden", source_ids=set())
+        self.assertEqual(empty["history_messages"], [prior])
+        self.assertEqual(empty["active_turn_messages"], [])
+        self.assertIsNone(empty["current_message"])
+        with self.assertRaisesRegex(ValueError, "hidden_turn_projection_incomplete"):
+            split_hidden_turn_surface(surface, turn_id="new-hidden", source_ids={"missing"})
+
     def test_broken_history_keeps_complete_siblings_text_and_input_unchanged(self):
         messages = [{"role": "tool", "tool_call_id": "missing", "content": "PRIVATE ORPHAN"},
                     {"role": "user", "content": "old request"},
@@ -96,6 +153,8 @@ class ToolHistoryIsolationTests(unittest.TestCase):
                 seen = []
                 def create(**kwargs):
                     seen.append(kwargs)
+                    if kwargs.get("stream"):
+                        return iter(())
                     return SimpleNamespace(status="completed", output_text="ok", output=[], usage=None)
                 client = SimpleNamespace(_akane_protocol=protocol, protocol=protocol,
                     base_url="https://example.invalid/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
@@ -114,7 +173,7 @@ class ToolHistoryIsolationTests(unittest.TestCase):
                 observed = []
                 runtime._observe_completion_request(bundle=bundle, payload=payload,
                     observer=lambda event: observed.append(event), persistent_turn_messages=persistent)
-                runtime._create_completion(bundle=bundle, payload=payload)
+                list(runtime._create_completion(bundle=bundle, payload=payload))
                 self.assertEqual(len(seen), 1)
                 self.assertNotIn("PRIVATE BAD HISTORY", str(seen))
                 self.assertNotIn("persistent_message_indexes", str(seen))
@@ -138,7 +197,7 @@ class ToolHistoryIsolationTests(unittest.TestCase):
 
     def test_memcore_surface_reindexes_sources_without_touching_durable_projection(self):
         from memcore import stable_projection_hash
-        from companion_v01.memcore_integration.context_validation import isolate_context_surface
+        from companion_v01.memcore_integration.projection.surfaces import isolate_context_surface
         history = [{"role": "tool", "tool_call_id": "orphan", "content": "PRIVATE"},
                    {"role": "assistant", "content": "kept", "tool_calls": [call("dangling")]}, *pair()]
         current = {"role": "user", "content": "CURRENT"}

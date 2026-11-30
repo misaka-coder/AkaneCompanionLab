@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import httpx
 import tempfile
 import threading
 import unittest
@@ -8,23 +9,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from services.llm_client import _build_anthropic_payload, build_llm_client, normalize_api_protocol, normalize_base_url
-from companion_v01.llm_runtime import ChatJSONStreamResult, LLMRuntime, ModelBundle
-from companion_v01.native_tool_schema import NATIVE_TOOL_CAPABILITY_ID_FIELD
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.tool_invocation import (
-    NATIVE_ANTHROPIC,
-    NATIVE_OPENAI,
-    NATIVE_REASONING_CONTENT_FIELD,
-    NATIVE_TOOL_CALL_FIELD,
-    NATIVE_TOOL_CALLS_FIELD,
-    TOOL_INVOCATION_ID_FIELD,
-    TOOL_MODEL_NAME_FIELD,
-    TOOL_MODEL_ARGUMENTS_FIELD,
-    TOOL_PARSE_ERROR_FIELD,
-    TOOL_RAW_ARGUMENTS_FIELD,
-    TOOL_SOURCE_FIELD,
+from services.llm_client import (
+    _build_anthropic_payload,
+    build_llm_client,
+    normalize_api_protocol,
+    normalize_base_url,
+    opencode_go_session_headers,
 )
+from companion_v01.model_runtime.contracts import ChatJSONStreamResult, ModelBundle, _CompletionPayload
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.tools.protocol.schema import NATIVE_TOOL_CAPABILITY_ID_FIELD
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.tools.protocol.invocation import NATIVE_ANTHROPIC, NATIVE_OPENAI, NATIVE_REASONING_CONTENT_FIELD, NATIVE_TOOL_CALL_FIELD, NATIVE_TOOL_CALLS_FIELD, TOOL_INVOCATION_ID_FIELD, TOOL_MODEL_NAME_FIELD, TOOL_MODEL_ARGUMENTS_FIELD, TOOL_PARSE_ERROR_FIELD, TOOL_RAW_ARGUMENTS_FIELD, TOOL_SOURCE_FIELD
 
 
 class LLMClientConfigTests(unittest.TestCase):
@@ -109,6 +105,34 @@ class LLMClientConfigTests(unittest.TestCase):
             {"User-Agent": "Mozilla/5.0 AkaneCompanionLab/1.0"},
         )
 
+    def test_opencode_go_session_header_is_stable_and_scoped_to_go_gateway(self) -> None:
+        base_url = "https://opencode.ai/inference/go/openai/v1"
+        headers = opencode_go_session_headers(base_url, "profile\0conversation")
+
+        self.assertTrue(headers["x-opencode-session"].startswith("ses_"))
+        self.assertEqual(headers, opencode_go_session_headers(base_url, "profile\0conversation"))
+        self.assertNotEqual(headers, opencode_go_session_headers(base_url, "profile\0another-conversation"))
+        self.assertEqual(opencode_go_session_headers("https://api.deepseek.com/v1", "session"), {})
+
+    def test_opencode_go_completion_sends_session_as_request_header(self) -> None:
+        calls = []
+        client = SimpleNamespace(
+            _akane_protocol="openai",
+            base_url="https://opencode.ai/inference/go/openai/v1",
+            chat=SimpleNamespace(completions=SimpleNamespace(
+                create=lambda **kwargs: calls.append(kwargs) or {"ok": True}
+            )),
+        )
+        runtime = LLMRuntime.__new__(LLMRuntime)
+        payload = _CompletionPayload({"model": "glm-5.3-flash", "messages": []})
+        payload.provider_session_id = "profile\0conversation"
+
+        self.assertEqual(runtime._create_completion(bundle=ModelBundle(client, "glm-5.3-flash"), payload=payload), {"ok": True})
+        self.assertEqual(
+            calls[0]["extra_headers"],
+            opencode_go_session_headers(client.base_url, "profile\0conversation"),
+        )
+
     def test_other_openai_compatible_clients_do_not_get_opencode_headers(self) -> None:
         with patch("services.llm_client.OpenAI") as openai:
             build_llm_client(
@@ -120,6 +144,35 @@ class LLMClientConfigTests(unittest.TestCase):
             )
 
         self.assertIsNone(openai.call_args.kwargs["default_headers"])
+
+    def test_build_llm_client_splits_connect_and_read_timeouts(self) -> None:
+        with patch("services.llm_client.OpenAI") as openai:
+            build_llm_client(
+                api_key="test-key",
+                base_url="https://api.deepseek.com/v1",
+                protocol="openai",
+                timeout=600.0,
+                max_retries=0,
+            )
+            long_timeout = openai.call_args.kwargs["timeout"]
+            self.assertIsInstance(long_timeout, httpx.Timeout)
+            self.assertEqual(long_timeout.read, 600.0)
+            self.assertEqual(long_timeout.write, 600.0)
+            self.assertEqual(long_timeout.connect, 30.0)
+            self.assertEqual(long_timeout.pool, 30.0)
+
+            build_llm_client(
+                api_key="test-key",
+                base_url="https://api.deepseek.com/v1",
+                protocol="openai",
+                timeout=12.0,
+                max_retries=0,
+            )
+            short_timeout = openai.call_args.kwargs["timeout"]
+            self.assertIsInstance(short_timeout, httpx.Timeout)
+            self.assertEqual(short_timeout.read, 12.0)
+            self.assertEqual(short_timeout.connect, 12.0)
+            self.assertEqual(short_timeout.pool, 12.0)
 
     def test_responses_protocol_normalizes_base_url(self) -> None:
         self.assertEqual(
@@ -268,7 +321,7 @@ class LLMClientConfigTests(unittest.TestCase):
         self.assertEqual(adapted.choices[0].message.tool_calls[0]["id"], "call_2")
         self.assertEqual(adapted.choices[0].message.tool_calls[0]["function"]["name"], "web_search")
 
-        from companion_v01.llm_runtime import _ResponsesStreamAdapter
+        from companion_v01.model_runtime.providers.responses import _ResponsesStreamAdapter
 
         usage = SimpleNamespace(input_tokens=100, input_tokens_details=SimpleNamespace(cached_tokens=64))
         events = [
@@ -524,6 +577,142 @@ class LLMClientConfigTests(unittest.TestCase):
         self.assertEqual(persistent[1]["tool_calls"][0]["id"], "call-1")
         self.assertEqual(persistent[2]["tool_call_id"], "call-1")
 
+    def test_plain_chat_merges_adjacent_plain_text_user_ephemerals_and_keeps_responses_tail_to_one(self) -> None:
+        from tests import test_memcore_chat_prefix as prefix_fixture
+
+        runtime = prefix_fixture.runtime()
+        responses_bundle = SimpleNamespace(
+            client=SimpleNamespace(_akane_protocol="responses", base_url="https://api.example.test/v1"),
+            model="gpt-6.1-sol",
+        )
+        turn1_ephemeral = [
+            {"role": "user", "content": "【本轮宿主状态（非用户新发言）】\nworking_directory: F:\\repo"},
+            {"role": "user", "content": "【当前目标快照（非用户发言）】\nstatus: active", "_placement": "post_user", "_post_user_index": 0},
+            {"role": "user", "content": "retry hint", "_placement": "tail"},
+        ]
+        turn1_payload = runtime._build_completion_kwargs(
+            bundle=responses_bundle,
+            system_prompt="system",
+            history_turns=[{"role": "assistant", "content": "prior"}],
+            user_prompt="hello",
+            ephemeral_turns=turn1_ephemeral,
+            temperature=0.1,
+            validate_budget=False,
+            observe_request=False,
+        )
+        self.assertEqual(
+            [m["role"] for m in turn1_payload["messages"]],
+            ["system", "assistant", "user", "user"],
+        )
+        self.assertEqual(turn1_payload["messages"][2], {"role": "user", "content": "hello"})
+        self.assertEqual(
+            turn1_payload["messages"][3]["content"],
+            "【本轮宿主状态（非用户新发言）】\nworking_directory: F:\\repo\n\n"
+            "【当前目标快照（非用户发言）】\nstatus: active\n\n"
+            "retry hint",
+        )
+        for candidate in (turn1_payload, dict(turn1_payload)):
+            persistent = runtime._persistent_turn_messages_from_payload(
+                payload=candidate,
+                bundle=responses_bundle,
+                history_turns=[{"role": "assistant", "content": "prior"}],
+                ephemeral_turns=turn1_ephemeral,
+                post_user_turns=[],
+            )
+            self.assertEqual(persistent, [{"role": "user", "content": "hello"}])
+
+        turn1_responses = runtime._responses_payload_from_chat(turn1_payload)
+        turn2_ephemeral = [
+            {"role": "user", "content": "【本轮宿主状态（非用户新发言）】\nworking_directory: F:\\repo"},
+            {"role": "user", "content": "【当前目标快照（非用户发言）】\nstatus: active", "_placement": "post_user", "_post_user_index": 0},
+        ]
+        turn2_payload = runtime._build_completion_kwargs(
+            bundle=responses_bundle,
+            system_prompt="system",
+            history_turns=[
+                {"role": "assistant", "content": "prior"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi there"},
+            ],
+            user_prompt="next question",
+            ephemeral_turns=turn2_ephemeral,
+            temperature=0.1,
+            validate_budget=False,
+            observe_request=False,
+        )
+        turn2_responses = runtime._responses_payload_from_chat(turn2_payload)
+        self.assertEqual(turn1_responses["input"][:-1], turn2_responses["input"][: len(turn1_responses["input"]) - 1])
+
+    def test_ephemeral_merge_respects_slot_boundaries_and_non_plain_text_blocks(self) -> None:
+        from services import provider_continuation as continuation
+        from tests import test_memcore_chat_prefix as prefix_fixture
+
+        runtime = prefix_fixture.runtime()
+        bundle = SimpleNamespace(
+            client=SimpleNamespace(_akane_protocol="openai", base_url="https://api.example.test/v1"),
+            model="gpt-test",
+        )
+        post_turns = [
+            {"role": "assistant", "content": "tool request"},
+            {"role": "user", "content": "tool result"},
+        ]
+        ephemeral = [
+            {"role": "assistant", "content": "slot0-assistant"},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}]},
+            {
+                "role": "user",
+                "content": "slot0-carried",
+                continuation.FIELD: {
+                    "route": continuation.route(bundle),
+                    "calls": [],
+                    "data": {"openai": {"extra": "kept"}},
+                },
+            },
+            {"role": "user", "content": "slot0-a"},
+            {"role": "user", "content": "slot0-b", "_placement": "post_user", "_post_user_index": 0},
+            {"role": "user", "content": "slot1-mid", "_placement": "post_user", "_post_user_index": 1},
+            {"role": "user", "content": "tail-a", "_placement": "post_user", "_post_user_index": 2},
+            {"role": "user", "content": "tail-b", "_placement": "tail"},
+        ]
+        payload = runtime._build_completion_kwargs(
+            bundle=bundle,
+            system_prompt="system",
+            history_turns=[],
+            user_prompt="current",
+            ephemeral_turns=ephemeral,
+            post_user_turns=post_turns,
+            temperature=0.1,
+            validate_budget=False,
+            observe_request=False,
+        )
+        self.assertEqual(
+            [
+                (m["role"], m["content"] if isinstance(m["content"], str) else "blocks")
+                for m in payload["messages"]
+            ],
+            [
+                ("system", "system"),
+                ("user", "current"),
+                ("assistant", "slot0-assistant"),
+                ("user", "blocks"),
+                ("user", "slot0-carried"),
+                ("user", "slot0-a\n\nslot0-b"),
+                ("assistant", "tool request"),
+                ("user", "slot1-mid"),
+                ("user", "tool result"),
+                ("user", "tail-a\n\ntail-b"),
+            ],
+        )
+        for candidate in (payload, dict(payload)):
+            persistent = runtime._persistent_turn_messages_from_payload(
+                payload=candidate,
+                bundle=bundle,
+                history_turns=[],
+                ephemeral_turns=ephemeral,
+                post_user_turns=post_turns,
+            )
+            self.assertEqual(persistent, [{"role": "user", "content": "current"}, *post_turns])
+
     def test_request_observer_rejection_stops_nonstream_before_provider_transport(self) -> None:
         runtime = LLMRuntime.__new__(LLMRuntime)
         provider_calls: list[dict[str, object]] = []
@@ -632,7 +821,6 @@ class LLMClientConfigTests(unittest.TestCase):
             user_prompt="current",
             fallback={"speech": "persona fallback"},
             temperature=0.0,
-            early_tool_call_validator=None,
             prompt_cache_key="",
             request_observer=lambda _request: {
                 "ok": False,
@@ -659,7 +847,7 @@ class LLMClientConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "responses_failed type=server_error code=upstream_failed"):
             runtime._adapt_responses_result(failed)
 
-        from companion_v01.llm_runtime import _ResponsesStreamAdapter
+        from companion_v01.model_runtime.providers.responses import _ResponsesStreamAdapter
 
         events = [
             SimpleNamespace(
@@ -712,22 +900,31 @@ class LLMClientConfigTests(unittest.TestCase):
         self.assertEqual(runtime._metrics["final_cache_hit_calls"], 1)
 
     def test_chat_bundle_uses_chat_config_instead_of_aux_config(self) -> None:
+        from companion_v01.model_runtime.cooldown import RouteCooldownCoordinator, registration_for
+
         calls: list[dict[str, object]] = []
 
         def fake_build_llm_client(**kwargs):
             calls.append(dict(kwargs))
             return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace()))
 
-        runtime = LLMRuntime.__new__(LLMRuntime)
-        with patch("companion_v01.llm_runtime.build_llm_client", side_effect=fake_build_llm_client):
-            with patch("config.CHAT_API_KEY", "chat-key"), patch("config.CHAT_BASE_URL", "http://chat.example/v1"):
-                with patch("config.CHAT_API_PROTOCOL", "openai"), patch("config.CHAT_MODEL_NAME", "chat-model"):
-                    bundle = runtime._build_chat_bundle()
+        coordinator = RouteCooldownCoordinator()
+        settings = BotSettingsView(aux_api_key="aux-fixture", aux_base_url="http://aux.example/v1",
+            aux_api_protocol="openai", aux_model_name="aux-model", chat_api_key="chat-key",
+            chat_base_url="http://chat.example/v1", chat_api_protocol="openai", chat_model_name="chat-model")
+        with patch("companion_v01.model_runtime.runtime.build_llm_client", side_effect=fake_build_llm_client):
+            runtime = LLMRuntime(settings=settings, config_module=SimpleNamespace(),
+                route_coordinator=coordinator)
+        self.addCleanup(coordinator.retire, runtime._route_scope)
+        bundle = runtime.chat
 
         self.assertEqual(bundle.model, "chat-model")
-        self.assertEqual(calls[0]["api_key"], "chat-key")
-        self.assertEqual(calls[0]["base_url"], "http://chat.example/v1")
-        self.assertEqual(calls[0]["protocol"], "openai")
+        self.assertEqual(calls[0]["base_url"], "http://aux.example/v1")
+        self.assertEqual(calls[1]["api_key"], "chat-key")
+        self.assertEqual(calls[1]["base_url"], "http://chat.example/v1")
+        self.assertEqual(calls[1]["protocol"], "openai")
+        self.assertIs(registration_for(bundle).coordinator, coordinator)
+        self.assertIs(registration_for(bundle).scope, runtime._route_scope)
 
     def test_chat_model_override_reuses_current_chat_client(self) -> None:
         runtime = LLMRuntime.__new__(LLMRuntime)
@@ -769,7 +966,7 @@ class LLMClientConfigTests(unittest.TestCase):
         runtime._last_error_lock = threading.RLock()
         runtime._last_error = {}
 
-        with patch("companion_v01.llm_runtime.logger.warning") as warning:
+        with patch("companion_v01.model_runtime.diagnostics.metrics.logger.warning") as warning:
             runtime._capture_runtime_error(
                 RuntimeError("Authorization: Bearer sk-testsecret123456"),
                 phase="stream_chat_json",
@@ -2054,7 +2251,6 @@ class LLMClientConfigTests(unittest.TestCase):
             user_prompt="user",
             fallback={"speech": "", "tool_call": None},
             temperature=0.0,
-            early_tool_call_validator=None,
             prompt_cache_key="test:native_tool_stream",
             native_tools=[{"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}}],
             native_tool_choice="auto",
@@ -2723,7 +2919,7 @@ class LLMClientConfigTests(unittest.TestCase):
         def fake_create(**kwargs):
             calls.append(dict(kwargs))
             if "tools" in kwargs:
-                raise RuntimeError("This model does not support tools")
+                raise httpx.HTTPStatusError("This model does not support tools", request=httpx.Request("POST", "https://example.test"), response=httpx.Response(400, request=httpx.Request("POST", "https://example.test")))
             return {"ok": True}
 
         bundle = SimpleNamespace(
@@ -2860,7 +3056,6 @@ class ResponseTruncationDetectionTests(unittest.TestCase):
             user_prompt="user",
             fallback={"speech": "host fallback"},
             temperature=0.0,
-            early_tool_call_validator=None,
             prompt_cache_key="",
         )
         while True:
@@ -2897,7 +3092,7 @@ class ProviderFinishReasonDiagnosticsTests(unittest.TestCase):
         )
         if not stream:
             return runtime._call_json_result(**kwargs)
-        iterator = runtime._stream_chat_json(**kwargs, early_tool_call_validator=None)
+        iterator = runtime._stream_chat_json(**kwargs)
         while True:
             try:
                 next(iterator)

@@ -13,18 +13,17 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import config  # noqa: E402
-from companion_v01.capability_registry import CapabilitySelection  # noqa: E402
+from companion_v01.tools.exposure.models import CapabilitySelection  # noqa: E402
 from companion_v01.engine import AkaneMemoryEngine  # noqa: E402
-from companion_v01.tool_runtime import (  # noqa: E402
+from companion_v01.tools.handlers.memory import (
     BrowseMemoryToolHandler,
-    InspectMediaInfoToolHandler,
     OpenMemoryToolHandler,
     ReadMemoryTimelineToolHandler,
     RetrieveMemoryToolHandler,
-    ToolExecutionContext,
-    ToolExecutionResult,
-    WebSearchToolHandler,
 )
+from companion_v01.tools.handlers.generated_media import InspectMediaInfoToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext, ToolExecutionResult
+from companion_v01.tools.handlers.web_browser import WebSearchToolHandler
 
 
 DEFAULT_MESSAGE = "查一下今天上海天气。"

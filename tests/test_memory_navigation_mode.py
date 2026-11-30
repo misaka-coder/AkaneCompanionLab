@@ -9,12 +9,12 @@ import unittest
 from unittest.mock import patch
 
 import config
-from companion_v01.capability_registry_runtime.modules import build_default_modules
-from companion_v01.engine_services.service_factories import ServiceFactoryMixin
+from companion_v01.tools.exposure.modules import build_default_modules
+from companion_v01.engine import AkaneMemoryEngine
 from companion_v01.memcore_integration.contracts import normalize_retrieval_mode
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.tool_handlers.catalog import build_builtin_tool_handlers
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.tools.assembly import build_builtin_tool_handlers
 from tests import test_memcore_keyword_catalog as keyword_catalog
 from tests import test_memcore_sources_batch as sources_batch
 from tests import test_tool_exposure_memcore as exposure
@@ -66,27 +66,27 @@ class NavigationModeTests(unittest.TestCase):
 
     def test_factory_never_constructs_any_embedding_provider_in_navigation(self):
         for provider_name in ("auto", "huggingface", "remote", "jina", "hashed"):
-            engine = ServiceFactoryMixin()
+            engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
             with (
                 patch.object(config, "MEMCORE_RETRIEVAL_MODE", "navigation"),
                 patch.object(config, "EMBEDDING_PROVIDER", provider_name),
                 patch(
-                    "companion_v01.engine_services.service_factories.HuggingFaceEmbeddingProvider",
+                    "companion_v01.embeddings.assembly.HuggingFaceEmbeddingProvider",
                     side_effect=AssertionError,
                 ),
                 patch(
-                    "companion_v01.engine_services.service_factories.RemoteEmbeddingProvider",
+                    "companion_v01.embeddings.assembly.RemoteEmbeddingProvider",
                     side_effect=AssertionError,
                 ),
                 patch(
-                    "companion_v01.engine_services.service_factories.JinaEmbeddingProvider", side_effect=AssertionError
+                    "companion_v01.embeddings.assembly.JinaEmbeddingProvider", side_effect=AssertionError
                 ),
                 patch(
-                    "companion_v01.engine_services.service_factories.HashedEmbeddingProvider",
+                    "companion_v01.embeddings.assembly.HashedEmbeddingProvider",
                     side_effect=AssertionError,
                 ),
                 patch(
-                    "companion_v01.engine_services.service_factories.CachedEmbeddingProvider",
+                    "companion_v01.embeddings.assembly.CachedEmbeddingProvider",
                     side_effect=AssertionError,
                 ),
             ):
@@ -143,6 +143,8 @@ class NavigationModeTests(unittest.TestCase):
         self.assertEqual(shadow["reason"], "retrieval_disabled")
 
     def test_host_llm_compaction_continues_to_semantic_memory_without_embedding(self):
+        from memcore import ChatContextSnapshot
+
         class SummaryLLM:
             def call_aux_json(self, *, prompt_cache_key, **kwargs):
                 if prompt_cache_key == "memcore:summary":
@@ -164,9 +166,9 @@ class NavigationModeTests(unittest.TestCase):
                 }
 
         with (
-            patch.object(config, "MEMCORE_RAW_TOKEN_TRIGGER", 1000),
             patch.object(config, "EPISODIC_COMPACT_TRIGGER_COUNT", 3),
             patch.object(config, "EPISODIC_COMPACT_BATCH_SIZE", 2),
+            patch.object(config, "MEMCORE_COMPACTION_REQUEST_MODE", "independent"),
         ):
             manager = navigation_manager(
                 backend="memcore",
@@ -178,7 +180,7 @@ class NavigationModeTests(unittest.TestCase):
             )
         self.addCleanup(manager.close)
         original = "原话定位记号:我喜欢冰可乐。" * 300
-        for number in range(5):
+        for number in range(7):
             timestamp = 1775782800 + number * 60
             opened = manager.begin_input_turn(
                 {"source_id": f"u-{number}", "content": original, "timestamp": timestamp}, **self.scope
@@ -192,8 +194,21 @@ class NavigationModeTests(unittest.TestCase):
                 **self.scope,
             )
             self.assertTrue(completed["ok"], completed)
-            compacted = manager.compact_due_sync(**self.scope)
+            system = manager._get_system(**self.scope)
+            # This test exercises maintenance/retrieval without an online chat
+            # adapter. Bind a completed mock provider response to each exact
+            # canonical surface; the real SDK callback has its own integration.
+            surface = system.build_context_surface(provider_profile="openai_chat")
+            snapshot = ChatContextSnapshot(
+                "openai_chat", surface.messages, surface.message_source_ids, transport=None,
+                projection_generations=(surface.compaction_generation, surface.projection_generation),
+            )
+            system.capture_chat_context(snapshot)
+            self.assertTrue(system.report_chat_input_usage(snapshot, 180_000))
+            compacted = manager.compact_due_sync(provider_profile="openai_chat", **self.scope)
             self.assertTrue(compacted["ok"], compacted)
+        self.assertEqual(compacted["stats"]["compaction_stage"], "history", compacted)
+        self.assertEqual(compacted["stats"]["status"], "compacted", compacted)
         self.assertEqual(compacted["stats"]["index_status"], "disabled")
         system = manager._get_system(**self.scope)
         semantic = system.browse_memory(keywords=["可乐"], node_types=["semantic"])
@@ -201,7 +216,7 @@ class NavigationModeTests(unittest.TestCase):
         self.assertIn(original, system.read_timeline(date_from="2026-04-10")["text"])
 
     def test_engine_manager_uses_the_constructed_mode_after_config_changes(self):
-        engine = ServiceFactoryMixin()
+        engine = AkaneMemoryEngine.__new__(AkaneMemoryEngine)
         engine.base_dir = self.path.parent
         engine.memcore_storage_path = self.path
         engine.llm = object()
@@ -236,15 +251,14 @@ class NavigationModeTests(unittest.TestCase):
             generated_file_service=None,
             retrieve_fn=lambda **_: None,
         )
-        with patch("companion_v01.tool_handlers.catalog.RetrieveMemoryToolHandler", side_effect=AssertionError):
+        with patch('companion_v01.tools.assembly.RetrieveMemoryToolHandler', side_effect=AssertionError):
             handlers = build_builtin_tool_handlers(memory_retrieval_enabled=False, **kwargs)
         names = ("browse_memory", "open_memory", "read_memory_timeline", "list_memory_conversations")
         memory = {name: handlers[name] for name in names}
         self.assertNotIn("retrieve_memory", handlers)
-        native = build_openai_native_tool_specs(memory)
-        legacy = "\n".join(handler.build_prompt_instruction() for handler in memory.values())
-        self.assertNotIn("retrieve_memory", json.dumps(native) + legacy)
-        self.assertNotIn("retrieve_for_turn", json.dumps(native) + legacy)
+        native = json.dumps(build_openai_native_tool_specs(memory))
+        self.assertNotIn("retrieve_memory", native)
+        self.assertNotIn("retrieve_for_turn", native)
         hints = "\n".join(module.light_hint for module in build_default_modules())
         self.assertNotIn("retrieve_memory", hints)
         self.assertIn("retrieve_memory", build_builtin_tool_handlers(memory_retrieval_enabled=True, **kwargs))

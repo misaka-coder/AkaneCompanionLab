@@ -20,16 +20,16 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from companion_v01.attachment_inbox import AttachmentInboxService
-from companion_v01.attachment_ingest import AttachmentIngestService
+from companion_v01.materials.inbox.service import AttachmentInboxService
+from companion_v01.channels.qq.inbound.attachment_ingest import QQAttachmentIngestService
 from companion_v01.channels.qq.onebot.model_actions import model_onebot_capabilities
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.delivery.tool_port import QQToolDeliveryPort
 from companion_v01.routes.qq import build_qq_router
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.qq_onebot import OneBotActionToolHandler
-from companion_v01.vision_service import VisionObservationService
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.qq_onebot import OneBotActionToolHandler
+from companion_v01.vision.service import VisionObservationService
 from tests.test_attachment_ingest import FakeVisionService
 
 
@@ -74,7 +74,7 @@ class RichMaterialTests(unittest.TestCase):
         self.store = MemoryStore(self.root / "db")
         self.inbox = AttachmentInboxService(store=self.store, base_dir=self.root / "attachments")
         self.vision = FakeVisionService(self.store)
-        self.ingest = AttachmentIngestService(
+        self.ingest = QQAttachmentIngestService(
             base_dir=self.root / "attachments",
             store=self.store,
             attachment_service=self.inbox,
@@ -207,7 +207,7 @@ class RichMaterialTests(unittest.TestCase):
         self.assertEqual(latest["error_message"], "image_content_invalid")
         self.assertEqual(self.vision.scheduled, [])
         self.file_bytes = image_bytes()
-        with patch("companion_v01.image_materials.MAX_FILE_IMAGE_PIXELS", 1):
+        with patch("companion_v01.materials.references.images.MAX_FILE_IMAGE_PIXELS", 1):
             _, latest = self._ingest_file()
         self.assertEqual(latest["error_message"], "image_pixel_limit")
 
@@ -419,7 +419,7 @@ class RichMaterialTests(unittest.TestCase):
             payload = json.loads(result.followup_context)
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["data"]["message"][0]["data"]["data"], self.raw_segments[0]["data"]["data"])
-            from companion_v01.tool_continuation import can_finish_tool_batch
+            from companion_v01.tools.results.continuation import can_finish_tool_batch
             self.assertFalse(can_finish_tool_batch([result]))
         self.assertIn(
             "JSON/XML",

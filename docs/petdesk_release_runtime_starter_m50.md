@@ -1,5 +1,7 @@
 # Petdesk Release Runtime Starter M50
 
+历史阶段记录（2026-07-08，M50）；2026-11-08第107组全文核验，测试直接读取本路径，原正文完整留存。M50只是opt-in Release启动实施，不等fresh release已验；starter只验证EXE存在，不验证与当前源码同步、不自动构建。M51的旧EXE拒验、链接器失败后修及真实窗口/音频确认见[后续验收](archive/petdesk_startup_release_20260708/petdesk_release_runtime_acceptance_m51.md)，旧缓存和邻库路径仅为当时定位。当前启动/构建owner与DryRun边界见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)及[同组历史](archive/README.md#petdesk-启动门禁与release-阶段记录)，不替代Next主线。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

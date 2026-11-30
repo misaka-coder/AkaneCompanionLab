@@ -57,7 +57,8 @@ export function createMusicPlaybackController({
     try {
       els.musicPlayer.src = platformPort.convertFileSrc(musicTrack.cachedPath);
       els.musicPlayer.currentTime = 0;
-      els.musicPlayer.volume = state.voiceVolume;
+      const musicVol = Number(state.musicVolume);
+      els.musicPlayer.volume = clamp(Number.isFinite(musicVol) ? musicVol : 0.85, 0, 1);
       await els.musicPlayer.play();
       if (!isCurrent()) return false;
       musicPlaying = true;
@@ -80,24 +81,56 @@ export function createMusicPlaybackController({
     }
   }
 
+  function isWrappingPlayMode() {
+    return state.musicPlayMode === "列表循环" || state.musicPlayMode === "单曲循环" || state.musicPlayMode === "随机播放";
+  }
+
+  function resolveNextQueueIndex({ auto = false } = {}) {
+    if (musicQueue.length <= 0 || musicQueueIndex < 0) return -1;
+    if (state.musicPlayMode === "随机播放" && musicQueue.length > 1) {
+      return (musicQueueIndex + 1 + Math.floor(Math.random() * (musicQueue.length - 1))) % musicQueue.length;
+    }
+    if (musicQueueIndex + 1 < musicQueue.length) return musicQueueIndex + 1;
+    if (!auto && isWrappingPlayMode() && musicQueue.length > 1) return 0;
+    if (auto && state.musicPlayMode === "列表循环" && musicQueue.length > 1) return 0;
+    return -1;
+  }
+
+  function resolvePreviousQueueIndex() {
+    if (musicQueue.length <= 0 || musicQueueIndex < 0) return -1;
+    if (state.musicPlayMode === "随机播放" && musicQueue.length > 1) {
+      return (musicQueueIndex + 1 + Math.floor(Math.random() * (musicQueue.length - 1))) % musicQueue.length;
+    }
+    if (musicQueueIndex > 0) return musicQueueIndex - 1;
+    if (isWrappingPlayMode() && musicQueue.length > 1) return musicQueue.length - 1;
+    return -1;
+  }
+
   async function playNextMusicTrack({ auto = false } = {}) {
-    if (!hasNextMusicTrack()) {
+    const targetIndex = resolveNextQueueIndex({ auto });
+    if (targetIndex < 0 || !musicQueue[targetIndex]) {
       if (!auto) bubblePort.showBubbleText("后面没有下一首啦。", { transient: true, durationMs: 1800, kind: "music" });
       return false;
     }
-    const next = musicQueue[musicQueueIndex + 1];
-    return playMusicQueueIndex(musicQueueIndex + 1, {
-      message: auto ? `下一首，《${next.displayName}》。` : `切到下一首：《${next.displayName}》。`
+    const next = musicQueue[targetIndex];
+    const modePrefix = state.musicPlayMode === "随机播放"
+      ? "随机播放："
+      : auto
+        ? "下一首，"
+        : "切到下一首：";
+    return playMusicQueueIndex(targetIndex, {
+      message: `${modePrefix}《${next.displayName}》。`
     });
   }
 
   async function playPreviousMusicTrack() {
-    if (!hasPreviousMusicTrack()) {
+    const targetIndex = resolvePreviousQueueIndex();
+    if (targetIndex < 0 || !musicQueue[targetIndex]) {
       bubblePort.showBubbleText("前面没有上一首啦。", { transient: true, durationMs: 1800, kind: "music" });
       return false;
     }
-    const previous = musicQueue[musicQueueIndex - 1];
-    return playMusicQueueIndex(musicQueueIndex - 1, {
+    const previous = musicQueue[targetIndex];
+    return playMusicQueueIndex(targetIndex, {
       message: `切回上一首：《${previous.displayName}》。`
     });
   }
@@ -159,7 +192,7 @@ export function createMusicPlaybackController({
     } else if (state.musicPlayMode === "随机播放" && musicQueue.length > 1) {
       nextIndex = (musicQueueIndex + 1 + Math.floor(Math.random() * (musicQueue.length - 1))) % musicQueue.length;
       message = `随机播放：《${musicQueue[nextIndex].displayName}》。`;
-    } else if (hasNextMusicTrack()) {
+    } else if (musicQueueIndex + 1 < musicQueue.length) {
       nextIndex = musicQueueIndex + 1;
       message = `下一首，《${musicQueue[nextIndex].displayName}》。`;
     } else if (state.musicPlayMode === "列表循环" && musicQueue.length > 1) {
@@ -264,7 +297,11 @@ export function createMusicPlaybackController({
       statusPort.setRuntimeStatus(`已跳转音乐进度：${getMusicDisplayName()}`, {
         mode: musicPlaying ? "music" : musicPaused ? "music-paused" : "idle"
       });
-      settingsPort.scheduleMusicSnapshot(80);
+      if (typeof settingsPort.scheduleMusicProgress === "function") {
+        settingsPort.scheduleMusicProgress(40);
+      } else {
+        settingsPort.scheduleMusicSnapshot(80);
+      }
     } catch {
       statusPort.setRuntimeStatus("音乐进度跳转失败", { mode: "error" });
     }
@@ -325,18 +362,26 @@ export function createMusicPlaybackController({
   }
 
   function hasPreviousMusicTrack() {
+    if (isWrappingPlayMode() && musicQueue.length > 1 && musicQueueIndex >= 0) return true;
     return hasPreviousMusicTrackHelper(musicQueue, musicQueueIndex);
   }
 
   function hasNextMusicTrack() {
+    if (isWrappingPlayMode() && musicQueue.length > 1 && musicQueueIndex >= 0) return true;
     return hasNextMusicTrackHelper(musicQueue, musicQueueIndex);
   }
 
   function getPreviousMusicTrack() {
+    if (musicQueueIndex === 0 && isWrappingPlayMode() && musicQueue.length > 1) {
+      return musicQueue[musicQueue.length - 1] || null;
+    }
     return getPreviousMusicTrackHelper(musicQueue, musicQueueIndex);
   }
 
   function getNextMusicTrack() {
+    if (musicQueueIndex === musicQueue.length - 1 && isWrappingPlayMode() && musicQueue.length > 1) {
+      return musicQueue[0] || null;
+    }
     return getNextMusicTrackHelper(musicQueue, musicQueueIndex);
   }
 

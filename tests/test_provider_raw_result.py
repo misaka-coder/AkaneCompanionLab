@@ -1,10 +1,11 @@
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import unittest
 from types import SimpleNamespace
 
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.llm_runtime import ChatJSONResult
+from companion_v01.model_runtime.contracts import ChatJSONResult, ChatJSONStreamResult
 
 
 class ProviderRawResultTests(unittest.TestCase):
@@ -28,7 +29,7 @@ class ProviderRawResultTests(unittest.TestCase):
                 metadata_present=True,
             )
         )
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "system",
             "user_prompt": "user",
             "fallback": {"speech": "fallback"},
@@ -42,18 +43,18 @@ class ProviderRawResultTests(unittest.TestCase):
             "post_user_turns": [],
             "prompt_audit_sections": [],
         }
-        engine._normalize_final_output = lambda **kwargs: dict(kwargs["result"])
+        engine._normalize_model_output = lambda **kwargs: dict(kwargs["result"])
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
 
-        output = engine._build_final_response(
-            session_id="s",
-            profile_user_id="u",
-            user_message="hello",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=0,
+        output = engine._generate_model_response(
+            inputs=ContextRequest(
+                session_id="s",
+                profile_user_id="u",
+                user_message="hello",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=0,
+            ),
         )
 
         self.assertEqual(output.pop("_provider_output_raw"), raw_text)
@@ -69,9 +70,10 @@ class ProviderRawResultTests(unittest.TestCase):
         def stream_chat_json(**_kwargs):
             if False:
                 yield {}
-            return SimpleNamespace(
+            return ChatJSONStreamResult(
                 parsed={"speech": "流式原文", "memory_metadata": {}},
                 raw_text=raw_text,
+                elapsed_ms=0.0,
                 error="",
                 latest_emotion="",
                 latest_speech="",
@@ -81,7 +83,7 @@ class ProviderRawResultTests(unittest.TestCase):
             )
 
         engine.llm = SimpleNamespace(stream_chat_json=stream_chat_json)
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "system",
             "user_prompt": "user",
             "fallback": {"speech": "fallback"},
@@ -96,19 +98,19 @@ class ProviderRawResultTests(unittest.TestCase):
             "prompt_audit_sections": [],
         }
         engine._resolve_turn_speaker_identity = lambda *_args, **_kwargs: {"assistant_name": "Akane"}
-        engine._normalize_final_output = lambda **kwargs: dict(kwargs["result"])
+        engine._normalize_model_output = lambda **kwargs: dict(kwargs["result"])
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
 
         events, output = self._exhaust(
-            engine._stream_final_response(
-                session_id="s",
-                profile_user_id="u",
-                user_message="hello",
-                recent_raw=[],
-                recent_episodic_summaries=[],
-                recent_semantic_summaries=[],
-                confirmed_snippets=[],
-                now_ts=0,
+            engine._stream_model_response(
+                inputs=ContextRequest(
+                    session_id="s",
+                    profile_user_id="u",
+                    user_message="hello",
+                    recent_raw=[],
+                    confirmed_snippets=[],
+                    now_ts=0,
+                ),
             )
         )
 
@@ -129,7 +131,7 @@ class ProviderRawResultTests(unittest.TestCase):
                 metadata_present=False,
             )
         )
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "system",
             "user_prompt": "user",
             "fallback": {"speech": "fallback"},
@@ -143,21 +145,21 @@ class ProviderRawResultTests(unittest.TestCase):
             "post_user_turns": [],
             "prompt_audit_sections": [],
         }
-        engine._normalize_final_output = lambda **kwargs: {
+        engine._normalize_model_output = lambda **kwargs: {
             **dict(kwargs["result"]),
             "memory_metadata": {},
         }
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
 
-        output = engine._build_final_response(
-            session_id="s",
-            profile_user_id="u",
-            user_message="hello",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=0,
+        output = engine._generate_model_response(
+            inputs=ContextRequest(
+                session_id="s",
+                profile_user_id="u",
+                user_message="hello",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=0,
+            ),
         )
 
         self.assertEqual(output["speech"], "不影响回复")
@@ -219,7 +221,7 @@ class ProviderRawResultTests(unittest.TestCase):
                 raw_text=broken_raw,
             )
         )
-        engine._prepare_final_response_context = lambda **_kwargs: {
+        engine._prepare_generation_context = lambda **_kwargs: {
             "system_prompt": "system",
             "user_prompt": "user",
             "fallback": {"speech": "fallback"},
@@ -233,19 +235,19 @@ class ProviderRawResultTests(unittest.TestCase):
             "post_user_turns": [],
             "prompt_audit_sections": [],
         }
-        engine._normalize_final_output = lambda **kwargs: dict(kwargs["result"])
+        engine._normalize_model_output = lambda **kwargs: dict(kwargs["result"])
         engine._attach_tool_execution_receipts = lambda *_args, **_kwargs: None
-        engine._is_retryable_final_output = lambda *_args, **_kwargs: True
+        engine._is_retryable_generation_output = lambda *_args, **_kwargs: True
 
-        output = engine._build_final_response(
-            session_id="s",
-            profile_user_id="u",
-            user_message="hello",
-            recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
-            confirmed_snippets=[],
-            now_ts=0,
+        output = engine._generate_model_response(
+            inputs=ContextRequest(
+                session_id="s",
+                profile_user_id="u",
+                user_message="hello",
+                recent_raw=[],
+                confirmed_snippets=[],
+                now_ts=0,
+            ),
         )
 
         self.assertTrue(output["_transient_final_failure"])

@@ -8,17 +8,18 @@ from unittest.mock import patch
 import unittest
 from capcore import InvocationContext
 from akane_plugin import Plugin, ServiceContext, ToolContext, Services, ToolCallError
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from tests.test_plugin_host import FakeEntryPoint
-from tests.test_plugin_engine_bridge import EngineFacade
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_resources import ResourceInvocation
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from tests.support.plugin_host import FakeEntryPoint
+from tests.support.plugin_engine import EngineFacade
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.resources import ResourceInvocation
+from companion_v01.tools.contracts import ToolExecutionContext
 
 
 class PluginServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -304,41 +305,43 @@ class PluginServiceTests(unittest.IsolatedAsyncioTestCase):
                 selections = tuple(PluginSelection(item.plugin_id, True) for item in (consumer, pipeline, old))
                 await runtime.publish(PluginGenerationSnapshot(selections, (consumer, pipeline, old)))
                 self.assertEqual(set(bridge.build_tool_handlers()), {"example.service-consumer.average", "example.service-consumer.report", "example.service-consumer.discover"})
-                with bridge.turn_scope():
-                    pending = asyncio.create_task(runtime.invoke("example.service-consumer.report",
-                        {"values": [1.0, 5.0], "directory": str(root)}, context=context))
-                    async with asyncio.timeout(10):
-                        while not (root / "entered").exists():
-                            if pending.done():
-                                self.fail(str(pending.result()))
-                            await asyncio.sleep(0.01)
-                    new = await create("statistics", 100)
-                    alternative = await create("statistics", 200, "example.alternative-statistics")
-                    await runtime.publish(PluginGenerationSnapshot((*selections, PluginSelection(alternative.plugin_id, True)),
-                        (consumer, pipeline, new, alternative)))
-                    self.assertTrue(old.running)
-                    ambiguous = await runtime.invoke("example.service-consumer.average", {"values": [1.0, 5.0]}, context=context)
-                    self.assertEqual(ambiguous.reason, "service_provider_ambiguous", ambiguous)
-                    discovered = await runtime.invoke("example.service-consumer.discover", {}, context=context)
-                    self.assertFalse(discovered.is_error, discovered)
-                    item, = discovered.value
-                    self.assertEqual(item["reason"], ambiguous.reason)
-                    self.assertIsNone(item["selected_provider"])
-                    self.assertEqual(len(item["providers"]), 2)
-                    # The old nested chain must not admit newly installed peers.
-                    (root / "release").touch()
-                    frozen = await asyncio.wait_for(pending, 10)
-                    self.assertEqual(frozen.value, 3.0, frozen)
-                    import json
-                    frozen_catalog, = json.loads((root / "discovered.json").read_text())
-                    self.assertEqual(frozen_catalog["selected_provider"], "example.service-statistics")
-                    self.assertEqual(len(frozen_catalog["providers"]), 1)
-                    await runtime.publish(PluginGenerationSnapshot(selections, (consumer, pipeline, new)))
-                    # The model turn remains old, but this is a new service chain.
-                    fresh = await runtime.invoke("example.service-consumer.average", {"values": [1.0, 5.0]}, context=context)
-                    self.assertEqual(fresh.value, 103.0, fresh)
-                    discovered = await runtime.invoke("example.service-consumer.discover", {}, context=context)
-                    self.assertEqual(discovered.value[0]["status"], "available", discovered)
+                pending = asyncio.create_task(runtime.invoke("example.service-consumer.report",
+                    {"values": [1.0, 5.0], "directory": str(root)}, context=context))
+                async with asyncio.timeout(10):
+                    while not (root / "entered").exists():
+                        if pending.done():
+                            self.fail(str(pending.result()))
+                        await asyncio.sleep(0.01)
+                new = await create("statistics", 100)
+                alternative = await create("statistics", 200, "example.alternative-statistics")
+                candidate = PluginGenerationSnapshot((*selections, PluginSelection(alternative.plugin_id, True)),
+                    (consumer, pipeline, new, alternative))
+                busy = await runtime.publish(candidate)
+                self.assertEqual(busy["status"], "busy")
+                self.assertTrue(old.running)
+                # The old nested chain must not admit newly installed peers.
+                (root / "release").touch()
+                frozen = await asyncio.wait_for(pending, 10)
+                self.assertEqual(frozen.value, 3.0, frozen)
+                import json
+                frozen_catalog, = json.loads((root / "discovered.json").read_text())
+                self.assertEqual(frozen_catalog["selected_provider"], "example.service-statistics")
+                self.assertEqual(len(frozen_catalog["providers"]), 1)
+                self.assertTrue((await runtime.publish(candidate))["ok"])
+                ambiguous = await runtime.invoke("example.service-consumer.average", {"values": [1.0, 5.0]}, context=context)
+                self.assertEqual(ambiguous.reason, "service_provider_ambiguous", ambiguous)
+                discovered = await runtime.invoke("example.service-consumer.discover", {}, context=context)
+                self.assertFalse(discovered.is_error, discovered)
+                item, = discovered.value
+                self.assertEqual(item["reason"], ambiguous.reason)
+                self.assertIsNone(item["selected_provider"])
+                self.assertEqual(len(item["providers"]), 2)
+                await runtime.publish(PluginGenerationSnapshot(selections, (consumer, pipeline, new)))
+                # The finished operation no longer holds the old provider.
+                fresh = await runtime.invoke("example.service-consumer.average", {"values": [1.0, 5.0]}, context=context)
+                self.assertEqual(fresh.value, 103.0, fresh)
+                discovered = await runtime.invoke("example.service-consumer.discover", {}, context=context)
+                self.assertEqual(discovered.value[0]["status"], "available", discovered)
                 await asyncio.wait_for(runtime.drain_retired(), 5)
                 self.assertFalse(old.running)
                 invalid = await runtime.invoke("example.service-consumer.average", {"values": []}, context=context)
@@ -362,7 +365,7 @@ class PluginServiceTests(unittest.IsolatedAsyncioTestCase):
                 pending.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await asyncio.wait_for(pending, 5)
-                self.assertTrue(all(not life.scopes for life in runtime._lifetimes.values()))
+                self.assertTrue(all(not life.calls for life in runtime._lifetimes.values()))
             finally:
                 (root / "release").touch()
                 if pending is not None and not pending.done():
@@ -374,7 +377,7 @@ class PluginServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_install_independent_service_and_consumer_projects_through_extension_manager(self):
         from tests.image_plugin_harness import ImageHarness
-        from companion_v01.plugin_tool_bridge import project_model_result
+        from companion_v01.tools.handlers.plugins import project_model_result
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -413,7 +416,7 @@ class PluginServiceTests(unittest.IsolatedAsyncioTestCase):
                     return handler.execute(call=handler.normalize_call({"type": handler.tool_type,
                         "arguments": {"values": [1.0, 2.0, 6.0]}}),
                         context=ToolExecutionContext("owner", "session", 1, {}, client_mode="desktop_pet"))
-                with patch("companion_v01.plugin_tool_bridge.project_model_result", wraps=project_model_result) as projection:
+                with patch('companion_v01.tools.handlers.plugins.project_model_result', wraps=project_model_result) as projection:
                     result = await asyncio.to_thread(invoke)
                 self.assertFalse(result.capability_result.is_error, result.capability_result)
                 self.assertEqual(result.capability_result.value,

@@ -7,7 +7,7 @@ import json
 import time
 from typing import Any
 
-from companion_v01.session_inbox import SessionInboxItem
+from companion_v01.conversation.inbox.contracts import SessionInboxItem
 
 
 def _session_work_key(context: Any) -> str:

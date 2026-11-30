@@ -1,22 +1,12 @@
+"""Persona cards, events, session state and row conversion."""
 from __future__ import annotations
 
 import json
-import logging
-import re
-import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from .json_utils import normalize_string_list, safe_json_loads
 
 
 class PersonaStoreMixin:
@@ -66,8 +56,6 @@ class PersonaStoreMixin:
             )
         return self._row_to_persona_event(event)
 
-
-
     def create_persona_card(
         self,
         *,
@@ -89,7 +77,7 @@ class PersonaStoreMixin:
     ) -> dict[str, Any]:
         effective_ts = int(timestamp or time.time())
         normalized_status = self._normalize_persona_status(status)
-        normalized_sources = self._normalize_string_list(source_ids)
+        normalized_sources = normalize_string_list(source_ids)
         with self._connect() as conn:
             if normalized_status == "active":
                 conn.execute(
@@ -168,8 +156,6 @@ class PersonaStoreMixin:
             "archived_at": 0,
         }
 
-
-
     def get_persona_card(
         self,
         *,
@@ -190,8 +176,6 @@ class PersonaStoreMixin:
                 (str(profile_user_id), normalized_card_id),
             ).fetchone()
         return self._row_to_persona_card(dict(row)) if row else None
-
-
 
     def find_persona_card(
         self,
@@ -215,8 +199,6 @@ class PersonaStoreMixin:
                 (str(profile_user_id), normalized_query, normalized_query),
             ).fetchone()
         return self._row_to_persona_card(dict(row)) if row else None
-
-
 
     def get_active_persona_card(self, *, profile_user_id: str, session_id: str) -> dict[str, Any] | None:
         normalized_profile_user_id = str(profile_user_id)
@@ -284,8 +266,6 @@ class PersonaStoreMixin:
             payload["status"] = "active"
             return payload
 
-
-
     def list_persona_cards(
         self,
         *,
@@ -317,8 +297,6 @@ class PersonaStoreMixin:
                 [str(profile_user_id), *normalized_statuses, normalized_limit],
             ).fetchall()
         return [self._row_to_persona_card(dict(row)) for row in rows]
-
-
 
     def update_persona_card(
         self,
@@ -358,8 +336,8 @@ class PersonaStoreMixin:
             else:
                 next_payload[key] = str(value or "")
 
-        next_sources = self._normalize_string_list(
-            [*list(current.get("source_ids") or []), *self._normalize_string_list(source_ids)]
+        next_sources = normalize_string_list(
+            [*list(current.get("source_ids") or []), *normalize_string_list(source_ids)]
         )
         with self._connect() as conn:
             if str(next_payload.get("status") or "") == "active":
@@ -423,8 +401,6 @@ class PersonaStoreMixin:
             return self.get_active_persona_card(profile_user_id=profile_user_id, session_id=session_id)
         return self.get_persona_card(profile_user_id=profile_user_id, session_id=session_id, card_id=card_id)
 
-
-
     def activate_persona_card(
         self,
         *,
@@ -443,8 +419,6 @@ class PersonaStoreMixin:
             fields={"status": "active", "archived_at": 0},
             timestamp=timestamp,
         )
-
-
 
     def deactivate_active_persona_card(
         self,
@@ -470,3 +444,46 @@ class PersonaStoreMixin:
                 (str(profile_user_id), str(session_id), effective_ts),
             )
         return {**active, "status": "inactive"}
+
+    def _row_to_persona_card(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "card_id": str(row.get("card_id") or ""),
+            "profile_user_id": str(row.get("profile_user_id") or ""),
+            "session_id": str(row.get("session_id") or ""),
+            "name": str(row.get("name") or ""),
+            "status": self._normalize_persona_status(row.get("status")),
+            "summary": str(row.get("summary") or ""),
+            "speech_style": str(row.get("speech_style") or ""),
+            "interaction_bias": str(row.get("interaction_bias") or ""),
+            "resource_preference": str(row.get("resource_preference") or ""),
+            "switch_hint": str(row.get("switch_hint") or ""),
+            "unsuitable_contexts": str(row.get("unsuitable_contexts") or ""),
+            "created_reason": str(row.get("created_reason") or ""),
+            "updated_reason": str(row.get("updated_reason") or ""),
+            "source_ids": normalize_string_list(safe_json_loads(row.get("source_ids_json"), fallback=[])),
+            "created_at": int(row.get("created_at", 0) or 0),
+            "updated_at": int(row.get("updated_at", row.get("created_at", 0)) or 0),
+            "archived_at": int(row.get("archived_at", 0) or 0),
+        }
+
+    def _row_to_persona_event(self, row: dict[str, Any]) -> dict[str, Any]:
+        payload = safe_json_loads(row.get("payload_json"), fallback={})
+        if not isinstance(payload, dict):
+            payload = {}
+        return {
+            "event_id": str(row.get("event_id") or ""),
+            "profile_user_id": str(row.get("profile_user_id") or ""),
+            "session_id": str(row.get("session_id") or ""),
+            "card_id": str(row.get("card_id") or ""),
+            "event_type": str(row.get("event_type") or ""),
+            "reason": str(row.get("reason") or ""),
+            "source_id": str(row.get("source_id") or ""),
+            "created_at": int(row.get("created_at", 0) or 0),
+            "payload": payload,
+        }
+
+    def _normalize_persona_status(self, value: Any) -> str:
+        normalized = str(value or "").strip().lower()
+        if normalized in {"active", "inactive", "archived", "deleted"}:
+            return normalized
+        return "inactive"

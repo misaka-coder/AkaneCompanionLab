@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
 import { resolve, dirname, extname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BUBBLE_STYLE_LABELS } from "../src/bubble-themes.js";
 const { chromium } = await import(process.env.AKANE_PLAYWRIGHT_MODULE || "playwright");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // Exercise production DOM and event handlers with deferred I/O at the Tauri boundary.
@@ -56,6 +57,10 @@ try {
     window.fixtureInvoke = (command, args) => {
       calls.push({ command, args });
       if (command === "verify_backend_instance") return Promise.resolve({ ok: true, instanceId: args?.instanceId || "" });
+      if (command === "backend_admin_request" && args.request.url.endsWith('/control-center/desktop-chat-session')) {
+        return Promise.resolve({ ok: true, httpStatus: 200, body: JSON.stringify({ ok: true,
+          token: 'isolated-workshop-session', expiresAt: Date.now() + 3600_000 }) });
+      }
       if (command === 'read_portrait_image' && !window.deferImage) return Promise.resolve(png);
       if (command === 'list_pack_assets' && !window.deferAssets) return Promise.resolve(outfits);
       return new Promise((resolve, reject) => pending.push({ command, args, resolve, reject }));
@@ -99,12 +104,20 @@ try {
   assert.equal(await page.locator('#calibration-content').isVisible(), true, 'stale failure cannot hide B');
   await page.locator('#cal-scale').fill('124');
   assert.match(await page.locator('#calibration-image').getAttribute('style'), /scale\(1.24\)/, 'real slider input updates preview');
+  assert.deepEqual(await page.locator('[data-cal-bubble-style]').evaluateAll(buttons => buttons.map(button => button.dataset.calBubbleStyle)), Object.keys(BUBBLE_STYLE_LABELS));
+  for (const style of ['sakura', 'moonlight']) {
+    await page.locator(`[data-cal-bubble-style="${style}"]`).click();
+    assert.equal(await page.locator('#cal-bubble-style-val').textContent(), BUBBLE_STYLE_LABELS[style]);
+    assert.equal(await page.locator('#calibration-frame').getAttribute('data-bubble-style'), style);
+  }
   await page.locator('#calibration-save-btn').click();
   await page.evaluate(() => { void workshop.saveCalibration('b'); });
   assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'save_calibration').length), 1, 'duplicate save suppressed');
+  assert.equal(await page.evaluate(() => pending.find(p => p.command === 'save_calibration').args.layout.bubble.style), 'moonlight');
   assert.equal(await page.locator('#cal-scale').isDisabled(), true);
   await page.evaluate(() => { workshop.switchTab('persona', 'a'); resolveNext('save_calibration', null); });
   await page.waitForFunction(() => workshop.findPack('b')._rawProfile.layout.outfits.default.portrait.scale === 1.24);
+  assert.equal(await page.evaluate(() => workshop.findPack('b')._rawProfile.layout.outfits.default.bubble.style), 'moonlight');
   assert.match(await page.locator('#workshop-status').textContent(), /正在编辑/, 'old save leaves current tab status alone');
   // Empty outfit must invalidate a slow image read and leave controls disabled.
   await page.evaluate(() => { window.deferAssets = false; window.deferImage = true; workshop.clearImages(); workshop.switchTab('calibration', 'a'); });
@@ -241,7 +254,8 @@ try {
   await page.evaluate(() => { workshop.switchTab('persona', 'a'); workflowResolve(Response.json({ workflows: [] })); });
   await page.evaluate(() => cutoutRequest);
   assert.equal(await page.evaluate(() => workshop.view.portraitCutoutRunning), false);
-  assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'backend_admin_request').length), 0, 'leaving before capability check starts no job');
+  assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'backend_admin_request'
+    && new URL(c.args.request.url).pathname.startsWith('/capabilities/workflows/')).length), 0, 'leaving before capability check starts no job');
   await page.evaluate(() => { window.deferWorkflow = false; workshop.switchTab('portraits', 'b'); });
   await page.waitForFunction(() => !document.querySelector('#add-outfit-btn').disabled);
   await page.evaluate(() => {

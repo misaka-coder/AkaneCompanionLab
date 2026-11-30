@@ -1,0 +1,21 @@
+AkaneCompanionLab project distribution permission — v2026.11.30-alpha.1
+License identifier: LicenseRef-Akane-Project-Distribution
+
+This supplement applies solely to the copyright holder's components and exact
+versions listed under this grant in the accompanying Akane release source
+manifest. Keep this text, the original copyright and license notices with
+copies. The original license follows or is supplied alongside this notice.
+
+The copyright holder permits these components to be made available as part
+of the AkaneCompanionLab project release, as wheels, corresponding sources,
+and embedded in the project's desktop distribution. Recipients may obtain,
+install, run and copy these components for use with AkaneCompanionLab, and
+may inspect, modify and contribute the corresponding sources to improve this
+project. For those project uses this permission supplements and takes
+precedence over conflicting default restrictions; no separate commercial
+agreement is required. A Python wheel includes readable implementation code.
+
+No rights are granted here for unrelated uses or to third-party components,
+media, models, accounts or trademarks. The original notices, disclaimers
+and terms for uses outside this permission remain in effect. This is not an
+Apache-2.0 or general-purpose open-source relicense.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -15,13 +16,10 @@ from typing import get_type_hints
 from unittest.mock import AsyncMock, Mock, patch
 
 from capcore import InvocationContext
-from companion_v01.plugin_api import NotificationResult
-from companion_v01.plugin_generation import (
-    PLUGIN_GENERATION_PROTOCOL,
-    PluginGenerationError,
-    PluginGenerationProcess,
-    PluginGenerationQQCommandBroker,
-)
+from akane_plugin import NotificationResult
+from companion_v01.plugins.process.transport import PLUGIN_GENERATION_PROTOCOL
+from companion_v01.plugins.process.contracts import PluginGenerationError
+from companion_v01.plugins.process.process import PluginGenerationProcess, PluginGenerationQQCommandBroker
 from tests.test_plugin_generation import PROJECT_ROOT, _write_capability_plugin_site
 
 
@@ -48,7 +46,8 @@ class PluginGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
             site_dir=self.root / "site",
             plugin_id="test.generation",
             work_dir=self.root / f"work-{len(self.generations)}",
-            start_timeout_seconds=5.0,
+            # Starting the real interpreter is not the behavior under test;
+            # keep the production handshake deadline even on a cold Windows host.
             stop_timeout_seconds=1.0,
         )
         self.generations.append(generation)
@@ -57,9 +56,8 @@ class PluginGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
     def transport(self):
         generation = self.generation()
         buffer = io.BytesIO()
-        stream = io.TextIOWrapper(buffer, encoding="utf-8", write_through=True)
-        self.addCleanup(stream.close)
-        generation._process = SimpleNamespace(stdin=stream, poll=lambda: None)
+        self.addCleanup(buffer.close)
+        generation._process = SimpleNamespace(stdin=buffer, poll=lambda: None)
         return generation, buffer
 
     def worker(self) -> PluginGenerationProcess:
@@ -79,6 +77,25 @@ class PluginGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_non_json_request_does_not_register_a_waiter(self) -> None:
         self.assert_rejected_frame({"value": object()})
+
+    def test_malformed_wire_bytes_never_become_success_or_public_diagnostics(self) -> None:
+        generation, _ = self.transport()
+        request_id, responses = generation._send_request("health")
+        frame = {
+            "protocol": PLUGIN_GENERATION_PROTOCOL,
+            "generation_id": generation.generation_id,
+            "type": "response",
+            "request_id": request_id,
+            "ok": True,
+            "detail": "private-marker",
+        }
+        wire = json.dumps(frame).encode("utf-8").replace(b"private-marker", b"private-\xff")
+        generation._read_responses(io.BytesIO(wire + b"\n"))
+        for queue, kind in ((generation._ready, "ready"), (responses, "response")):
+            response = generation._next_response(queue, 0.1)
+            self.assertNotIn("private", repr(response))
+            with self.assertRaisesRegex(PluginGenerationError, "plugin_generation_protocol_invalid"):
+                generation._validate_response(response, expected_type=kind)
 
     def test_public_broker_type_hints_still_resolve(self) -> None:
         hints = get_type_hints(PluginGenerationQQCommandBroker.__init__)
@@ -134,7 +151,7 @@ class PluginGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.content["value"], "你好，伙伴 🌸")
         self.assertTrue((await asyncio.to_thread(generation.health))["ok"])
 
-    async def test_legacy_module_runs_real_worker(self) -> None:
+    async def test_worker_module_runs_real_process(self) -> None:
         generation = self.generation()
         generation.site_dir = _write_capability_plugin_site(self.root)
         original_popen = subprocess.Popen
@@ -142,22 +159,35 @@ class PluginGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
         def launch(command, **kwargs):
             command = list(command)
             module_index = command.index("-m") + 1
-            self.assertEqual(command[module_index], "companion_v01.plugin_generation_worker")
-            command[module_index] = "companion_v01.plugin_generation"
+            self.assertEqual(command[module_index], "companion_v01.plugins.process.worker")
             return original_popen(command, **kwargs)
 
-        with patch("companion_v01.plugin_generation_process.lifecycle.subprocess.Popen", side_effect=launch):
+        with patch("companion_v01.plugins.process.lifecycle.subprocess.Popen", side_effect=launch):
             ready = generation.start()
         self.assertTrue(ready["ok"])
         self.assertEqual(ready["generation_id"], generation.generation_id)
         result = await generation.invoke(
-            "test.generation.echo.v1", {"value": "legacy worker entry"},
-            context=InvocationContext(session_id="legacy-worker"),
+            "test.generation.echo.v1", {"value": "worker entry"},
+            context=InvocationContext(session_id="worker-entry"),
         )
-        self.assertEqual(result.content["value"], "legacy worker entry")
+        self.assertEqual(result.content["value"], "worker entry")
         stopped = await asyncio.to_thread(generation.stop)
         self.assertTrue(stopped["ok"])
         self.assertFalse(generation.running)
+
+    async def test_worker_control_lane_ignores_legacy_stdio_encoding(self) -> None:
+        self.root /= "中文 插件目录"
+        generation = self.generation()
+        generation.site_dir = _write_capability_plugin_site(self.root)
+        with patch.dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING="gbk"):
+            self.assertTrue(generation.prepare()["ok"])
+        capability = "test.generation.echo.v1"
+        self.assertEqual(generation.capability_descriptors[capability].display_name, "Generation echo · 回声")
+        self.assertTrue(generation.activate()["ok"])
+        value = "雨夜的回声 🌸"
+        result = await generation.invoke(capability, {"value": value}, context=InvocationContext())
+        self.assertEqual(result.content["value"], value)
+        self.assertTrue(generation.stop()["ok"])
 
     def test_invalid_callback_result_returns_correlated_failure(self) -> None:
         for invalid in (object(), "\ud800"):
@@ -220,12 +250,12 @@ class PluginGenerationBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_reader_start_failure_terminates_owned_child(self) -> None:
         self.assert_failed_start(
-            "companion_v01.plugin_generation_process.lifecycle.threading.Thread.start"
+            "companion_v01.plugins.process.lifecycle.threading.Thread.start"
         )
 
     def test_reader_construction_failure_terminates_owned_child(self) -> None:
         self.assert_failed_start(
-            "companion_v01.plugin_generation_process.lifecycle.threading.Thread"
+            "companion_v01.plugins.process.lifecycle.threading.Thread"
         )
 
     async def assert_scope_initialization_failure(self, error: BaseException) -> None:

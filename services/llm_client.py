@@ -1,15 +1,18 @@
 import json
+import hashlib
 import re
 import uuid
 from copy import deepcopy
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
+import httpx
 import requests
-from openai import OpenAI
+from openai import OpenAI, DefaultHttpxClient
 
 from .gemini_native_client import GeminiNativeCompatClient
 from .provider_continuation import wire_data
+from .internal_stream_observation import internal_stream_event, observe_httpx_response, current_internal_stream
 
 
 ANTHROPIC_DEFAULT_MAX_TOKENS = 4096
@@ -39,6 +42,20 @@ def normalize_base_url(*, protocol: str, base_url: str) -> str:
     elif protocol == "responses" and normalized and not normalized.endswith("/v1"):
         normalized = f"{normalized}/v1"
     return normalized
+
+
+def opencode_go_session_headers(base_url: str, session_scope: str) -> dict[str, str]:
+    """Return OpenCode Go's required stable, opaque session routing header."""
+    parsed = urlparse(str(base_url or "").strip())
+    path = str(parsed.path or "").rstrip("/").lower()
+    if (str(parsed.hostname or "").lower() != "opencode.ai"
+            or not (path == "/inference/go" or path.startswith("/inference/go/"))):
+        return {}
+    scope = str(session_scope or "").strip()
+    if not scope:
+        return {}
+    digest = hashlib.sha256(scope.encode("utf-8", errors="ignore")).hexdigest()[:32]
+    return {"x-opencode-session": f"ses_{digest}"}
 
 
 def build_llm_client(
@@ -72,12 +89,22 @@ def build_llm_client(
     default_headers = None
     if str(urlparse(normalized_base_url).hostname or "").strip().lower() == "opencode.ai":
         default_headers = {"User-Agent": "Mozilla/5.0 AkaneCompanionLab/1.0"}
+    if isinstance(timeout, httpx.Timeout):
+        client_timeout: float | httpx.Timeout = timeout
+    else:
+        timeout_value = max(0.001, float(timeout or 60.0))
+        client_timeout = httpx.Timeout(
+            timeout_value,
+            connect=min(30.0, timeout_value),
+            pool=min(30.0, timeout_value),
+        )
     client = OpenAI(
         api_key=str(api_key or "").strip() or ("ollama" if resolved == "ollama" else "not-configured"),
         base_url=normalized_base_url,
-        timeout=timeout,
+        timeout=client_timeout,
         max_retries=max_retries,
         default_headers=default_headers,
+        http_client=DefaultHttpxClient(event_hooks={"response": [observe_httpx_response]}),
     )
     try:
         setattr(client, "_akane_protocol", resolved)
@@ -109,23 +136,27 @@ class _AnthropicCompletions:
         endpoint = _anthropic_messages_endpoint(self._client.base_url)
         payload = _build_anthropic_payload(kwargs)
         stream = bool(kwargs.get("stream"))
-        timeout = float(kwargs.get("timeout", self._client.timeout) or self._client.timeout)
+        timeout_value = max(0.001, float(kwargs.get("timeout", self._client.timeout) or self._client.timeout))
         headers = {
             "content-type": "application/json",
             "x-api-key": self._client.api_key,
             "anthropic-version": "2023-06-01",
         }
+        extra_headers = kwargs.get("extra_headers")
+        if isinstance(extra_headers, dict):
+            headers.update({str(key): str(value) for key, value in extra_headers.items()})
 
         response = requests.post(
             endpoint,
             headers=headers,
             json=payload,
-            timeout=timeout,
+            timeout=(min(30.0, timeout_value), timeout_value),
             stream=stream,
         )
         response.encoding = "utf-8"
         _raise_for_status(response)
         if stream:
+            internal_stream_event("headers")
             return _AnthropicStream(response=response, model=payload["model"])
         return _build_openai_style_response(response.json(), payload["model"])
 
@@ -136,16 +167,21 @@ class _AnthropicStream:
         self._model = model
         self.model = model
         self.usage = None
+        self.protocol_completed = False
         self._usage_fields = {}
         self.provider_content = []
         self._blocks = {}
         self._json_parts = {}
+        self._closed = False
+        self._observation = current_internal_stream()
 
     def __iter__(self):
         event_name = ""
         data_lines = []
         try:
-            for raw_line in self._response.iter_lines(decode_unicode=False):
+            read_options = {"chunk_size": 1} if current_internal_stream() is not None else {}
+            for raw_line in self._response.iter_lines(decode_unicode=False, **read_options):
+                internal_stream_event("protocol")
                 if raw_line is None:
                     continue
                 if isinstance(raw_line, bytes):
@@ -167,6 +203,8 @@ class _AnthropicStream:
                     continue
                 if line.startswith("data:"):
                     data_lines.append(line.split(":", 1)[1].strip())
+                elif line.startswith(":"):
+                    internal_stream_event("heartbeat")
 
             if data_lines:
                 self._capture_content(event_name, data_lines)
@@ -176,12 +214,37 @@ class _AnthropicStream:
                 if chunk is not None:
                     yield chunk
         finally:
-            self._response.close()
+            self.close()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                self._response.close()
+            finally:
+                if self._observation is not None:
+                    self._observation.event("closed")
 
     def _capture_content(self, event_name, lines):
+        if event_name == "ping":
+            internal_stream_event("heartbeat")
         if not lines:
             return
         payload = json.loads("\n".join(lines))
+        if event_name == "message_stop" and payload.get("type") == "message_stop":
+            self.protocol_completed = True
+            internal_stream_event("terminal")
+        if event_name == "error" and current_internal_stream() is not None:
+            raise RuntimeError("anthropic_stream_failed")
+        if event_name == "content_block_start" and (payload.get("content_block") or {}).get("type") == "tool_use":
+            internal_stream_event("tool")
+        if event_name == "content_block_delta" and (payload.get("delta") or {}).get("type") == "input_json_delta":
+            # A provider may omit the start event. A parameter fragment is
+            # already tool intent; maintenance must reject it before normal
+            # Chat adaptation discards this raw Anthropic-only event shape.
+            internal_stream_event("tool")
+        if event_name == "content_block_delta" and (payload.get("delta") or {}).get("type") == "thinking_delta":
+            internal_stream_event("reasoning")
         index = payload.get("index", 0)
         if event_name == "content_block_start":
             self._blocks[index] = deepcopy(payload.get("content_block") or {})
@@ -472,7 +535,7 @@ def _raise_for_status(response: requests.Response) -> None:
                 message = str(error).strip()
     except Exception:
         message = response.text.strip()
-    raise RuntimeError(message or f"Anthropic request failed: HTTP {response.status_code}")
+    raise requests.HTTPError(message or f"Anthropic request failed: HTTP {response.status_code}", response=response)
 
 
 def _anthropic_usage(usage: dict):
@@ -506,6 +569,8 @@ def _build_openai_style_response(payload: dict, model: str):
                 message=SimpleNamespace(
                     role="assistant",
                     content=message_content,
+                    reasoning_content="".join(str(part.get("thinking") or "") for part in raw_content
+                        if isinstance(part, dict) and part.get("type") == "thinking"),
                     tool_calls=[],
                 ),
             )
@@ -524,6 +589,8 @@ def _chunk_from_sse_event(event_name: str, data_lines: list[str], model: str):
     payload = json.loads(raw)
     if event_name == "content_block_start":
         block = payload.get("content_block") or {}
+        if block.get("type") == "thinking" and block.get("thinking"):
+            return _build_stream_chunk(text="", model=model, reasoning=str(block["thinking"]))
         if str(block.get("type") or "").strip() == "tool_use":
             return {
                 "type": "content_block_start",
@@ -536,6 +603,8 @@ def _chunk_from_sse_event(event_name: str, data_lines: list[str], model: str):
         return None
     if event_name == "content_block_delta":
         delta = payload.get("delta") or {}
+        if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+            return _build_stream_chunk(text="", model=model, reasoning=str(delta["thinking"]))
         if str(delta.get("type") or "").strip() == "input_json_delta":
             return {
                 "type": "content_block_delta",
@@ -553,7 +622,7 @@ def _chunk_from_sse_event(event_name: str, data_lines: list[str], model: str):
     return None
 
 
-def _build_stream_chunk(text: str, model: str, finish_reason=None):
+def _build_stream_chunk(text: str, model: str, finish_reason=None, reasoning: str = ""):
     return SimpleNamespace(
         id=f"chatcmpl-{uuid.uuid4().hex}",
         object="chat.completion.chunk",
@@ -562,7 +631,7 @@ def _build_stream_chunk(text: str, model: str, finish_reason=None):
         choices=[
             SimpleNamespace(
                 index=0,
-                delta=SimpleNamespace(content=text),
+                delta=SimpleNamespace(content=text, reasoning_content=reasoning or None),
                 finish_reason=finish_reason,
             )
         ],

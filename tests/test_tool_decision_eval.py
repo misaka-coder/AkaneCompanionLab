@@ -2,28 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from companion_v01.tool_decision_eval import (
-    DEFAULT_MEMORY_EVAL_CASES,
-    DEFAULT_READ_TIER_EVAL_CASES,
-    DEFAULT_WEB_SEARCH_EVAL_CASES,
-    LiveLLMToolDecisionResponseProvider,
-    LiveLLMWebSearchResponseProvider,
-    ToolDecisionEvalCase,
-    ToolDecisionModelResponse,
-    build_dry_run_eval_engine,
-    build_dry_run_memory_eval_engine,
-    build_dry_run_web_search_eval_engine,
-    run_tool_decision_eval,
-    scripted_tool_decision_response_provider,
-    scripted_web_search_response_provider,
-    summarize_tool_decision_eval_results,
-    tool_decision_results_as_dicts,
-)
-from companion_v01.tool_invocation import NATIVE_OPENAI, NATIVE_TOOL_CALL_FIELD, TOOL_SOURCE_FIELD
+from companion_v01.tools.protocol.evaluation import DEFAULT_MEMORY_EVAL_CASES, DEFAULT_READ_TIER_EVAL_CASES, DEFAULT_WEB_SEARCH_EVAL_CASES, LiveLLMToolDecisionResponseProvider, LiveLLMWebSearchResponseProvider, ToolDecisionEvalCase, ToolDecisionModelResponse, build_dry_run_eval_engine, build_dry_run_memory_eval_engine, build_dry_run_web_search_eval_engine, run_tool_decision_eval, scripted_tool_decision_response_provider, scripted_web_search_response_provider, summarize_tool_decision_eval_results, tool_decision_results_as_dicts
+from companion_v01.tools.protocol.invocation import NATIVE_OPENAI, NATIVE_TOOL_CALL_FIELD, NATIVE_TOOL_CALLS_FIELD, TOOL_INVOCATION_ID_FIELD, TOOL_SOURCE_FIELD
 
 
 class ToolDecisionEvalTests(unittest.TestCase):
-    def test_default_web_search_suite_runs_legacy_and_native(self) -> None:
+    def test_default_web_search_suite_runs_only_native(self) -> None:
         engine = build_dry_run_web_search_eval_engine()
 
         results = run_tool_decision_eval(
@@ -34,16 +18,15 @@ class ToolDecisionEvalTests(unittest.TestCase):
         )
         summary = summarize_tool_decision_eval_results(results)
 
-        self.assertEqual(len(results), len(DEFAULT_WEB_SEARCH_EVAL_CASES) * 2)
-        self.assertEqual(summary["modes"]["legacy"]["expectation_match_rate"], 1.0)
+        self.assertEqual(len(results), len(DEFAULT_WEB_SEARCH_EVAL_CASES))
+        self.assertEqual(set(summary["modes"]), {"native"})
         self.assertEqual(summary["modes"]["native"]["expectation_match_rate"], 1.0)
         expected_tool_count = sum(1 for case in DEFAULT_WEB_SEARCH_EVAL_CASES if case.expect_tool)
         self.assertEqual(summary["modes"]["native"]["native_source_call_count"], expected_tool_count)
-        self.assertEqual(summary["modes"]["legacy"]["legacy_source_call_count"], expected_tool_count)
         self.assertEqual(summary["modes"]["native"]["execution_success_rate"], 1.0)
-        self.assertEqual(summary["comparison"]["native_vs_legacy_fallback_hit_delta"], 0)
+        self.assertNotIn("comparison", summary)
 
-    def test_memory_suite_runs_native_and_legacy_through_real_handlers(self) -> None:
+    def test_memory_suite_runs_native_through_real_handlers(self) -> None:
         engine = build_dry_run_memory_eval_engine()
 
         results = run_tool_decision_eval(
@@ -54,16 +37,12 @@ class ToolDecisionEvalTests(unittest.TestCase):
         )
         summary = summarize_tool_decision_eval_results(results)
 
-        self.assertEqual(len(results), len(DEFAULT_MEMORY_EVAL_CASES) * 2)
-        # The memory tool family normalizes/validates/executes cleanly in both channels.
-        self.assertEqual(summary["modes"]["legacy"]["expectation_match_rate"], 1.0)
+        self.assertEqual(len(results), len(DEFAULT_MEMORY_EVAL_CASES))
         self.assertEqual(summary["modes"]["native"]["expectation_match_rate"], 1.0)
         self.assertEqual(summary["modes"]["native"]["execution_success_rate"], 1.0)
-        self.assertEqual(summary["modes"]["legacy"]["validation_success_rate"], 1.0)
-        self.assertEqual(summary["comparison"]["native_vs_legacy_fallback_hit_delta"], 0)
+        self.assertEqual(summary["modes"]["native"]["validation_success_rate"], 1.0)
         expected_tool_count = sum(1 for case in DEFAULT_MEMORY_EVAL_CASES if case.expect_tool)
         self.assertEqual(summary["modes"]["native"]["native_source_call_count"], expected_tool_count)
-        self.assertEqual(summary["modes"]["legacy"]["legacy_source_call_count"], expected_tool_count)
         # No web_search calls leaked into the memory suite.
         self.assertEqual(summary["modes"]["native"]["web_search_call_count"], 0)
 
@@ -74,9 +53,9 @@ class ToolDecisionEvalTests(unittest.TestCase):
         }
         self.assertEqual(native_names, {"retrieve_memory", "browse_memory", "read_memory_timeline"})
 
-    def test_read_tier_suite_runs_native_and_legacy_through_real_handlers(self) -> None:
+    def test_read_tier_suite_runs_native_through_real_handlers(self) -> None:
         # inspect_media_info is part of the default read tier. The combined
-        # dry-run engine must route/normalize/validate/execute it in both channels.
+        # dry-run engine must route/normalize/validate/execute its native calls.
         engine = build_dry_run_eval_engine()
 
         results = run_tool_decision_eval(
@@ -87,12 +66,10 @@ class ToolDecisionEvalTests(unittest.TestCase):
         )
         summary = summarize_tool_decision_eval_results(results)
 
-        self.assertEqual(len(results), len(DEFAULT_READ_TIER_EVAL_CASES) * 2)
-        self.assertEqual(summary["modes"]["legacy"]["expectation_match_rate"], 1.0)
+        self.assertEqual(len(results), len(DEFAULT_READ_TIER_EVAL_CASES))
         self.assertEqual(summary["modes"]["native"]["expectation_match_rate"], 1.0)
         self.assertEqual(summary["modes"]["native"]["execution_success_rate"], 1.0)
         self.assertEqual(summary["modes"]["native"]["validation_success_rate"], 1.0)
-        self.assertEqual(summary["comparison"]["native_vs_legacy_fallback_hit_delta"], 0)
         self.assertEqual(summary["modes"]["native"]["native_source_call_count"], 1)
 
         native_names = {
@@ -114,10 +91,9 @@ class ToolDecisionEvalTests(unittest.TestCase):
         ]
 
         def provider(_case: ToolDecisionEvalCase, mode: str) -> ToolDecisionModelResponse:
-            tool_call = {"type": "web_search", "action": "search"}
-            if mode == "native":
-                tool_call[TOOL_SOURCE_FIELD] = NATIVE_OPENAI
-            return ToolDecisionModelResponse(final_output={"tool_call": tool_call})
+            tool_call = {"type": "web_search", "action": "search", TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                         TOOL_INVOCATION_ID_FIELD: "bad-args"}
+            return ToolDecisionModelResponse(final_output={NATIVE_TOOL_CALL_FIELD: tool_call})
 
         results = run_tool_decision_eval(
             cases=cases,
@@ -133,9 +109,8 @@ class ToolDecisionEvalTests(unittest.TestCase):
         self.assertTrue(results[0].normalized_ok)
         self.assertFalse(results[0].validation_ok)
         self.assertEqual(results[0].error_code, "bad_args")
-        self.assertEqual(summary["modes"]["legacy"]["validation_errors"], {"bad_args": 1})
         self.assertEqual(summary["modes"]["native"]["validation_errors"], {"bad_args": 1})
-        self.assertEqual(summary["modes"]["legacy"]["expectation_match_rate"], 0.0)
+        self.assertEqual(summary["modes"]["native"]["expectation_match_rate"], 0.0)
 
     def test_fallback_hits_are_reported_separately_from_tool_mismatch(self) -> None:
         engine = build_dry_run_web_search_eval_engine()
@@ -158,15 +133,15 @@ class ToolDecisionEvalTests(unittest.TestCase):
             cases=cases,
             engine=engine,
             response_provider=provider,
-            modes=("legacy",),
+            modes=("native",),
         )
         summary = summarize_tool_decision_eval_results(results)
 
         self.assertFalse(results[0].called_tool)
         self.assertFalse(results[0].expectation_met)
-        self.assertEqual(summary["modes"]["legacy"]["fallback_hit_count"], 1)
-        self.assertEqual(summary["modes"]["legacy"]["metric_totals"], {})
-        self.assertEqual(summary["modes"]["legacy"]["mismatch_ids"], ["fallback_no_tool"])
+        self.assertEqual(summary["modes"]["native"]["fallback_hit_count"], 1)
+        self.assertEqual(summary["modes"]["native"]["metric_totals"], {})
+        self.assertEqual(summary["modes"]["native"]["mismatch_ids"], ["fallback_no_tool"])
 
     def test_metric_delta_is_preserved_in_details_and_summary(self) -> None:
         engine = build_dry_run_web_search_eval_engine()
@@ -189,14 +164,14 @@ class ToolDecisionEvalTests(unittest.TestCase):
             cases=cases,
             engine=engine,
             response_provider=provider,
-            modes=("legacy",),
+            modes=("native",),
         )
         summary = summarize_tool_decision_eval_results(results)
         rows = tool_decision_results_as_dicts(results)
 
         self.assertEqual(rows[0]["metric_delta"], {"errors": 1, "chat_json_fallbacks": 1})
-        self.assertEqual(summary["modes"]["legacy"]["llm_error_count"], 1)
-        self.assertEqual(summary["modes"]["legacy"]["chat_json_fallback_metric_count"], 1)
+        self.assertEqual(summary["modes"]["native"]["llm_error_count"], 1)
+        self.assertEqual(summary["modes"]["native"]["chat_json_fallback_metric_count"], 1)
 
     def test_llm_error_detail_is_preserved_in_details_and_summary(self) -> None:
         engine = build_dry_run_web_search_eval_engine()
@@ -220,13 +195,13 @@ class ToolDecisionEvalTests(unittest.TestCase):
             cases=cases,
             engine=engine,
             response_provider=provider,
-            modes=("legacy",),
+            modes=("native",),
         )
         summary = summarize_tool_decision_eval_results(results)
         rows = tool_decision_results_as_dicts(results)
 
         self.assertEqual(rows[0]["error_detail"]["type"], "RuntimeError")
-        self.assertEqual(summary["modes"]["legacy"]["llm_error_types"], {"RuntimeError": 1})
+        self.assertEqual(summary["modes"]["native"]["llm_error_types"], {"RuntimeError": 1})
 
     def test_results_can_be_serialized_as_plain_dicts(self) -> None:
         engine = build_dry_run_web_search_eval_engine()
@@ -254,6 +229,7 @@ class ToolDecisionEvalTests(unittest.TestCase):
                         "type": "retrieve_memory",
                         "query": "我最喜欢的咖啡",
                         TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                        TOOL_INVOCATION_ID_FIELD: "memory-native",
                     },
                     "tool_call": None,
                 },
@@ -278,11 +254,12 @@ class ToolDecisionEvalTests(unittest.TestCase):
     def test_live_provider_uses_native_schema_and_metric_diff(self) -> None:
         runtime = FakeRuntime(
             result={
-                "tool_call": {
+                NATIVE_TOOL_CALL_FIELD: {
                     "type": "web_search",
                     "action": "search",
                     "query": "OpenAI API latest changes",
                     TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                    TOOL_INVOCATION_ID_FIELD: "web-native",
                 }
             },
             metric_delta={"native_tool_decision_sent": 1, "native_tool_call_extracted": 1},
@@ -306,6 +283,7 @@ class ToolDecisionEvalTests(unittest.TestCase):
                     "type": "retrieve_memory",
                     "query": "我最喜欢的咖啡",
                     TOOL_SOURCE_FIELD: NATIVE_OPENAI,
+                    TOOL_INVOCATION_ID_FIELD: "live-memory-native",
                 },
                 "tool_call": None,
             },
@@ -337,35 +315,23 @@ class ToolDecisionEvalTests(unittest.TestCase):
         )
         provider = LiveLLMWebSearchResponseProvider(runtime=runtime)
 
-        response = provider(DEFAULT_WEB_SEARCH_EVAL_CASES[0], "legacy")
+        response = provider(DEFAULT_WEB_SEARCH_EVAL_CASES[0], "native")
 
         self.assertTrue(response.fallback_hit)
         self.assertEqual(response.error_detail["type"], "BadRequestError")
 
 
-    def test_live_provider_legacy_prompt_keeps_legacy_tool_instruction(self) -> None:
+    def test_removed_modes_are_rejected_before_any_provider_request(self) -> None:
         runtime = FakeRuntime(result={"speech": "", "tool_call": None})
         provider = LiveLLMWebSearchResponseProvider(runtime=runtime)
-
-        provider(DEFAULT_WEB_SEARCH_EVAL_CASES[0], "legacy")
-
-        self.assertIsNone(runtime.calls[0]["native_tools"])
-        self.assertIn("兼容 JSON tool_call", runtime.calls[0]["system_prompt"])
-        self.assertIn('"type":"web_search"', runtime.calls[0]["system_prompt"])
-        self.assertIn('"action":{"type":"string"', runtime.calls[0]["system_prompt"])
-        self.assertIn("业务参数完整 JSON Schema：", runtime.calls[0]["system_prompt"])
-
-    def test_live_provider_memory_legacy_prompt_keeps_memory_instructions(self) -> None:
-        runtime = FakeRuntime(result={"speech": "", "tool_call": None})
-        provider = LiveLLMToolDecisionResponseProvider(runtime=runtime, toolset="memory")
-
-        provider(DEFAULT_MEMORY_EVAL_CASES[0], "legacy")
-
-        self.assertIsNone(runtime.calls[0]["native_tools"])
-        self.assertIn("retrieve_memory", runtime.calls[0]["system_prompt"])
-        self.assertIn("read_memory_timeline", runtime.calls[0]["system_prompt"])
-        self.assertIn("entity_anchors", runtime.calls[0]["system_prompt"])
-        self.assertIn("anchor_source_id", runtime.calls[0]["system_prompt"])
+        for mode in ("legacy", "both", "unknown"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "only native"):
+                    provider(DEFAULT_WEB_SEARCH_EVAL_CASES[0], mode)
+                with self.assertRaisesRegex(ValueError, "only native"):
+                    run_tool_decision_eval(cases=DEFAULT_WEB_SEARCH_EVAL_CASES[:1], engine=object(),
+                        response_provider=scripted_web_search_response_provider, modes=(mode,))
+        self.assertEqual(runtime.calls, [])
 
     def test_native_degraded_case_is_excluded_from_comparison(self) -> None:
         engine = build_dry_run_web_search_eval_engine()
@@ -374,7 +340,7 @@ class ToolDecisionEvalTests(unittest.TestCase):
         def provider(_case: ToolDecisionEvalCase, mode: str) -> ToolDecisionModelResponse:
             return ToolDecisionModelResponse(
                 final_output={
-                    "tool_call": {
+                    NATIVE_TOOL_CALL_FIELD: {
                         "type": "web_search",
                         "action": "search",
                         "query": "OpenAI API latest changes",
@@ -395,9 +361,11 @@ class ToolDecisionEvalTests(unittest.TestCase):
         self.assertTrue(native_result.native_degraded)
         self.assertFalse(native_result.comparison_eligible)
         self.assertEqual(summary["modes"]["native"]["comparison_excluded_ids"], [cases[0].eval_id])
-        self.assertEqual(summary["comparison"]["native_comparison_excluded_ids"], [cases[0].eval_id])
+        self.assertFalse(native_result.normalized_ok)
+        self.assertEqual(native_result.error_code, "invalid_tool_carrier")
+        self.assertEqual(native_result.execution_status, "not_requested")
 
-    def test_native_handwritten_tool_shape_is_degraded_even_when_not_normalized(self) -> None:
+    def test_handwritten_root_tool_call_is_never_evaluated_as_action(self) -> None:
         engine = build_dry_run_web_search_eval_engine()
         cases = [DEFAULT_WEB_SEARCH_EVAL_CASES[1]]
 
@@ -423,8 +391,23 @@ class ToolDecisionEvalTests(unittest.TestCase):
         result = results[0]
 
         self.assertFalse(result.called_tool)
-        self.assertTrue(result.native_degraded)
-        self.assertFalse(result.comparison_eligible)
+        self.assertFalse(result.native_degraded)
+        self.assertFalse(result.normalized_ok)
+        self.assertFalse(result.expectation_met)
+        self.assertIsNone(result.raw_tool_call)
+        self.assertEqual(result.execution_status, "not_requested")
+
+    def test_plural_native_carrier_takes_precedence_over_handwritten_root(self) -> None:
+        case = DEFAULT_WEB_SEARCH_EVAL_CASES[0]
+        native = scripted_web_search_response_provider(case, "native").final_output[NATIVE_TOOL_CALL_FIELD]
+        def provider(_case, _mode):
+            return ToolDecisionModelResponse(final_output={
+                "tool_call": {"type": "fabricated"}, NATIVE_TOOL_CALLS_FIELD: [native]}, native_sent=True)
+        result = run_tool_decision_eval(cases=[case], engine=build_dry_run_web_search_eval_engine(),
+            response_provider=provider, execute_tools=True)[0]
+        self.assertTrue(result.expectation_met)
+        self.assertEqual(result.tool_name, "web_search")
+        self.assertEqual(result.normalized_tool_call[TOOL_INVOCATION_ID_FIELD], native[TOOL_INVOCATION_ID_FIELD])
 
 
 class FakeRuntime:

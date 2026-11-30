@@ -19,19 +19,16 @@ from capcore_adapter_speech import (
 from voicecore import snapshot_to_dict
 from voicecore.testing import EventFactory
 
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.memcore_integration.runtime import MemcoreManager
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.engine_services import response_builder
-from companion_v01.llm_runtime import _TopLevelJSONStreamTap
-from companion_v01.voice_runtime.realtime_transport import (
-    VoiceRealtimeCallWebSocketSession,
-    VoiceRealtimeWebSocketSession,
-)
-from companion_v01.voice_runtime import (
-    AkaneVoiceRuntimeService,
-    VOICE_PLAYBACK_OUTPUT_MODE,
-    VoiceRealtimeOpenRequest,
-)
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.prompts.context import memory_projection
+from companion_v01.replies.streaming.markup import LineMarkupStream
+from companion_v01.voice.realtime.call import VoiceRealtimeCallWebSocketSession
+from companion_v01.voice.realtime.turn import VoiceRealtimeWebSocketSession
+from companion_v01.voice.runtime.service import AkaneVoiceRuntimeService
+from companion_v01.voice.playback.contracts import VOICE_PLAYBACK_OUTPUT_MODE
+from companion_v01.voice.realtime.protocol import VoiceRealtimeOpenRequest
 
 
 class _FakeLLM:
@@ -773,21 +770,30 @@ class VoiceRuntimeProductionTests(unittest.TestCase):
 
             def process_voice_turn_stream(self, **kwargs: Any):
                 self.calls.append(dict(kwargs))
-                tap = _TopLevelJSONStreamTap()
-                for chunk in ('{"speech":"\\uD83D', "\\uDE0A第一句？！", '"'):
+                tap = LineMarkupStream(expect_voice=True)
+                for chunk in ('<line style="温柔">你好！<sa', 'y>😊第一句？！', '</say></line>'):
                     yield from tap.feed(chunk)
                 self.awaiting_metadata.set()
                 if not self.release_metadata.wait(timeout=5.0):
                     raise RuntimeError("test metadata release timeout")
-                yield from tap.feed(',"memory_metadata":{}}')
+                yield from tap.feed('<meta>{"memory_metadata":{}}</meta>')
                 yield from tap.finish()
-                yield {"type": "final", "payload": {"speech": tap.latest_speech, "memory_metadata": {}}}
+                yield {"type": "final", "payload": tap.to_payload()}
+
+        class StyledSlowTTSClient(_SlowTTSClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.styles: list[tuple[str, str]] = []
+
+            async def synthesize_command(self, text, *, speech_protocol, voice_style, invocation_id, cancel_requested):
+                self.styles.append((speech_protocol, voice_style))
+                return await self.synthesize(text)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             manager = self._manager(root)
             engine = MetadataDelayedEngine(manager)
-            tts_client = _SlowTTSClient()
+            tts_client = StyledSlowTTSClient()
             service = self._service(
                 root=root,
                 manager=manager,
@@ -803,6 +809,7 @@ class VoiceRuntimeProductionTests(unittest.TestCase):
                 self.assertTrue(tts_client.started.wait(timeout=2.0), "TTS must start while metadata is still withheld")
                 self.assertFalse(engine.release_metadata.is_set())
                 self.assertEqual(tts_client.calls, ["😊第一句？！"])
+                self.assertEqual(tts_client.styles, [("speech_units_v1", "温柔")])
                 tts_client.release.set()
                 delivery = None
                 deadline = time.monotonic() + 2.0
@@ -811,7 +818,7 @@ class VoiceRuntimeProductionTests(unittest.TestCase):
                     if delivery is None:
                         time.sleep(0.01)
                 self.assertIsNotNone(delivery, "First audio must reach playback before final metadata")
-                self.assertEqual(delivery.text, "😊第一句？！")
+                self.assertEqual(delivery.text, "你好！")
                 self.assertFalse(engine.release_metadata.is_set())
                 engine.release_metadata.set()
                 self.assertTrue(service.wait_idle(timeout=5.0))
@@ -2823,7 +2830,7 @@ class VoiceRuntimeProductionTests(unittest.TestCase):
                     for message in projection["messages"]
                     if user_entry.source_id in message.get("source_ids", [])
                 )
-                current_voice_user = response_builder._projected_current_message_text(
+                current_voice_user = memory_projection._projected_current_message_text(
                     {"current_turn_messages": [current_voice_message]},
                     current_source_id=user_entry.source_id,
                 )
@@ -2932,7 +2939,7 @@ class VoiceRuntimeProductionTests(unittest.TestCase):
             )
             try:
                 with patch(
-                    "companion_v01.voice_runtime.production_runtime.assembly.SqliteVoiceRuntimeJournal",
+                    'companion_v01.voice.runtime.assembly.SqliteVoiceRuntimeJournal',
                     side_effect=OSError("private path and storage detail"),
                 ):
                     failed = initialization_failure.create_coordinator(

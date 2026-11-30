@@ -16,10 +16,11 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPSConnection
 
-from companion_v01 import public_dns
-from companion_v01.attachment_ingest import AttachmentIngestService, AttachmentMaterializationError
-from companion_v01.public_http import PinnedPublicAdapter, get_pinned_public_response
-from companion_v01.public_url_policy import (
+from companion_v01.network import dns as public_dns
+from companion_v01.materials.ingest.service import AttachmentIngestService
+from companion_v01.materials.ingest.contracts import AttachmentMaterializationError
+from companion_v01.network.http import PinnedPublicAdapter, get_pinned_public_response
+from companion_v01.network.urls import (
     PublicUrlPolicyError,
     PublicUrlTarget,
     ValidatedPublicPeer,
@@ -36,8 +37,8 @@ SYNTHETIC = "198.18.0.117"
 class PublicDnsPolicyTests(unittest.TestCase):
     def test_synthetic_domains_use_one_generic_fallback_and_keep_operational_url(self):
         with (
-            patch("companion_v01.public_url_policy.resolve_host_addresses", return_value=(SYNTHETIC,)),
-            patch("companion_v01.public_url_policy.resolve_public_dns", return_value=(PUBLIC,)) as fallback,
+            patch("companion_v01.network.urls.resolve_host_addresses", return_value=(SYNTHETIC,)),
+            patch("companion_v01.network.urls.resolve_public_dns", return_value=(PUBLIC,)) as fallback,
         ):
             for host in ("b23.tv", "www.python.org", "cdn.example.com", "www.bilibili.com"):
                 url = f"https://{host}/file?signature=keep-it#fragment"
@@ -49,8 +50,8 @@ class PublicDnsPolicyTests(unittest.TestCase):
 
     def test_normal_public_dns_is_unchanged_and_never_uses_fallback(self):
         with (
-            patch("companion_v01.public_url_policy.resolve_host_addresses", return_value=(PUBLIC,)),
-            patch("companion_v01.public_url_policy.resolve_public_dns") as fallback,
+            patch("companion_v01.network.urls.resolve_host_addresses", return_value=(PUBLIC,)),
+            patch("companion_v01.network.urls.resolve_public_dns") as fallback,
         ):
             self.assertEqual(validate_public_http_url("https://media.example/file").addresses, (PUBLIC,))
             fallback.assert_not_called()
@@ -67,15 +68,15 @@ class PublicDnsPolicyTests(unittest.TestCase):
         ):
             with (
                 self.subTest(rows=rows),
-                patch("companion_v01.public_url_policy.resolve_host_addresses", return_value=rows),
-                patch("companion_v01.public_url_policy.resolve_public_dns") as fallback,
+                patch("companion_v01.network.urls.resolve_host_addresses", return_value=rows),
+                patch("companion_v01.network.urls.resolve_public_dns") as fallback,
             ):
                 with self.assertRaisesRegex(PublicUrlPolicyError, "remote_url_private_address"):
                     validate_public_http_url("https://media.example/file")
                 fallback.assert_not_called()
 
     def test_ip_literals_and_local_names_never_trigger_external_dns(self):
-        with patch("companion_v01.public_url_policy.resolve_public_dns") as fallback:
+        with patch("companion_v01.network.urls.resolve_public_dns") as fallback:
             for url in (
                 "http://198.18.0.117/x",
                 "http://127.0.0.1/",
@@ -92,18 +93,18 @@ class PublicDnsPolicyTests(unittest.TestCase):
         for rows in ((PUBLIC, "10.0.0.1"), ("::1",), (SYNTHETIC,), (PUBLIC, "fd00::1")):
             with (
                 self.subTest(rows=rows),
-                patch("companion_v01.public_url_policy.resolve_host_addresses", return_value=(SYNTHETIC,)),
-                patch("companion_v01.public_url_policy.resolve_public_dns", return_value=rows),
+                patch("companion_v01.network.urls.resolve_host_addresses", return_value=(SYNTHETIC,)),
+                patch("companion_v01.network.urls.resolve_public_dns", return_value=rows),
             ):
                 with self.assertRaisesRegex(PublicUrlPolicyError, "remote_url_private_address"):
                     validate_public_http_url("https://media.example/")
 
     def test_failure_and_opt_out_are_explicit_not_misreported_as_bad_user_link(self):
-        with patch("companion_v01.public_url_policy.resolve_host_addresses", return_value=(SYNTHETIC,)):
-            with patch("companion_v01.public_url_policy.config.PUBLIC_URL_DNS_FALLBACK_ENABLED", False):
+        with patch("companion_v01.network.urls.resolve_host_addresses", return_value=(SYNTHETIC,)):
+            with patch("companion_v01.network.urls.config.PUBLIC_URL_DNS_FALLBACK_ENABLED", False):
                 with self.assertRaisesRegex(PublicUrlPolicyError, "remote_url_synthetic_dns_address"):
                     validate_public_http_url("https://media.example/")
-            with patch("companion_v01.public_url_policy.resolve_public_dns", side_effect=public_dns.PublicDnsError()):
+            with patch("companion_v01.network.urls.resolve_public_dns", side_effect=public_dns.PublicDnsError()):
                 with self.assertRaisesRegex(PublicUrlPolicyError, "remote_url_public_dns_unavailable"):
                     validate_public_http_url("https://media.example/")
         service = object.__new__(AttachmentIngestService)
@@ -147,7 +148,7 @@ class EncryptedDnsTests(unittest.TestCase):
         session.__enter__ = Mock(return_value=session)
         session.__exit__ = Mock(return_value=False)
         session.get.return_value = response
-        with patch("companion_v01.public_dns.requests.Session", return_value=session):
+        with patch("companion_v01.network.dns.requests.Session", return_value=session):
             result = public_dns._query("media.example", kind, public_dns.DOH_ENDPOINTS[0])
         return result, session
 
@@ -206,8 +207,8 @@ class EncryptedDnsTests(unittest.TestCase):
             return ((PUBLIC,), 30) if kind == 1 else (("2606:4700:4700::1111",), 20)
 
         with (
-            patch("companion_v01.public_dns._query", side_effect=query) as resolver,
-            patch("companion_v01.public_dns.time.monotonic", side_effect=lambda: clock[0]),
+            patch("companion_v01.network.dns._query", side_effect=query) as resolver,
+            patch("companion_v01.network.dns.time.monotonic", side_effect=lambda: clock[0]),
         ):
             expected = (PUBLIC, "2606:4700:4700::1111")
             self.assertEqual(public_dns.resolve_public_dns("media.example"), expected)
@@ -226,7 +227,7 @@ class EncryptedDnsTests(unittest.TestCase):
                 raise public_dns.PublicDnsError()
             return ((PUBLIC,), 30)
 
-        with patch("companion_v01.public_dns._query", side_effect=query):
+        with patch("companion_v01.network.dns._query", side_effect=query):
             with self.assertRaises(public_dns.PublicDnsError):
                 public_dns.resolve_public_dns("media.example")
         # The whole endpoint list is walked, then the list is retried once.
@@ -326,12 +327,12 @@ class PublicFetchIntegrationTests(unittest.TestCase):
         session = FakeHttpSession([first, second])
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch("companion_v01.public_url_policy.resolve_host_addresses", return_value=(SYNTHETIC,)),
+            patch("companion_v01.network.urls.resolve_host_addresses", return_value=(SYNTHETIC,)),
             patch(
-                "companion_v01.public_url_policy.resolve_public_dns",
+                "companion_v01.network.urls.resolve_public_dns",
                 side_effect=lambda host: (PUBLIC,) if host == "media.example" else ("8.8.8.8",),
             ),
-            patch("companion_v01.attachment_ingest.requests.Session", return_value=session),
+            patch("companion_v01.materials.ingest.downloads.requests.Session", return_value=session),
         ):
             target = Path(tmp) / "file.bin"
             service._download_to_path(url="https://media.example/start", target_path=target, max_bytes=100, timeout=10)
@@ -347,9 +348,9 @@ class PublicFetchIntegrationTests(unittest.TestCase):
         session = FakeHttpSession([first])
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch("companion_v01.public_url_policy.resolve_host_addresses", return_value=(SYNTHETIC,)),
-            patch("companion_v01.public_url_policy.resolve_public_dns", return_value=(PUBLIC,)),
-            patch("companion_v01.attachment_ingest.requests.Session", return_value=session),
+            patch("companion_v01.network.urls.resolve_host_addresses", return_value=(SYNTHETIC,)),
+            patch("companion_v01.network.urls.resolve_public_dns", return_value=(PUBLIC,)),
+            patch("companion_v01.materials.ingest.downloads.requests.Session", return_value=session),
         ):
             target = Path(tmp) / "file.bin"
             with self.assertRaisesRegex(AttachmentMaterializationError, "remote_url_private_address"):

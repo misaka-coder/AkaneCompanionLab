@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="720" viewBox="0 0 900 720">
+  <rect width="900" height="720" fill="#f5f3ef"/>
+  <ellipse cx="455" cy="580" rx="300" ry="63" fill="#e4e0da"/>
+  <path d="m120 462 350-192 310 178-341 205z" fill="#e9dcc6"/><path d="m120 462 319 191v30L120 492z" fill="#c1ac8a"/><path d="m439 653 341-205v30L439 683z" fill="#af9e80"/>
+  <path d="m173 458 305-168 207 121-300 177z" fill="#cbd1cf"/><path d="m221 483 303-170m-270 192 304-171" stroke="#7d8885" stroke-width="6"/>
+  <g stroke="#63554a" stroke-width="4" stroke-linejoin="round"><path d="m520 337 117-67 101 58v134l-118 68-100-59z" fill="#e8ddc6"/><path d="m505 340 129-109 126 67-22 30-101-38-112 69z" fill="#71857d"/><path d="m637 290-17 240M520 405l100 58 118-69" fill="none"/><path d="m545 379 43 25v39l-43-25zm99 36 66-39v43l-66 39z" fill="#afc5c1"/><path d="m540 451 60 35v42l-60-34z" fill="#9f7463"/></g>
+  <g stroke="#786653" stroke-width="3"><path d="m269 431 125-73 79 45v62l-126 74-78-46z" fill="#f4e6c5"/><path d="m269 467 78 45 126-73v26l-126 74-78-46z" fill="#bc7367"/><path d="m280 433 67 38v29l-67-38zm81 34 100-58v31l-100 58z" fill="#b3cecf"/><path d="m269 431 125-73 79 45-126 74z" fill="#e2d6bb"/><path d="m380 386-3-31 36-20 26 15-21 13" fill="none"/></g>
+  <g stroke="#8f7664" stroke-width="11" stroke-linecap="round"><path d="m313 414 8-144m-2 68-61-74m64 39 68-67m-67 37-25-73"/></g>
+  <g fill="#efbec7"><ellipse cx="242" cy="227" rx="81" ry="66"/><ellipse cx="328" cy="187" rx="83" ry="71"/><ellipse cx="400" cy="228" rx="82" ry="68"/><ellipse cx="312" cy="265" rx="98" ry="76"/></g>
+  <g fill="#f9dce0"><circle cx="209" cy="212" r="30"/><circle cx="276" cy="173" r="35"/><circle cx="347" cy="155" r="32"/><circle cx="399" cy="207" r="31"/><circle cx="269" cy="260" r="33"/><circle cx="358" cy="241" r="38"/></g>
+  <g fill="#a2b3a0"><ellipse cx="611" cy="548" rx="28" ry="15"/><ellipse cx="690" cy="490" rx="23" ry="14"/><ellipse cx="193" cy="470" rx="23" ry="13"/></g>
+  <g fill="#efbdc7"><ellipse cx="446" cy="334" rx="5" ry="9" transform="rotate(25 446 334)"/><ellipse cx="183" cy="358" rx="4" ry="7"/><ellipse cx="389" cy="325" rx="5" ry="8" transform="rotate(-30 389 325)"/><ellipse cx="478" cy="515" rx="4" ry="7"/><ellipse cx="556" cy="488" rx="5" ry="8" transform="rotate(50 556 488)"/></g>
+</svg>

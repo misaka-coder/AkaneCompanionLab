@@ -1,5 +1,7 @@
 # Petdesk Release Build Script M52
 
+历史阶段记录（2026-07-08，M52）；2026-11-08第107组全文核验，因测试直接读取本路径原位完整保留。原10项与完整构建耗时/EXE是当时成绩，本轮未复演；build helper显式RuntimeDir/环境配置，不猜邻库，serial Cargo warm-up后执行Tauri并检查退出码/最终文件，不证明当前源码新鲜或真窗验收。正文旧Sources Checked路径保历史定位，M51见[归档验收](archive/petdesk_startup_release_20260708/petdesk_release_runtime_acceptance_m51.md)。当前owner见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)，[同组历史](archive/README.md#petdesk-启动门禁与release-阶段记录)不产生构建安装授权。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

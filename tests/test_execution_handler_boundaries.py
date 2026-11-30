@@ -6,17 +6,21 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from companion_v01.execution_run import (
+from companion_v01.execution.runs.models import (
     ExecutionAvailability,
     ExecCancelResult,
     ExecRunStart,
     ExecRunStatus,
-    make_cursor,
 )
-from companion_v01.local_capability_config import save_capability_approval_modes
-from companion_v01.task_work import TaskWork
-from companion_v01.tool_handlers.core import TaskExecutionScope
-from companion_v01.tool_handlers.execution import ExecCancelToolHandler, ExecRunToolHandler, ExecStatusToolHandler
+from companion_v01.execution.runs.output import make_cursor
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
+from companion_v01.agent.controls.work import TaskWork
+from companion_v01.tools.contracts import TaskExecutionScope
+from companion_v01.tools.handlers.execution import (
+    ExecCancelToolHandler,
+    ExecRunToolHandler,
+    ExecStatusToolHandler,
+)
 from tests.test_execution_resources import _context, _Harness
 
 
@@ -93,7 +97,7 @@ class ExecutionHandlerBoundaryTests(unittest.TestCase):
         if work is not None:
             context = replace(context, execution_scope=TaskExecutionScope(str(self.h.workspace), "child", work))
         call = handler.normalize_call({
-            "type": "exec_run", "command": "controlled file operation",
+            "type": "run_command", "command": "controlled file operation",
             "input_resources": [{"handle": self.item["attachment_handle"], "as": "in.txt"}],
             "output_globs": ["out.txt"] if outputs else [],
         })
@@ -105,7 +109,7 @@ class ExecutionHandlerBoundaryTests(unittest.TestCase):
 
     def _query(self, provider, run_id, context):
         return self._handler(ExecStatusToolHandler, provider).execute(
-            call={"type": "exec_status", "run_id": run_id}, context=context
+            call={"type": "read_task_output", "run_id": run_id}, context=context
         )
 
     def test_execution_deadline_reaches_provider_after_admission(self):
@@ -114,7 +118,7 @@ class ExecutionHandlerBoundaryTests(unittest.TestCase):
                 provider = _FileProvider(self.h.workspace, start_status="completed")
                 handler = self._handler(ExecRunToolHandler, provider)
                 call = handler.normalize_call({
-                    "type": "exec_run", "command": "controlled file operation",
+                    "type": "run_command", "command": "controlled file operation",
                     "input_resources": [{"handle": self.item["attachment_handle"], "as": "in.txt"}],
                     **kwargs,
                 })
@@ -125,7 +129,7 @@ class ExecutionHandlerBoundaryTests(unittest.TestCase):
 
     def _cancel(self, provider, run_id, context):
         return self._handler(ExecCancelToolHandler, provider).execute(
-            call={"type": "exec_cancel", "run_id": run_id}, context=context
+            call={"type": "cancel_task", "run_id": run_id}, context=context
         )
 
     def _assert_not_started(self, result, run_dir, *, outputs=True):
@@ -160,7 +164,7 @@ class ExecutionHandlerBoundaryTests(unittest.TestCase):
         provider = _FileProvider(self.h.workspace, available=False)
         handler = self._handler(ExecRunToolHandler, provider)
         call = handler.normalize_call({
-            "type": "exec_run", "command": "controlled file operation",
+            "type": "run_command", "command": "controlled file operation",
             "cwd": "persistent", "output_globs": ["*.txt"],
         })
         result = handler.execute(call=call, context=_context())

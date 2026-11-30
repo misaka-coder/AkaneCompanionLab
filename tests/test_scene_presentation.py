@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.client_protocol import ClientProtocolContext, ClientMode
-from companion_v01.prompt_profiles import PromptProfileRegistry
+from companion_v01.channels.protocol import ClientProtocolContext, ClientMode
+from companion_v01.prompts.profiles import PromptProfileRegistry
 from companion_v01.scene.contracts import Identity, Receipt, TurnRequest
 from companion_v01.scene.presentation.model_contract import normalize_scene_model_output
 from companion_v01.scene.presentation.service import PresentationService
@@ -118,7 +118,7 @@ class ScenePresentationTests(unittest.TestCase):
         self.assertEqual(captured["memory_message"], "刚才发生的互动：我摸了摸你的头。")
 
         # Test batch feed formatting (quantity > 1)
-        from companion_v01.care_runtime import format_care_feed_prompt
+        from companion_v01.care.presentation import format_care_feed_prompt
         pack = format_care_feed_prompt(
             item_name="团子",
             hunger_delta=60,

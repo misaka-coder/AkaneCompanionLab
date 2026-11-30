@@ -1,5 +1,9 @@
 # capcore-adapter-comfyui Akane integration v0
 
+> 现行实现位置：宿主配置、目录、授权与 Akane 接入已归位 [capabilities 开发地图](../companion_v01/capabilities/README.md)，QQ `/能力` 在 channels/qq/commands/capability_diagnosis.py；旧源码路径仅作历史记录。原通用 CapCore/adapter 仍由独立依赖提供。
+
+> 最终归位：宿主 runner 在 [capabilities/adapters/comfyui.py](../companion_v01/capabilities/adapters/comfyui.py)，通用注入调用在 [workflows.py](../companion_v01/capabilities/adapters/workflows.py)，上游类型/规范化由消费者直接导入依赖包；任务与资产见 [jobs 地图](../companion_v01/jobs/README.md)。下文旧路径和命令保留为当时记录，当前验证入口见能力与任务地图，当时迁移结果见[收口记录](archive/responsibility_reorganization_20261014/backend_responsibility_closure_execution_plan_v1.md)。
+
 Status: implemented
 Date: 2026-07-01
 

@@ -8,7 +8,7 @@ from typing import Any
 
 from companion_v01.channels.qq.commands.parser import resolve_qq_command
 from companion_v01.channels.qq.formatting import _format_qq_timestamp, _qq_item_time_label
-from companion_v01.workspace_management import list_workspace_files
+from companion_v01.materials.management import list_workspace_files
 
 QQ_WORKSPACE_KIND_LABELS = {
     "image": "图片",

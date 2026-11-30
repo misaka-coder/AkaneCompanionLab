@@ -5,10 +5,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from companion_v01.project_workspace import ProjectWorkspaceService
-from companion_v01.tool_handlers.core import TaskExecutionScope, ToolExecutionContext
-from companion_v01.tool_handlers.generated_media import ManageGeneratedFileToolHandler
-from companion_v01.execution_run import new_run_id
+from companion_v01.project_workspaces.service import ProjectWorkspaceService
+from companion_v01.tools.contracts import TaskExecutionScope, ToolExecutionContext
+from companion_v01.tools.handlers.generated_media import ManageGeneratedFileToolHandler
+from companion_v01.execution.runs.output import new_run_id
 from tests.test_execution_resources import _Harness, OWNER, RESOURCE_SCOPE
 
 
@@ -38,27 +38,35 @@ class WorkspaceArtifactHandoffTests(unittest.TestCase):
         self.assertEqual(Path(generated["absolute_path"]).read_bytes(), data)
         self.assertEqual((self.project / "report.md").read_bytes(), data)
         self.assertNotIn(str(self.h.managed), result.followup_context)
-        from companion_v01.host_tool_job_runtime.contracts import _artifact_references
-        from companion_v01.subagent_runtime import _normalize_artifacts
+        from companion_v01.jobs.results import _artifact_references
+        from companion_v01.agent.subagents.providers import _normalize_artifacts
         self.assertEqual(_normalize_artifacts(_artifact_references(result))[0]["sha256"], receipt["sha256"])
         self.assertIsNone(self.h.generated_service.resolve_generated_artifact(profile_user_id="bob", session_id="s1", target=receipt["handle"]))
 
     def test_registration_is_visible_before_the_first_generated_artifact(self):
         from tests.test_capability_adapter_mcp_orchestration import build_engine
-        from companion_v01.tool_handlers.execution import ExecRunToolHandler
-        from companion_v01.execution_local import TrustedLocalExecutor
-        from companion_v01.subagent_policy import task_capability_selection
+        from companion_v01.tools.handlers.execution import ExecRunToolHandler
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
+        from companion_v01.agent.subagents.preferences import project_work_style
         engine = build_engine(self.h.root)
         provider = TrustedLocalExecutor(workspace_root=self.h.workspace, run_log_dir=self.h.root / "runlogs")
         engine.execution_provider = provider
         engine.store = self.h.store
         engine.tool_handlers.update({"manage_generated_file": self.handler,
-            "exec_run": ExecRunToolHandler(execution_provider=provider, project_workspace_service=self.service)})
+            "run_command": ExecRunToolHandler(execution_provider=provider, project_workspace_service=self.service)})
         selection = engine._resolve_capability_selection(
             client_context=engine._resolve_client_protocol_context({"client_mode": "desktop_pet"}),
             profile_user_id="alice", session_id="s1")
-        self.assertIn("manage_generated_file", selection.schema_tool_names)
-        self.assertIn("manage_generated_file", task_capability_selection(selection).schema_tool_names)
+        # The registration capability stays authorized and dispatches before any
+        # artifact exists. Since 5ce71548 it publishes on demand instead of
+        # resident, so the check follows the executable ceiling
+        # (tool_names/resolved_handlers) rather than the native schema list;
+        # pinning the tier here would fail again on any later exposure change.
+        self.assertIn("manage_generated_file", selection.tool_names)
+        self.assertIn("manage_generated_file", selection.resolved_handlers)
+        child = project_work_style(selection)
+        self.assertIn("manage_generated_file", child.tool_names)
+        self.assertIn("manage_generated_file", child.resolved_handlers)
 
     def test_unregistered_external_project_and_other_owner_rejected(self):
         (self.project / "report.md").write_text("report")
@@ -104,9 +112,9 @@ class WorkspaceArtifactHandoffTests(unittest.TestCase):
     def test_real_child_shell_returns_id_and_completion_retains_original_artifact(self):
         from unittest.mock import patch
         from capcore import PermissionDecision
-        from companion_v01.execution_local import TrustedLocalExecutor
-        from companion_v01.tool_handlers.execution import ExecRunToolHandler
-        from companion_v01.task_work import TaskWork
+        from companion_v01.execution.local.executor import TrustedLocalExecutor
+        from companion_v01.tools.handlers.execution import ExecRunToolHandler
+        from companion_v01.agent.controls.work import TaskWork
         from tests.test_execution_resources import _python_command
         import time
         provider = TrustedLocalExecutor(workspace_root=self.h.workspace, run_log_dir=self.h.root / "runlogs")
@@ -115,10 +123,10 @@ class WorkspaceArtifactHandoffTests(unittest.TestCase):
                                      project_workspace_service=self.service)
         work = TaskWork()
         context = replace(self.context, execution_scope=TaskExecutionScope(str(self.project), "child-a", work))
-        with patch("companion_v01.tool_handlers.execution_runtime.approvals.resolve_permission_for_profile",
+        with patch('companion_v01.tools.handlers.execution_runtime.approvals.resolve_permission_for_profile',
                    return_value=PermissionDecision(allowed=True, requires_user_decision=False,
                                                    mode="trusted_auto_allow", reason="test")):
-            result = handler.execute(call={"type": "exec_run", "initial_wait_seconds": 0,
+            result = handler.execute(call={"type": "run_command", "initial_wait_seconds": 0,
                 "command": _python_command("import time,pathlib\ndeadline=time.monotonic()+20\n"
                     "while not pathlib.Path('independent.txt').exists() and time.monotonic()<deadline: time.sleep(0.05)\n"
                     "pathlib.Path('shell.md').write_bytes(b'original')"),
@@ -138,7 +146,7 @@ class WorkspaceArtifactHandoffTests(unittest.TestCase):
         self.assertEqual(Path(output["absolute_path"]).read_bytes(), b"original")
 
         # Explicit status receipt consumes ownership without a duplicate wake.
-        from companion_v01.tool_handlers.execution import ExecStatusToolHandler
+        from companion_v01.tools.handlers.execution import ExecStatusToolHandler
         run_id = result.state_updates["capability_execution"]["run_id"]
         work.track(run_id, inspect=lambda: {"status": "completed"}, cancel=lambda: None)
         status_handler = ExecStatusToolHandler(execution_provider=provider, resource_bridge=self.h.bridge)

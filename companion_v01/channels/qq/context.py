@@ -26,6 +26,7 @@ class QQMessageContext:
     clean_message: str = ""
     raw_message: str = ""
     extra_context: str = ""
+    stable_extra_context: str = ""
     sender_label: str = ""
     character_pack_id: str = ""
     dialogue_target: Any = field(default=None, repr=False, compare=False)
@@ -117,6 +118,8 @@ class QQMessageContext:
             "extra_context": self.extra_context,
             "qq_delivery_context": self.to_delivery_context(),
         }
+        if self.stable_extra_context:
+            payload["stable_extra_context"] = self.stable_extra_context
         if self.is_group or self.reply_reference:
             payload["message_addressing"] = self._message_addressing()
         if self.forward_references:
@@ -135,6 +138,8 @@ class QQMessageContext:
         reply_mode = _safe_reply_mode(self.reply_mode, default="")
         if reply_mode:
             payload["qq_reply_mode"] = reply_mode
+            # Generation must speak on exactly the medium this turn will deliver.
+            payload["voice_output_enabled"] = reply_mode in {"voice", "both"}
         chat_model_override = _safe_chat_model_id(self.chat_model_override)
         if chat_model_override:
             payload["chat_model_override"] = chat_model_override

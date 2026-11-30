@@ -1,13 +1,52 @@
 from __future__ import annotations
 
 import unittest
+import importlib.util
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 
 class WindowsBootstrapContractTests(unittest.TestCase):
+    @unittest.skipUnless(POWERSHELL and importlib.util.find_spec("edge_tts"), "PowerShell/full desktop profile required")
+    def test_desktop_probe_accepts_missing_optional_chroma_and_rejects_missing_required_uvicorn(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe.py"
+            probe.write_text(
+                "import importlib.abc, sys\n"
+                "class Block(importlib.abc.MetaPathFinder):\n"
+                " def find_spec(self, fullname, path=None, target=None):\n"
+                "  if fullname.split('.')[0] == sys.argv[1]:\n"
+                "   raise ModuleNotFoundError('blocked dependency')\n"
+                "sys.meta_path.insert(0, Block())\n"
+                "exec(compile(sys.argv[3], '<bootstrap-imports>', 'exec'))\n", encoding="utf-8")
+            script = Path(directory) / "probe.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                "$tokens = $null; $errors = $null\n"
+                "$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:AKANE_TEST_BOOTSTRAP, [ref]$tokens, [ref]$errors)\n"
+                "$function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-PythonImports' }, $true)\n"
+                "Invoke-Expression $function.Extent.Text\n"
+                "$Mode = 'Desktop'\n"
+                "$optionalReady = Test-PythonImports -PythonPath $env:AKANE_TEST_PYTHON -PrefixArgs @($env:AKANE_TEST_PROBE, 'chromadb')\n"
+                "$requiredReady = Test-PythonImports -PythonPath $env:AKANE_TEST_PYTHON -PrefixArgs @($env:AKANE_TEST_PROBE, 'uvicorn')\n"
+                "$v8Ready = Test-PythonImports -PythonPath $env:AKANE_TEST_PYTHON -PrefixArgs @($env:AKANE_TEST_PROBE, 'py_mini_racer')\n"
+                "if (-not $optionalReady -or $requiredReady -or $v8Ready) { throw 'bootstrap_dependency_classification_failed' }\n"
+                "Write-Output 'bootstrap_dependency_classification_passed'\n", encoding="utf-8")
+            environment = {**os.environ, "AKANE_TEST_BOOTSTRAP": str(ROOT / "scripts/bootstrap_akane_windows.ps1"),
+                           "AKANE_TEST_PYTHON": sys.executable, "AKANE_TEST_PROBE": str(probe)}
+            result = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                                    capture_output=True, text=True, timeout=45, env=environment)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("bootstrap_dependency_classification_passed", result.stdout)
+
     def test_public_launchers_share_one_bootstrap_entry(self) -> None:
         ascii_launcher = (ROOT / "start_akane.bat").read_text(encoding="utf-8")
         chinese_launcher = (ROOT / "启动_Akane.bat").read_text(encoding="utf-8")
@@ -32,10 +71,12 @@ class WindowsBootstrapContractTests(unittest.TestCase):
         self.assertIn("akane-package-wheelhouse.json", source)
         self.assertIn("AKANE_PACKAGE_WHEELHOUSE", source)
         self.assertIn("AKANE_PACKAGE_INDEX_URL", source)
-        self.assertIn("--no-index", source)
-        self.assertIn("--find-links", source)
-        self.assertIn("--force-reinstall --no-deps", source)
-        self.assertIn("packaged_core_install_failed", source)
+        installer = (ROOT / "scripts/install_dependencies.py").read_text(encoding="utf-8")
+        self.assertIn("--no-index", installer)
+        self.assertIn("--find-links", installer)
+        self.assertIn('"scripts\\install_dependencies.py") --profile $dependencyProfile --wheelhouse $packageSource.Value', source)
+        self.assertIn('"scripts\\install_dependencies.py") --profile $dependencyProfile --index-url $packageSource.Value', source)
+        self.assertIn("python_dependency_install_failed", source)
         self.assertIn("akane_package_wheelhouse_invalid", source)
         self.assertIn("internal_artifact_hash_mismatch", source)
         self.assertIn("runtime_dependency_closure_missing", source)
@@ -108,8 +149,9 @@ class WindowsBootstrapContractTests(unittest.TestCase):
             self.assertIn("src-tauri\\Cargo.toml", source)
             self.assertIn("src-tauri\\Cargo.lock", source)
             self.assertIn("src-tauri\\build.rs", source)
-            self.assertIn("settings.html", source)
-            self.assertIn("control-center-lab.html", source)
+            self.assertIn("workbench.html", source)
+            self.assertIn("workshop.html", source)
+            self.assertNotIn("control-center-lab.html", source)
             self.assertIn("Stop-AkaneDesktopProcesses", source)
             self.assertIn('Get-Process -Name "akane_desktop_pet_next"', source)
             self.assertIn("Stopping existing Akane Next desktop PID", source)
@@ -123,7 +165,7 @@ class WindowsBootstrapContractTests(unittest.TestCase):
 
     def test_release_audit_requires_the_bootstrap_files(self) -> None:
         audit = (ROOT / "scripts" / "audit_public_release.ps1").read_text(encoding="utf-8")
-        exporter = (ROOT / "scripts" / "export_public_alpha.ps1").read_text(encoding="utf-8")
+        policy = (ROOT / "scripts" / "public_release_policy.ps1").read_text(encoding="utf-8")
 
         self.assertIn('"start_akane.bat"', audit)
         self.assertIn('"启动_Akane.bat"', audit)
@@ -135,13 +177,13 @@ class WindowsBootstrapContractTests(unittest.TestCase):
         self.assertIn('"scripts/verify_extracted_package_independence.py"', audit)
         self.assertIn('"docs/productization_release_gate_v1.md"', audit)
         self.assertIn("internal_productization_session_doc", audit)
-        self.assertIn('"docs/productization_work_session_"', exporter)
+        self.assertIn("productization_work_session_", policy)
         self.assertIn("legacy_tauri_settings_file", audit)
-        self.assertIn("settings_compat_loads_legacy_settings_bundle", audit)
+        self.assertIn("retired_control_center_entry_present", audit)
         self.assertIn("launcher_missing_stale_release_guard", audit)
         self.assertIn("root_launcher_missing_user_data_root", audit)
         self.assertIn("direct_launcher_missing_build_control_flags", audit)
-        self.assertIn('"web/assets/scenes/家/白天客厅.png"', audit)
+        self.assertIn('"web/assets/scenes/家/白天客厅.png"', policy)
 
 
 if __name__ == "__main__":

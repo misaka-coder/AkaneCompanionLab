@@ -11,7 +11,7 @@ import re
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from companion_v01.plugin_subprocess import drain
+from akane_plugin.processes import drain
 from .local import Options, PROTECTED, TranscriptionError
 
 

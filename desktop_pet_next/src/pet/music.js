@@ -4,6 +4,7 @@ import { createMusicControlsController } from './music/controls.js';
 import { createMusicEmotionController } from './music/emotion.js';
 import { createMusicSnapshotController } from './music/snapshot.js';
 import { createMusicTimelineController } from './music/timeline.js';
+import { clamp } from './utils.js';
 
 /** Composes music owners and preserves the main-window music interface. */
 export function createMusicController({
@@ -50,7 +51,7 @@ export function createMusicController({
     character: characterPort, backend: backendPort, playback: musicPlaybackPort
   });
   const musicSnapshotPort = createMusicSnapshotController({
-    els, playback: musicPlaybackPort, workspace: musicWorkspacePort,
+    state, els, playback: musicPlaybackPort, workspace: musicWorkspacePort,
     controls: musicControlsPort, systemMedia: systemMediaPort, timeline: musicTimelinePort
   });
   Object.defineProperties(musicTimelinePort, Object.getOwnPropertyDescriptors(createMusicTimelineController({
@@ -66,13 +67,16 @@ export function createMusicController({
     settingsPort.scheduleSettingsSnapshot();
   }
 
-  function setMusicVolumeNormalization(value) {
-    state.musicVolumeNormalization = statePort.normalizeBooleanSetting(value, statePort.DEFAULT_STATE.musicVolumeNormalization);
+  function setMusicVolume(value) {
+    const parsed = Number(value);
+    state.musicVolume = clamp(Number.isFinite(parsed) ? parsed : 0.85, 0, 1);
+    if (els.musicPlayer) els.musicPlayer.volume = state.musicVolume;
     statePort.scheduleSave(0);
-    statusPort.setRuntimeStatus(state.musicVolumeNormalization ? "音量均衡已开启" : "音量均衡已关闭", {
-      mode: musicPlaybackPort.musicPlaying ? "music" : "idle"
-    });
     settingsPort.scheduleSettingsSnapshot();
+  }
+
+  async function refreshLocalLyrics() {
+    return musicTimelinePort.refreshLocalTrackLyrics(musicPlaybackPort.musicTrack);
   }
 
   return {
@@ -86,7 +90,8 @@ export function createMusicController({
     get musicEmotionRestoreTimer() { return musicEmotionPort.musicEmotionRestoreTimer; },
     get workspaceAudioCatalog() { return musicWorkspacePort.workspaceAudioCatalog; },
     setMusicPlayMode,
-    setMusicVolumeNormalization,
+    setMusicVolume,
+    refreshLocalLyrics,
     playWorkspaceAudioItem: musicWorkspacePort.playWorkspaceAudioItem,
     summarizeWorkspaceImportSkipped: musicWorkspacePort.summarizeWorkspaceImportSkipped,
     notifyWorkspaceRefresh: musicWorkspacePort.notifyWorkspaceRefresh,
@@ -117,6 +122,7 @@ export function createMusicController({
     notifyMusicActivityUnavailable: musicControlsPort.notifyMusicActivityUnavailable,
     scheduleWorkspaceMusicRecommendationsRefresh: musicWorkspacePort.scheduleWorkspaceMusicRecommendationsRefresh,
     buildMusicSnapshot: musicSnapshotPort.buildMusicSnapshot,
+    buildMusicProgressSnapshot: musicSnapshotPort.buildMusicProgressSnapshot,
     buildDesktopMusicActivity: musicSnapshotPort.buildDesktopMusicActivity
   };
 }

@@ -13,16 +13,16 @@ from capcore import CapabilityResult
 from fastapi import FastAPI
 
 from akane_plugin import DIRECT_CONVERSATION_EVENT, EventSubscription, GROUP_CONVERSATION_EVENT, Plugin
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.plugin_api import PluginInvocationContext
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_events import PluginEventBroker, _PluginEventRegistration
-from companion_v01.plugin_host import PluginHost
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from akane_plugin import PluginInvocationContext
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.contributions.events import PluginEventBroker, _PluginEventRegistration
+from companion_v01.plugins.host.runtime import PluginHost
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.routes.qq import build_qq_router
 from companion_v01.routes.think import build_think_router
-from tests.test_plugin_host import FakeEntryPoint
+from tests.support.plugin_host import FakeEntryPoint
 
 
 PLUGIN_ID = "akane.test.events"

@@ -5,6 +5,7 @@ import time
 from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from companion_v01.tools.contracts import ToolExecutionContext
 from .context import CapabilityRouteContext
 from .common import (
     _read_json_object,
@@ -42,15 +43,16 @@ def register_music_routes(router: APIRouter, *, context: CapabilityRouteContext)
     async def resolve_music_lyrics(request: Request) -> JSONResponse:
         started_at = time.perf_counter()
         payload = await _read_json_object(request)
-        _session_id, profile_user_id = _resolve_identity_with_payload(
+        session_id, profile_user_id = _resolve_identity_with_payload(
             request,
             payload,
             resolve_identity_from_query,
         )
-        result = await asyncio.to_thread(
-            lyrics_service.resolve_lyrics,
+        result = await lyrics_service.resolve_lyrics_async(
             profile_user_id=profile_user_id,
             payload=payload,
+            context=ToolExecutionContext(profile_user_id, session_id, int(time.time()), {},
+                client_mode="desktop_pet", result_consumer="program"),
         )
         ok = bool(result.get("ok"))
         _observe_request(runtime_metrics, "capabilities.music_lyrics", started_at, ok)
@@ -74,8 +76,8 @@ def register_music_routes(router: APIRouter, *, context: CapabilityRouteContext)
             payload,
             resolve_identity_from_query,
         )
-        from ...music_context import summarize_listening_together
-        from ... import music_control_store
+        from companion_v01.music.listening.summary import summarize_listening_together
+        from companion_v01.music import preferences as music_control_store
 
         store = getattr(engine, "store", None)
         if store is None:
@@ -132,7 +134,7 @@ def register_music_routes(router: APIRouter, *, context: CapabilityRouteContext)
     async def get_music_control_permissions(request: Request) -> JSONResponse:
         started_at = time.perf_counter()
         _session_id, profile_user_id = _resolve_identity(request, resolve_identity_from_query)
-        from ... import music_control_store
+        from companion_v01.music import preferences as music_control_store
 
         store = getattr(engine, "store", None)
         if store is None:
@@ -183,7 +185,7 @@ def register_music_routes(router: APIRouter, *, context: CapabilityRouteContext)
         _session_id, profile_user_id = _resolve_identity_with_payload(
             request, payload, resolve_identity_from_query
         )
-        from ... import music_control_store
+        from companion_v01.music import preferences as music_control_store
 
         store = getattr(engine, "store", None)
         if store is None:

@@ -4,17 +4,17 @@ import base64
 import time
 from pathlib import Path
 from typing import Any
-from ...local_capability_config import get_voice_profile_runtime_config
-from ...tts_service import synthesize_tts_service
-from ...tts_provider_selection import IRODORI_PROVIDER_ID
-from ...tool_runtime import ToolExecutionContext
+from companion_v01.capabilities.configuration.voice_profiles import get_voice_profile_runtime_config
+from companion_v01.capabilities.configuration.voice_validation import lookup_voice_profile_id
+from companion_v01.voice.tts.service import synthesize_tts_service
+from companion_v01.voice.tts.selection import IRODORI_PROVIDER_ID
+from ...tools.contracts import ToolExecutionContext
 from .definitions import ProviderTtsTestRunner, GPT_SOVITS_PROVIDER_ID, PROVIDER_TTS_TEST_AUDIO_MAX_BYTES
 from .voice_payloads import (
     _resolve_provider_tts_test_endpoint,
     _safe_provider_tts_test_text,
     _provider_tts_test_profile_payload,
     _provider_tts_test_profile_checks,
-    _safe_provider_tts_profile_id,
     _coerce_provider_tts_test_audio,
 )
 from .common import _maybe_thread
@@ -59,7 +59,9 @@ async def _run_provider_tts_test(
 
     text = _safe_provider_tts_test_text(payload.get("text") or
         ("おかえりなさい。今日もお疲れさまでした。" if provider_id == IRODORI_PROVIDER_ID else ""))
-    voice_profile_id = _safe_provider_tts_profile_id(
+    # A requested profile ID is resolved against stored profiles, not sanitised
+    # as an opaque provider token: a legal saved ID must not look missing.
+    voice_profile_id = lookup_voice_profile_id(
         payload.get("voiceProfileId") or payload.get("voice_profile_id") or payload.get("profileId")
     )
     voice_profile = (_provider_tts_test_profile_payload(payload) if provider_id == GPT_SOVITS_PROVIDER_ID

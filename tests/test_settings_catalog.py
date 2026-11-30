@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import config
-from companion_v01 import settings_catalog as sc
+from companion_v01.configuration import catalog as sc
 from companion_v01.routes.control_center import build_control_center_router
 
 
@@ -90,22 +90,38 @@ class SettingsCatalogDriftTests(unittest.TestCase):
         self.assertFalse(entries["VISION_BASE_URL"]["editable"])
 
     def test_memcore_compaction_settings_catalog_entries(self) -> None:
-        for mode, trigger in (("chat_prefix", 123456), ("independent", 0)):
+        for mode, trigger, ratio in (("chat_prefix", 123456, 0.83), ("independent", 200000, 0.9)):
             with self.subTest(mode=mode, trigger=trigger):
                 catalog = sc.build_settings_catalog(
                     SimpleNamespace(
                         MEMCORE_COMPACTION_REQUEST_MODE=mode,
-                        MEMCORE_WORKING_TOKEN_TRIGGER=trigger,
+                        MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER=trigger,
+                        MEMCORE_HISTORY_COMPACTION_RATIO=ratio,
                     )
                 )
                 entries = {e["key"]: e for group in catalog["categories"] for e in group["settings"]}
                 req_mode = entries["MEMCORE_COMPACTION_REQUEST_MODE"]
-                token_trig = entries["MEMCORE_WORKING_TOKEN_TRIGGER"]
+                token_trig = entries["MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER"]
+                history_ratio = entries["MEMCORE_HISTORY_COMPACTION_RATIO"]
                 self.assertEqual(req_mode["current"], mode)
                 self.assertIs(type(req_mode["current"]), str)
                 self.assertEqual(token_trig["current"], trigger)
                 self.assertIs(type(token_trig["current"]), int)
-                for key in ("MEMCORE_COMPACTION_REQUEST_MODE", "MEMCORE_WORKING_TOKEN_TRIGGER"):
+                self.assertEqual(history_ratio["current"], ratio)
+                self.assertIs(type(history_ratio["current"]), float)
+                for old_key in ("MEMCORE_WORKING_TOKEN_TRIGGER", "MEMCORE_RAW_TOKEN_TRIGGER", "MEMCORE_OPERATION_PROJECTION_POLICY"):
+                    self.assertNotIn(old_key, entries)
+        for key in (
+            "MEMCORE_COMPACTION_REQUEST_MODE",
+            "MEMCORE_TOOL_CARD_INPUT_TOKEN_TRIGGER",
+            "MEMCORE_HISTORY_COMPACTION_RATIO",
+            "MEMCORE_CHARACTER_TOOL_CARD_INPUT_TOKEN_TRIGGER",
+            "MEMCORE_CHARACTER_HISTORY_COMPACTION_RATIO",
+            "MEMCORE_CHARACTER_EPISODIC_VISIBLE_MAX",
+            "MEMCORE_CHARACTER_EPISODIC_COMPACT_TRIGGER_COUNT",
+            "MEMCORE_CHARACTER_EPISODIC_COMPACT_BATCH_SIZE",
+            "MEMCORE_CHARACTER_SEMANTIC_VISIBLE_LIMIT",
+        ):
                     self.assertEqual(entries[key]["scope"], sc.SCOPE_RESTART_CLIENT)
                     self.assertFalse(entries[key]["editable"])
                     self.assertFalse(entries[key]["sensitive"])

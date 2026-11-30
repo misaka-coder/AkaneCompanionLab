@@ -1,5 +1,7 @@
 # Akane 插件开发工作流 V1
 
+本文是当前插件作者的开发入口；公开 API 细节归[SDK](../akane_plugin/README.md)，宿主状态与失败语义归[插件地图](../companion_v01/plugins/README.md)。历史安装实施见[阶段记录](archive/plugin_system_v2_20260908/plugin_local_installation_m67_e.md)，不作为当前管理总契约。
+
 ## 目标
 
 模型开发插件时只需要一条权威路径：独立代码项目、当前 release SDK、隔离暂存、精确权限确认、原子安装和真实运行验收。普通聊天不加载 SDK 手册；只有 `plugin-development` Skill 的一行路由描述常驻 Skill 目录。
@@ -10,13 +12,17 @@
 2. 从只读 `alias:akane-sdk` 选择最接近需求的当前 release 样例，不搜索宿主物理 release。
 3. 在项目内实现并编写普通 `unittest`，直接引用插件使用的真实公开 SDK，不伪造 CapCore、adapter 或 Plugin API。
 4. `manage_extension(test_source, path)` 在独立子进程中使用当前 release 的真实 SDK 运行项目测试；它不暂存、不安装、不激活插件。
-5. `manage_extension(stage_source, path)` 从源码构建 wheel，并在隔离进程中探测 manifest、权限和贡献项；暂存不会激活代码。
+5. `manage_extension(stage_source, path)` 从源码构建 wheel，并在独立进程中 prepare，探测 manifest、权限和贡献项；加载／注册代码会执行，但不执行 activate、运行健康检查或启动后台服务。测试与暂存均不是操作系统沙箱。
 6. `manage_extension(install, stage_id, approved_permissions)` 只接受该 stage 返回的完整权限集合，并由宿主一次完成制品发布、selection 更新和 generation 激活。
-7. 最后 `list` 确认 active；从尾部能力通知／`capability_list` 取得精确 ID，用 `capability_load` 读取用法，再经 `capability_invoke(capability_id, arguments)` 验证真实结果。新工具同会话立即可用，load 不扩充原生 tools；控制中心选择常驻后，下一次模型请求即可按本轮原生声明调用。模型不管理版本引用，也不手工协调 publish、enable、restart 或 reconcile。
+7. 最后 `list` 确认 active；从尾部能力通知／`capability_list` 取得精确 ID，必要时用 `capability_load` 读取用法，再经 `capability_invoke(capability_id, arguments)` 验证真实结果。新工具可立即通过该入口执行，load 不扩充原生 tools；常驻偏好保存与原生声明发布分开，按曝光回执报告的发布边界判断，详见[能力展示与执行](../companion_v01/tools/docs/exposure.md#发布与目录事实)。模型不管理版本引用，也不手工协调 publish、enable、restart 或 reconcile。
 
-需要延迟唤醒当前角色时以 `examples/plugins/akane_timer` 为最小参考；只有还需要观察
-会话活动或贡献 Skill 时才使用更综合的 `akane_gentle_checkin`。两者都保存宿主签发的
-`conversation_ref` 并调用 Agent-event 端口，不保存裸收件人，也不把模型文本转交固定通知端口。
+延迟事件的账本可参考 `examples/plugins/akane_timer`，会话活动与 Skill 组合可参考
+`akane_gentle_checkin`；它们不是后台角色回复已验收的保证。当前样例保存了宿主签发的
+`conversation_ref`，但后台代码的 `ctx.request_turn` 不能仅凭保存的引用取得会话身份。
+宿主回合端口先拒绝 global_scope 或缺 profile/session，再核引用与真实会话／角色一致；
+实际实现须沿宿主支持的可信会话绑定调用链核验，不能从 payload 的 source 字段补签身份。
+当前公开作者 API 是 `ctx.request_turn`、事件订阅与观测，不是旧 Agent-event RPC；
+请求受理、模型消费与渠道发送分别核验，模型文本不转交固定通知端口。
 
 `stage_wheel` 为已有 wheel 提供同一条审计路径。`discard_stage`、`rollback` 和 `uninstall` 分别处理废弃候选、错误更新和明确卸载。它们不构成第二套安装器。
 
@@ -26,16 +32,13 @@ staging 会先检查 wheel 的 `Requires-Dist`；宿主公开 SDK 依赖由宿�
 必须通过所选供应源进入插件自己的隔离 site。没有供应源时，带外部依赖的候选会返回
 具体包名、版本约束和诊断编号，并清理候选，不会假装安装成功。
 
-## 与参考项目的校准
+## 为什么分为暂存与安装
 
-- AstrBot 对外提供创建、安装、更新、移除和重载等完整意图；插件加载失败时展示错误并允许修复后重载。调用方不负责拼装内部插件管理状态。
-- Alife 由统一 `PluginSystem` 协调市场、安装和运行环境同步；其源码也明确建议调用统一系统，而不是让上层分别操作内部组件。
-- OpenCode 以项目/全局插件目录或配置中的包名表达安装意图，宿主负责发现、安装依赖和重载。
-
-Akane 保留两步而不是一步，是因为“精确权限确认”需要一个稳定候选作为审批边界：
+“精确权限确认”需要一个稳定候选作为审批边界：
 `stage_*` 只构建、审计和探测，`install` 则一次完成发布、selection 持久化与隔离代切换。
-这比参考项目多出的复杂度只服务于权限审阅、进程隔离和 last-good；内部 catalog、
-selection、generation 与 reconcile 不暴露给模型或外部开发者。
+调用者不手工编排内部 catalog、selection、generation 与 reconcile；失败、busy、
+stage_consumed、waiting_dependency、cleanup_pending 或 rollback_failed 按实际回执处理，
+不能将多阶段协调解释成任意失败都可无损回滚外部副作用。详见[安装管理](../companion_v01/plugins/docs/installation_and_management.md)。
 
 ## 模型看到什么
 
@@ -46,15 +49,17 @@ selection、generation 与 reconcile 不暴露给模型或外部开发者。
 
 插件 API、样例源码和权限解释不进入普通系统提示词。需要时由模型从 `alias:akane-sdk` 精确读取，避免把插件开发注意力成本施加给所有对话。
 
-普通 `exec_run` 不继承 Akane 宿主私有模块。插件测试需要的真实公开契约只通过
-`test_source` 注入：它从当前 release 动态取得 SDK，适用于 capability、命令、事件、后台服务等
-所有插件形态，不绑定某个样例或业务。这样普通项目不会偶然依赖宿主 venv，插件测试也不会通过
-`sys.modules` 假替身制造与生产不一致的成功。
+`test_source` 使用宿主当前解释器和 release 的真实 SDK，在项目目录运行 unittest；
+实现将项目 src、项目根、宿主 project_root、可用的 .packages 及保留的 PYTHONPATH 放入查找路径，
+并清理敏感环境变量。它不是“只能 import 公开 SDK”的技术屏障，也不证明恶意测试代码受限。
+作者仍只依赖公开 SDK，不导入宿主私有模块、不用 `sys.modules` 假替身制造成功；
+`passed` 以测试进程退出码为准，还须检查实际发现的用例及输出，不能将空测试发现当业务覆盖。
+源码测试不等于已发布版本、运行健康或真实渠道闭环。
 
 ## 公开子进程辅助模块
 
-`companion_v01.plugin_subprocess.PluginProcessRunner` 是当前 release 的公开 SDK 辅助模块，
-只依赖 Python 标准库。插件可用 `await runner.run(argv, capture=False, timeout=1800)`
+`akane_plugin.processes.PluginProcessRunner` 是公开 SDK 的子进程辅助类型，
+只依赖 Python 标准库；`companion_v01.plugin_subprocess` 保留既有消费者的兼容重导出。插件可用 `await runner.run(argv, capture=False, timeout=1800)`
 执行自己拥有的直接子进程，返回 `(returncode, stdout_bytes)`；非零退出由业务层转为
 结构化错误，超时抛出 `asyncio.TimeoutError`，取消保留 `CancelledError`。
 启动中的取消也等待子进程创建完成并终止回收，`await runner.aclose()` 关闭后拒绝新启动。
@@ -82,7 +87,7 @@ content。用它创建 `ManagedArtifactDraft(path=...)` 后保持文件到本次
 ## 当前调用内组合已安装能力
 
 新插件使用 [公开 SDK](../akane_plugin/README.md) 的 `ctx.tools.call/call_result`；
-本节以下端口是旧产物协议的兼容说明，不扩展其业务限制到新接口。
+本节以下 registrar 端口是旧产物协议的兼容说明，不扩展其业务限制到新接口。详细行为见[宿主服务](../companion_v01/plugins/docs/host_services.md#execution)。
 需要复用另一个插件的实际产物时，声明 `capability.invoke` 并在注册阶段捕获
 `registrar.get_capability_port()`，执行中 `await port.invoke(capability_id, arguments)`。
 返回真实 `CapabilityResult`：成功时 `content["artifacts"]` 为有序生成文件句柄，
@@ -98,9 +103,9 @@ content。用它创建 `ManagedArtifactDraft(path=...)` 后保持文件到本次
 
 ## 命名连接与既有模型设置
 
-需要现有生图连接时，显式声明 `connection.image_generation.read`，注册时捕获
-`registrar.get_connection_port()`；只在正常 capability 调用中
-`await port.resolve("image_generation")`。返回 `PluginConnectionResult` 是私有配置值，
+需要现有生图连接时，显式声明 `connection.image_generation.read`，在正常调用中使用
+公开 SDK 的 `await ctx.connections.resolve("image_generation")`；旧 registrar 端口兼容由
+[宿主连接端口](../companion_v01/plugins/docs/host_services.md#connections)说明。返回 `PluginConnectionResult` 是私有配置值，
 不是可以放入 capability content 的结果。密钥/URL 不进 repr，且不得写日志、prompt、
 descriptor、产物、命令参数或完成事件。宿主只投影这个连接所需字段，不提供任意配置查询。
 
@@ -119,3 +124,5 @@ descriptor、产物、命令参数或完成事件。宿主只投影这个连接�
 ## 真实闭环验收
 
 单个组件通过不代表插件可用。回归必须覆盖全新源码项目从 stage 到 install、active 和真实 capability/command/event/background 行为。运行时未尝试某个插件时不能将其报告为 activation_failed，目标插件没有进入候选 generation 时也不能报告安装成功。
+
+按改动选择 `tests.test_plugin_installation` 的源码测试用例、`tests.test_plugin_candidate_activation_gate`、`tests.test_plugin_turn_requests` 和 `scripts/verify_plugin_sdk_docs.py`；它们的本地替身与独立进程成绩不代替真实 QQ／桌宠、外部 provider 或计费模型验收。

@@ -7,13 +7,25 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
-from ..deployment_security import AdminWriteAuth
-from ..project_workspace import ProjectWorkspaceError
+from companion_v01.channels.desktop.delivery.urls import decorate_desktop_workspace_urls
+from companion_v01.channels.desktop.identity import (
+    resolve_character_pack_id_from_form_or_query,
+    resolve_character_pack_id_from_payload,
+    resolve_identity_from_form_or_query,
+)
+from companion_v01.channels.desktop.inbound.attachments import (
+    desktop_workspace_import_staging_root,
+    safe_upload_filename,
+    safe_workspace_upload_filename,
+)
+from companion_v01.channels.desktop.views.materials import build_desktop_audio_attachment_payload
+
+from companion_v01.host.security.deployment import AdminWriteAuth
+from ..project_workspaces.contracts import ProjectWorkspaceError
 
 
 LogEvent = Callable[..., None]
@@ -180,7 +192,7 @@ def build_desktop_pet_router(
         authorization = desktop_admin_auth.authorize(request)
         if not authorization.ok:
             return JSONResponse({"ok": False, "reason": authorization.reason}, status_code=authorization.status_code)
-        from ..care_shop_settings import (
+        from companion_v01.care.shop_settings import (
             SHOP_ERROR_REASONS,
             create_shop_item,
             delete_shop_item,
@@ -207,7 +219,7 @@ def build_desktop_pet_router(
             else:
                 raise ValueError("invalid_shop_action")
             if result.get("ok"):
-                from ..shop_artwork import artwork_url
+                from companion_v01.care.artwork import artwork_url
                 result["items"] = [{**item, "image_url": artwork_url(service, pack_id, item)}
                                    for item in result.get("items", [])]
             return JSONResponse(result, status_code=200 if result.get("ok") else 409,
@@ -764,12 +776,16 @@ def build_desktop_pet_router(
         if isinstance(payload, dict):
             activity = payload.get("activity") or payload.get("desktop_activity") or payload.get("current_activity")
         try:
-            result = await asyncio.to_thread(
-                engine.prepare_desktop_music_timeline,
-                profile_user_id=profile_user_id,
-                session_id=session_id,
-                activity=activity if isinstance(activity, dict) else None,
-            )
+            music = getattr(engine, "music_feature", None)
+            if music is None:
+                result = {"ok": False, "error": "timeline_service_unavailable", "timeline": None}
+            else:
+                result = await asyncio.to_thread(
+                    music.prepare_timeline,
+                    profile_user_id=profile_user_id,
+                    session_id=session_id,
+                    activity=activity if isinstance(activity, dict) else None,
+                )
         except Exception as exc:
             runtime_metrics.observe_request(
                 "desktop_pet_music_timeline_prepare",
@@ -816,60 +832,16 @@ def build_desktop_pet_router(
     return router
 
 
-def resolve_identity_from_form_or_query(request: Request, form) -> tuple[str, str]:
-    session_id = str(
-        form.get("user_id")
-        or form.get("session_id")
-        or request.query_params.get("user_id")
-        or request.query_params.get("session_id")
-        or "default_session"
-    )
-    profile_user_id = str(form.get("real_user_id") or request.query_params.get("real_user_id") or session_id)
-    return session_id, profile_user_id
 
 
-def resolve_character_pack_id_from_payload(payload: dict[str, Any]) -> str:
-    for key in ("character_pack_id", "characterPackId", "character_pack"):
-        value = str((payload or {}).get(key) or "").strip()
-        if value:
-            return value
-    return ""
 
 
-def resolve_character_pack_id_from_form_or_query(request: Request, form) -> str:
-    for key in ("character_pack_id", "characterPackId", "character_pack"):
-        value = str(form.get(key) or request.query_params.get(key) or "").strip()
-        if value:
-            return value
-    return ""
 
 
-def safe_upload_filename(value: str) -> str:
-    name = Path(str(value or "").replace("\\", "/")).name.strip()
-    if not name:
-        return "akane_audio.mp3"
-    cleaned = "".join(ch for ch in name if ch not in {"\x00", "\r", "\n"}).strip()
-    return cleaned[:180] or "akane_audio.mp3"
 
 
-def safe_workspace_upload_filename(value: str | None) -> str:
-    name = Path(str(value or "").replace("\\", "/")).name.strip().strip(".")
-    cleaned = "".join(
-        "_" if ch in {'<', '>', ':', '"', '/', "\\", '|', '?', '*'} or ord(ch) < 32 else ch
-        for ch in name
-    ).strip().strip(".")
-    return cleaned[:180] or "file"
 
 
-def desktop_workspace_import_staging_root(engine: Any) -> Path:
-    runtime_layout = getattr(engine, "runtime_layout", None)
-    if runtime_layout is not None:
-        cache_root = Path(runtime_layout.cache_dir)
-    else:
-        cache_root = Path(getattr(engine, "base_dir", "users_data")).resolve().parent / "cache"
-    staging_root = (cache_root / "desktop_pet" / "workspace_import").resolve()
-    staging_root.mkdir(parents=True, exist_ok=True)
-    return staging_root
 
 
 async def desktop_artifact_file_response(
@@ -905,98 +877,3 @@ async def desktop_artifact_file_response(
         filename=record.file_name,
         headers=record.transfer_headers(),
     )
-
-
-def coerce_optional_int(value) -> int | None:
-    try:
-        number = int(float(value))
-    except Exception:
-        return None
-    return number if number > 0 else None
-
-
-def build_desktop_audio_attachment_payload(
-    item: dict,
-    *,
-    session_id: str,
-    profile_user_id: str,
-) -> dict:
-    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
-    media_info = detail.get("media_info") if isinstance(detail.get("media_info"), dict) else {}
-    handle = str(item.get("attachment_handle") or item.get("attachment_id") or "").strip()
-    title = str(item.get("summary_title") or item.get("origin_name") or handle or "未命名音频").strip()
-    path_handle = quote(handle, safe="")
-    query = (
-        f"user_id={quote(str(session_id), safe='')}"
-        f"&real_user_id={quote(str(profile_user_id), safe='')}"
-    )
-    return {
-        "attachment_id": str(item.get("attachment_id") or ""),
-        "handle": handle,
-        "source_id": handle,
-        "title": title,
-        "origin_name": str(item.get("origin_name") or ""),
-        "mime_type": str(item.get("mime_type") or ""),
-        "file_ext": str(item.get("file_ext") or ""),
-        "size_bytes": int(item.get("file_size") or 0),
-        "duration_seconds": media_info.get("duration_seconds"),
-        "status": str(item.get("status") or ""),
-        "url": f"/desktop-pet/attachments/{path_handle}/content?{query}",
-    }
-
-
-def decorate_desktop_workspace_urls(
-    payload: dict,
-    *,
-    session_id: str,
-    profile_user_id: str,
-) -> None:
-    if not isinstance(payload, dict):
-        return
-    sections = payload.get("sections") if isinstance(payload.get("sections"), dict) else {}
-    decorate_desktop_workspace_attachment_urls(
-        list(sections.get("files") or []),
-        session_id=session_id,
-        profile_user_id=profile_user_id,
-    )
-    decorate_desktop_workspace_generated_urls(
-        list(sections.get("outputs") or []),
-        session_id=session_id,
-        profile_user_id=profile_user_id,
-    )
-
-
-def decorate_desktop_workspace_attachment_urls(
-    items: list,
-    *,
-    session_id: str,
-    profile_user_id: str,
-) -> None:
-    query = (
-        f"user_id={quote(str(session_id), safe='')}"
-        f"&real_user_id={quote(str(profile_user_id), safe='')}"
-    )
-    for item in list(items or []):
-        if not isinstance(item, dict) or not item.get("can_open"):
-            continue
-        handle = str(item.get("handle") or item.get("id") or "").strip()
-        if handle:
-            item["url"] = f"/desktop-pet/workspace/attachments/{quote(handle, safe='')}/content?{query}"
-
-
-def decorate_desktop_workspace_generated_urls(
-    items: list,
-    *,
-    session_id: str,
-    profile_user_id: str,
-) -> None:
-    query = (
-        f"user_id={quote(str(session_id), safe='')}"
-        f"&real_user_id={quote(str(profile_user_id), safe='')}"
-    )
-    for item in list(items or []):
-        if not isinstance(item, dict) or not item.get("can_open"):
-            continue
-        handle = str(item.get("handle") or item.get("id") or "").strip()
-        if handle:
-            item["url"] = f"/desktop-pet/workspace/generated/{quote(handle, safe='')}/content?{query}"

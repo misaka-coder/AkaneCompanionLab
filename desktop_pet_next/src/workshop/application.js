@@ -18,7 +18,7 @@ import { createContextLibraryController } from "./context-libraries.js";
 import { createStoryController } from "./stories.js";
 import { createWorkshopState } from "./state.js";
 import { createWorkshopBackendClient } from "./transport.js";
-import { SETTINGS_COMMAND_EVENT, SETTINGS_SNAPSHOT_EVENT } from "../control-center/event-bridge.js";
+import { SETTINGS_COMMAND_EVENT, SETTINGS_SNAPSHOT_EVENT } from "../shared/settings-events.js";
 import { createWorkshopElements } from "./elements.js";
 
 // Each window owns its state and controllers. Deferred callbacks connect controllers

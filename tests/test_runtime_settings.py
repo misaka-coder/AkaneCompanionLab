@@ -7,11 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.runtime_settings import BotSettingsView
-from companion_v01.tts_connection_source import resolve_tts_connection
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.configuration.runtime import BotSettingsView
+from companion_v01.voice.tts.connections import resolve_tts_connection
 from companion_v01.store import MemoryStore
-from companion_v01.vision_service import VisionObservationService
+from companion_v01.vision.service import VisionObservationService
 
 
 class BotSettingsViewTests(unittest.TestCase):
@@ -33,7 +33,8 @@ class BotSettingsViewTests(unittest.TestCase):
             gpt_sovits_text_split_method="cut0",
         )
 
-        from companion_v01.local_capability_config import save_provider_config, save_voice_profile_config
+        from companion_v01.capabilities.configuration.providers import save_provider_config
+        from companion_v01.capabilities.configuration.voice_profiles import save_voice_profile_config
         with tempfile.TemporaryDirectory() as directory:
             save_provider_config(base_dir=directory, profile_user_id="owner", provider_id="provider.tts.gpt_sovits.local",
                 payload={"enabled": True, "endpoint": "http://127.0.0.1:18001"})
@@ -73,7 +74,6 @@ class BotSettingsViewTests(unittest.TestCase):
             VISION_REQUEST_TIMEOUT=45,
             VISION_PROMPT_VERSION="v2",
             VISION_AUTO_SCENE_OBSERVE=False,
-            VISION_AUTO_GIFT_OBSERVE=True,
             VISION_AUTO_OUTFIT_OBSERVE=False,
             VISION_MAX_IMAGE_BYTES=1024 * 1024,
             IMAGE_GENERATION_ENABLED=True,
@@ -179,6 +179,7 @@ class BotSettingsViewTests(unittest.TestCase):
         self.assertEqual(updated.chat_api_key, "provider-key")
         self.assertEqual(updated.aux_model_name, "provider-chat")
         self.assertEqual(updated.vision_model_name, "provider-vision")
+        self.assertFalse(updated.standalone_vision)
         self.assertEqual(updated.chat_api_protocol, "responses")
         self.assertEqual(updated.llm_chat_reasoning_effort, "")
 
@@ -213,6 +214,7 @@ class BotSettingsViewTests(unittest.TestCase):
         self.assertEqual(updated.vision_api_key, "vision-key")
         self.assertEqual(updated.vision_base_url, "https://api.akane.win/v1")
         self.assertEqual(updated.vision_model_name, "gemini-3.5-flash")
+        self.assertTrue(updated.standalone_vision)
         self.assertEqual(updated.vision_api_protocol, "openai")
 
     def test_model_service_standalone_vision_falls_back_to_protocol(self) -> None:
@@ -334,8 +336,11 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
     def test_omitted_summary_model_uses_session_chat_route_after_switch_and_reload(self) -> None:
         captured = []
         with tempfile.TemporaryDirectory() as temp_dir, patch(
-            "companion_v01.llm_runtime.build_llm_client",
+            "companion_v01.model_runtime.runtime.build_llm_client",
             side_effect=lambda **kwargs: SimpleNamespace(route=kwargs["base_url"]),
+        ), patch(
+            "companion_v01.model_runtime.calls.api.collect_memcore_json",
+            side_effect=lambda _runtime, **kwargs: captured.append(kwargs["bundle"]) or {"summary": "ok"},
         ):
             runtime = LLMRuntime(
                 settings=BotSettingsView(chat_model_name="chat-default", chat_base_url="https://chat.example/v1"),
@@ -346,7 +351,6 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
                 ),
                 log_dir=temp_dir,
             )
-            runtime._call_json = lambda **kwargs: captured.append(kwargs["bundle"]) or {"summary": "ok"}
             self.assertIsNone(runtime.memcore_summary)
             runtime.call_memcore_json(system_prompt="s", user_prompt="u", fallback={}, chat_model_override="session-pro")
             runtime.call_memcore_json(system_prompt="s", user_prompt="u", fallback={})
@@ -362,7 +366,7 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
 
     def test_explicit_summary_model_without_separate_route_reuses_current_chat_client(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir, patch(
-            "companion_v01.llm_runtime.build_llm_client", side_effect=lambda **_kwargs: SimpleNamespace(),
+            "companion_v01.model_runtime.runtime.build_llm_client", side_effect=lambda **_kwargs: SimpleNamespace(),
         ):
             runtime = LLMRuntime(settings=BotSettingsView(chat_model_name="chat"),
                 config_module=SimpleNamespace(MEMCORE_SUMMARY_MODEL_NAME="gemini-3.1-pro-high"), log_dir=temp_dir)
@@ -384,7 +388,8 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
         self.assertEqual(bundle.model, "summary-model")
 
     def test_memcore_summary_prefers_complete_host_dedicated_route(self) -> None:
-        runtime = LLMRuntime.__new__(LLMRuntime)
+        from tests.test_multimodal_routing import _runtime
+        runtime = _runtime()
         runtime.settings = BotSettingsView(
             chat_api_key="chat-key",
             chat_base_url="https://api.pinaic.com/v1",
@@ -404,7 +409,7 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
             calls.append(dict(kwargs))
             return SimpleNamespace()
 
-        with patch("companion_v01.llm_runtime.build_llm_client", side_effect=fake_build_llm_client):
+        with patch("companion_v01.model_runtime.runtime.build_llm_client", side_effect=fake_build_llm_client):
             bundle = runtime._build_memcore_summary_bundle()
 
         self.assertEqual(bundle.model, "deepseek-v4-pro")
@@ -423,27 +428,27 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
         self.assertEqual(bundle.client._akane_bundle_role, "memcore_summary")
 
     def test_memcore_json_explicit_route_ignores_session_chat_model(self) -> None:
-        runtime = LLMRuntime.__new__(LLMRuntime)
-        runtime._bundle_lock = __import__("threading").RLock()
+        from tests.test_multimodal_routing import _runtime
+        runtime = _runtime()
         runtime.memcore_summary = SimpleNamespace(client=object(), model="gpt-5.6-luna")
         runtime.chat = SimpleNamespace(client=object(), model="chat-model")
         runtime._record_metric = lambda *_args, **_kwargs: None
         captured: dict[str, object] = {}
 
-        def fake_call_json(**kwargs):
+        def fake_collect(_runtime, **kwargs):
             captured.update(kwargs)
             return {"summary": "ok"}
 
-        runtime._call_json = fake_call_json
-        runtime.call_memcore_json(
-            system_prompt="system",
-            user_prompt="user",
-            fallback={"summary": ""},
-            chat_model_override="session-pro",
-        )
+        with patch("companion_v01.model_runtime.calls.api.collect_memcore_json", side_effect=fake_collect):
+            runtime.call_memcore_json(
+                system_prompt="system",
+                user_prompt="user",
+                fallback={"summary": ""},
+                chat_model_override="session-pro",
+            )
 
         self.assertIs(captured["bundle"], runtime.memcore_summary)
-        self.assertEqual(captured["request_timeout_s"], 30.0)
+        self.assertEqual(captured["payload"]["timeout"], 30.0)
 
     def test_two_runtime_instances_build_clients_from_their_own_settings(self) -> None:
         settings_a = BotSettingsView(
@@ -473,7 +478,7 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
             return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace()))
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("companion_v01.llm_runtime.build_llm_client", side_effect=fake_build_llm_client):
+            with patch("companion_v01.model_runtime.runtime.build_llm_client", side_effect=fake_build_llm_client):
                 runtime_a = LLMRuntime(
                     settings=settings_a,
                     log_dir=Path(temp_dir) / "a",
@@ -501,6 +506,68 @@ class LLMRuntimeSettingsIsolationTests(unittest.TestCase):
         self.assertEqual(runtime_a.aux.model, "aux-a-model")
         self.assertEqual(runtime_b.aux.model, "aux-b-model")
 
+    def test_chat_request_timeout_flows_from_config_model_service_and_overlay_to_chat_bundle(self) -> None:
+        from companion_v01.configuration.models.contracts import DEFAULT_TIMEOUT_SECONDS, ModelServiceSettings
+        from companion_v01.configuration.models.mapping import (
+            apply_model_service_settings,
+            effective_settings_from_config,
+            effective_settings_from_runtime_settings,
+        )
+
+        self.assertEqual(DEFAULT_TIMEOUT_SECONDS, 300)
+        self.assertEqual(BotSettingsView().chat_request_timeout, 300.0)
+
+        cfg = SimpleNamespace(
+            CHAT_API_KEY="k",
+            CHAT_BASE_URL="https://chat.example/v1",
+            CHAT_MODEL_NAME="gemini-4-neon-xhigh",
+            CHAT_API_PROTOCOL="openai",
+            LLM_CHAT_REQUEST_TIMEOUT=420.0,
+            VISION_REQUEST_TIMEOUT=60.0,
+        )
+        from_cfg = BotSettingsView.from_config(cfg)
+        self.assertEqual(from_cfg.chat_request_timeout, 420.0)
+        self.assertEqual(from_cfg.public_snapshot()["chat"]["request_timeout"], 420.0)
+        self.assertEqual(effective_settings_from_config(cfg).timeout_seconds, 420)
+        self.assertEqual(effective_settings_from_runtime_settings(from_cfg).timeout_seconds, 420)
+
+        model_settings = ModelServiceSettings(
+            provider_id="openai_compatible",
+            protocol="openai",
+            base_url="https://chat.example/v1",
+            api_key="k",
+            chat_model="gemini-4-neon-xhigh",
+            timeout_seconds=600,
+        )
+        with_model = from_cfg.with_model_service(model_settings)
+        self.assertEqual(with_model.chat_request_timeout, 600.0)
+        self.assertEqual(effective_settings_from_runtime_settings(with_model).timeout_seconds, 600)
+
+        overlaid = with_model.overlay({"chat_request_timeout": 240})
+        self.assertEqual(overlaid.chat_request_timeout, 240.0)
+
+        target_cfg = SimpleNamespace()
+        apply_model_service_settings(target_cfg, model_settings)
+        self.assertEqual(target_cfg.LLM_CHAT_REQUEST_TIMEOUT, 600.0)
+
+        calls: list[dict[str, object]] = []
+
+        def fake_build_llm_client(**kwargs: object) -> SimpleNamespace:
+            calls.append(dict(kwargs))
+            return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace()))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("companion_v01.model_runtime.runtime.build_llm_client", side_effect=fake_build_llm_client):
+                LLMRuntime(
+                    settings=with_model,
+                    log_dir=Path(temp_dir),
+                    instance_id="timeout-test",
+                    config_module=SimpleNamespace(),
+                )
+
+        chat_call = next(call for call in calls if call["base_url"] == "https://chat.example/v1" and call["timeout"] == 600.0)
+        self.assertEqual(chat_call["timeout"], 600.0)
+
 
 class VisionSettingsIsolationTests(unittest.TestCase):
     def test_two_vision_services_build_clients_from_their_own_settings(self) -> None:
@@ -523,7 +590,7 @@ class VisionSettingsIsolationTests(unittest.TestCase):
             return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace()))
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("companion_v01.vision_service.build_llm_client", side_effect=fake_build_llm_client):
+            with patch("companion_v01.vision.client.build_llm_client", side_effect=fake_build_llm_client):
                 service_a = VisionObservationService(
                     Path(temp_dir) / "a",
                     store=MemoryStore(Path(temp_dir) / "db-a"),

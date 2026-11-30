@@ -5,10 +5,12 @@ import unittest
 from pathlib import Path
 
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.capability_registry import ExecutorBroker
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_workflow_jobs import HostWorkflowJobRuntime, WorkflowJobAssetStore
-from companion_v01.local_workflow_execution import WorkflowExecutionAsset
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.workflows.runtime import HostWorkflowJobRuntime
+from companion_v01.jobs.workflows.assets import WorkflowJobAssetStore
+from capcore_adapter_comfyui.execution import WorkflowExecutionAsset
 
 
 class _HoldingBackgroundTasks:
@@ -51,7 +53,7 @@ class HostWorkflowJobRuntimeTests(unittest.TestCase):
     owner = HostJobOwner("profile", "session")
 
     def test_resource_limit_prevents_runner_and_reaches_public_job(self):
-        from companion_v01.execution_resource_policy import ExecutionResourcePolicy
+        from companion_v01.execution.policies.limits import ExecutionResourcePolicy
         with tempfile.TemporaryDirectory() as temp_dir:
             store = HostJobStore(Path(temp_dir) / "jobs.db")
             assets = WorkflowJobAssetStore(Path(temp_dir) / "assets")

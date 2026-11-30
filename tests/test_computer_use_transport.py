@@ -7,28 +7,29 @@ from types import SimpleNamespace
 import unittest
 from fastapi.testclient import TestClient
 from companion_v01.computer_use.contracts import COMPUTER_USE_TOOL_SPEC
-from companion_v01.computer_use.session import scope_key
-from companion_v01.executor_broker import ExecutorBroker
-from companion_v01.capability_registry import CapabilityRegistry
-from companion_v01.client_protocol import ClientProtocolContext, ClientMode
-from companion_v01.desktop_satellite import DesktopSatelliteService
-from companion_v01.tool_handlers.computer_use import ComputerUseToolHandler
-from companion_v01.engine_services.tool_rounds import resolve_capability_selection
-from companion_v01.capability_exposure import route_invocation
-from companion_v01.tool_orchestration_engine import normalize_tool_invocation, execute_tool_invocation
-from companion_v01.personal_browser_contract import PERSONAL_BROWSER_SPEC
-from companion_v01.personal_browser import PersonalBrowserBackend
-from companion_v01.tool_handlers.core import ToolExecutionContext
+from companion_v01.execution.desktop.context import scope_key
+from companion_v01.execution.broker.service import ExecutorBroker
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.channels.protocol import ClientProtocolContext, ClientMode
+from companion_v01.channels.desktop.satellite.service import DesktopSatelliteService
+from companion_v01.tools.handlers.computer_use import ComputerUseToolHandler
+from companion_v01.tools.exposure.resolution import resolve_capability_selection
+from companion_v01.tools.exposure.projection import route_invocation
+from companion_v01.tools.protocol.parsing import normalize_tool_invocation
+from companion_v01.tools.execution.dispatch import execute_tool_invocation
+from companion_v01.browser.personal.contracts import PERSONAL_BROWSER_SPEC
+from companion_v01.browser.personal.backend import PersonalBrowserBackend
+from companion_v01.tools.contracts import ToolExecutionContext
 import tests.test_desktop_satellite_local_capabilities as fixtures
 import tests.test_computer_use as images
 
 
 class ComputerUseTransportTests(unittest.TestCase):
     def test_full_access_owner_policy_crosses_real_wire_for_send_and_resume(self):
-        from companion_v01.computer_use.dispatch import dispatch
-        from companion_v01.computer_use.session import dispatch_scope
-        from companion_v01.local_capability_config import save_capability_approval_mode
-        from companion_v01.tool_invocation import ToolInvocation
+        from companion_v01.execution.desktop.dispatch import dispatch
+        from companion_v01.execution.desktop.context import dispatch_scope
+        from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
+        from companion_v01.tools.protocol.invocation import ToolInvocation
         from unittest.mock import Mock
         service = DesktopSatelliteService(instance_id="device", token="fixture")
         broker = ExecutorBroker(service)
@@ -82,9 +83,9 @@ class ComputerUseTransportTests(unittest.TestCase):
                 self.assertEqual(store.mock_calls, [])
 
     def test_workflow_plan_and_checkpoint_cross_real_satellite_frames(self):
-        from companion_v01.computer_use.dispatch import dispatch
-        from companion_v01.computer_use.session import dispatch_scope
-        from companion_v01.tool_invocation import ToolInvocation
+        from companion_v01.execution.desktop.dispatch import dispatch
+        from companion_v01.execution.desktop.context import dispatch_scope
+        from companion_v01.tools.protocol.invocation import ToolInvocation
         from tests.test_computer_use_workflow import ComputerUseWorkflowTests
         service=DesktopSatelliteService(instance_id="device",token="fixture")
         broker=ExecutorBroker(service)
@@ -135,7 +136,10 @@ class ComputerUseTransportTests(unittest.TestCase):
                     # Reject through the real loaded route before touching the
                     # live broker, then prove a corrected call can still run.
                     from unittest.mock import patch
-                    from companion_v01.tool_invocation import TOOL_SOURCE_FIELD, NATIVE_OPENAI
+                    from companion_v01.tools.protocol.invocation import (
+                        TOOL_SOURCE_FIELD,
+                        NATIVE_OPENAI,
+                    )
                     bad = {"action":"run_actions", "control_session_id":"test-session", "device_epoch":registered["lease_epoch"],
                            "observation_id":"test-observation", "screenshot_id":"test-shot",
                            "actions":[{"action":"click","x":1,"y":2},{"action":"type_text","text":"synthetic\ntext"}]}

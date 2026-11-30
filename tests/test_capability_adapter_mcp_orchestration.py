@@ -8,14 +8,15 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.capability_approval import CapabilityApprovalStore
-from companion_v01.local_capability_config import get_mcp_server_runtime_config, save_capability_approval_mode
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
+from companion_v01.capabilities.configuration.mcp import get_mcp_server_runtime_config
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01 import tool_orchestration_engine
-from companion_v01.engine_services.tool_rounds import build_mcp_adapter_tool_handlers
-from companion_v01.native_tool_schema import build_openai_native_tool_specs
-from companion_v01.tool_invocation import (
+
+from companion_v01.tools.exposure.providers import build_mcp_adapter_tool_handlers
+from companion_v01.tools.protocol.schema import build_openai_native_tool_specs
+from companion_v01.tools.protocol.invocation import (
     NATIVE_OPENAI,
     NATIVE_TOOL_CALL_FIELD,
     TOOL_CAPABILITY_SELECTION_FIELD,
@@ -24,9 +25,14 @@ from companion_v01.tool_invocation import (
     TOOL_MODEL_NAME_FIELD,
     TOOL_SOURCE_FIELD,
 )
-from companion_v01.tool_handlers.mcp_management import InvokeMcpToolHandler
-from companion_v01.tool_runtime import BaseToolHandler, ToolExecutionResult, ToolExecutionContext
+from companion_v01.tools.handlers.mcp_management import InvokeMcpToolHandler
+from companion_v01.tools.contracts import BaseToolHandler, ToolExecutionResult, ToolExecutionContext
 
+
+
+from companion_v01.tools.execution.preparation import (
+    validate_tool_call as _tool_orchestration_engine_validate_tool_call,
+)
 
 class StubStore:
     def list_attachment_inbox_items(self, **kwargs):
@@ -175,7 +181,7 @@ class CapabilityAdapterMcpOrchestrationTests(unittest.TestCase):
             routed_selection = call[TOOL_CAPABILITY_SELECTION_FIELD]
             self.assertIn("mcp.demo.echo", routed_selection.tool_names)
             self.assertNotIn("mcp.demo.echo", routed_selection.schema_tool_names)
-            validation = tool_orchestration_engine.validate_legacy_tool_call(
+            validation = _tool_orchestration_engine_validate_tool_call(
                 engine,
                 call,
                 client_context=context(),
@@ -402,7 +408,7 @@ class CapabilityAdapterMcpOrchestrationTests(unittest.TestCase):
             self.assertNotIn("mcp.demo.echo", dispatch_selection.schema_tool_names)
             self.assertNotIn("mcp.demo.echo", dispatch_selection.native_tool_names)
             self.assertIn("mcp.demo.echo", selection.tool_names)
-            validation = tool_orchestration_engine.validate_legacy_tool_call(
+            validation = _tool_orchestration_engine_validate_tool_call(
                 engine,
                 call,
                 client_context=context(),
@@ -436,7 +442,7 @@ class CapabilityAdapterMcpOrchestrationTests(unittest.TestCase):
             )
             self.assertEqual(rejections, [])
             self.assertEqual(len(calls), 1)
-            validation = tool_orchestration_engine.validate_legacy_tool_call(
+            validation = _tool_orchestration_engine_validate_tool_call(
                 engine,
                 calls[0],
                 client_context=context(),
@@ -486,7 +492,7 @@ class CapabilityAdapterMcpOrchestrationTests(unittest.TestCase):
             )
             self.assertEqual(rejections, [])
             self.assertEqual(len(calls), 1)
-            validation = tool_orchestration_engine.validate_legacy_tool_call(
+            validation = _tool_orchestration_engine_validate_tool_call(
                 engine,
                 calls[0],
                 client_context=context(),
@@ -611,22 +617,31 @@ mcpServers:
             self.assertEqual(pending["pendingCount"], 1)
             self.assertEqual(pending["approvalRequests"][0]["requestId"], request_id)
 
-    def test_prompt_instruction_redacts_secret_and_local_path(self) -> None:
+    def test_native_exposure_redacts_secret_and_local_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir, patch("config.DATA_DIR", temp_dir):
             write_profile_config(
                 Path(temp_dir), "alice", prompt_exposed=True, allowlist=["echo"],
                 activation_mode="pinned", pinned_tools=["echo"],
             )
-            prompt = build_engine(Path(temp_dir))._build_tool_prompt_context(
+            engine = build_engine(Path(temp_dir))
+            prompt = engine._build_tool_prompt_context(
                 allow_tool_call=True,
                 client_context=context(),
                 profile_user_id="alice",
                 session_id="s1",
             )
-            self.assertIn("mcp.demo.echo", prompt)
+            handlers = engine._resolve_tool_handlers(
+                client_context=context(),
+                profile_user_id="alice",
+                session_id="s1",
+            )
+            # Exposure is a schema decision now; the round prompt carries no
+            # tool contract and therefore no adapter secret or local path.
+            self.assertIn("mcp.demo.echo", handlers)
+            self.assertIn("web_search", handlers)
+            self.assertNotIn("mcp.demo.echo", prompt)
             self.assertNotIn("token=secret", prompt)
             self.assertNotIn("C:/Users/Akane", prompt)
-            self.assertIn("web_search", prompt)
 
 
 if __name__ == "__main__":

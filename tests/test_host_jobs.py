@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
 from companion_v01.store import MemoryStore
 
 
@@ -234,7 +235,7 @@ class HostJobStoreTests(unittest.TestCase):
                                error="worker_failed", retryable=outcome == "retryable")
                 job = store.get(created["job_id"], owner=self.owner)
                 self.assertEqual(job.status, "succeeded" if outcome == "succeeded" else "failed")
-                self.assertEqual(job.completion_status, "pending")
+                self.assertEqual(job.completion_status, "silent")
                 self.assertEqual(store.pending_job_ids(), [])
 
     def test_restart_preserves_unstarted_jobs_and_silent_policy_across_sources(self) -> None:
@@ -261,7 +262,7 @@ class HostJobStoreTests(unittest.TestCase):
             created = store.create(
                 owner=self.owner,
                 capability_source="execution",
-                capability_id="exec_run",
+                capability_id="run_command",
                 payload={"run_id": "execrun_test"},
                 idempotency_key="execrun_test",
                 argument_fingerprint="sha256:test",

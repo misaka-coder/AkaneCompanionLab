@@ -3,7 +3,10 @@ from __future__ import annotations
 import time
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from ...local_capability_config import get_approval_policy_config, save_capability_approval_mode
+from companion_v01.capabilities.configuration.approval import (
+    get_approval_policy_config,
+    save_capability_approval_mode,
+)
 from .context import CapabilityRouteContext
 from .common import (
     _read_json_object,

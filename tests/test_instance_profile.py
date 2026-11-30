@@ -8,11 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from companion_v01.instance_profile import (
-    InstanceProfileError,
-    instance_context_from_request,
-    resolve_instance_context,
-)
+from companion_v01.instances.profiles import InstanceProfileError, instance_context_from_request, resolve_instance_context
 
 
 VALID_MANIFEST = """\

@@ -4,8 +4,8 @@ from __future__ import annotations
 import threading
 import unittest
 
-from companion_v01.llm_runtime import ModelRequestCancelled
-from companion_v01.turn_coordination import cancellation_scope
+from companion_v01.model_runtime.requests.cancellation import ModelRequestCancelled
+from companion_v01.agent.controls.cancellation import cancellation_scope
 from tests import test_tool_completion_restart as fixtures
 
 
@@ -22,6 +22,24 @@ class RestartedCompletionRequestGuardTests(unittest.TestCase):
         fixture.freeze_before_restart()
         fixture.restart()
         return job
+
+    def plugin_result_after_restart(self, *, mode):
+        from akane_plugin.results import Result
+        fixture = self.fixture
+        job, result = fixture.managed_result(capability_result=Result(
+            value={"artifact": "fixture.png"}, followup="none"))
+        fixture.record_result(job, result)
+        fixture.freeze_before_restart()
+        fixture.restart()
+        fixture.run_restored(mode=mode)
+        self.assertTrue(fixture.requests, "the restored result must reach the model transport")
+        fixture.assert_consumed(job)
+
+    def test_plugin_result_followup_reaches_sync_model_after_restart(self):
+        self.plugin_result_after_restart(mode="sync")
+
+    def test_plugin_result_followup_reaches_streaming_model_after_restart(self):
+        self.plugin_result_after_restart(mode="stream")
 
     def test_provider_failure_does_not_consume_restored_result(self):
         job = self.restored_result()
@@ -61,7 +79,7 @@ class RestartedCompletionRequestGuardTests(unittest.TestCase):
         self.assertEqual([job.job_id for job in fixture.published], [unseen.job_id])
 
     def test_request_content_without_owned_projection_cannot_restore_receipt(self):
-        from companion_v01.host_tool_job_runtime.request_receipts import request_completion_jobs
+        from companion_v01.agent.completions.request_receipts import request_completion_jobs
         job = self.restored_result()
         fixture = self.fixture
         engine = fixture.build_engine()
@@ -76,12 +94,12 @@ class RestartedCompletionRequestGuardTests(unittest.TestCase):
         fixture.assert_unread(job)
 
     def test_running_query_does_not_consume_a_job_that_finished_later(self):
-        from companion_v01.tool_handlers.core import ToolExecutionResult
+        from companion_v01.tools.contracts import ToolExecutionResult
         fixture = self.fixture
         job, _ = fixture.managed_result()
-        query_result = ToolExecutionResult(tool_type="exec_status",
+        query_result = ToolExecutionResult(tool_type="read_task_output",
             followup_context=f"job_id={job.job_id}; tool=project_inspect; status=running\nstill working")
-        fixture.record_result(job, query_result, name="exec_status", call_id="running-status-query",
+        fixture.record_result(job, query_result, name="read_task_output", call_id="running-status-query",
                               arguments={"run_id": job.job_id})
         fixture.freeze_before_restart()
         fixture.restart()
@@ -89,13 +107,13 @@ class RestartedCompletionRequestGuardTests(unittest.TestCase):
         fixture.assert_unread(job)
 
     def test_generic_running_query_remains_unread(self):
-        from companion_v01.tool_handlers.core import ToolExecutionResult
+        from companion_v01.tools.contracts import ToolExecutionResult
         fixture = self.fixture
         job, _ = fixture.managed_result()
-        query_result = ToolExecutionResult(tool_type="exec_status",
+        query_result = ToolExecutionResult(tool_type="read_task_output",
             followup_context=f"job_id={job.job_id}; tool=project_inspect; status=running\nstill working")
         fixture.record_result(job, query_result, name="capability_invoke", call_id="wrapped-running-query",
-            arguments={"capability_id": "exec_status", "arguments": {"run_id": job.job_id}})
+            arguments={"capability_id": "read_task_output", "arguments": {"run_id": job.job_id}})
         fixture.freeze_before_restart()
         fixture.restart()
         fixture.run_restored()

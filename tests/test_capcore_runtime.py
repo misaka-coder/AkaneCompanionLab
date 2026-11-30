@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import tempfile
 import unittest
 
-from companion_v01.capcore_runtime import (
+from companion_v01.capabilities.authorization.permissions import (
     approval_policy_for_capability,
     approval_policy_for_profile,
     approval_required_event,
@@ -13,7 +13,7 @@ from companion_v01.capcore_runtime import (
     resolve_permission_for_profile,
     sanitize_permission_preview,
 )
-from companion_v01.local_capability_config import save_capability_approval_modes
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
 
 
 class CapcoreRuntimeTests(unittest.TestCase):

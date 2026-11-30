@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from companion_v01.tool_runtime import ToolExecutionContext
+from companion_v01.tools.contracts import ToolExecutionContext
 from scripts.tools.run_native_web_search_smoke import (
     SmokeBrowseMemoryHandler,
     SmokeInspectMediaInfoHandler,

@@ -14,16 +14,16 @@ import pytest
 
 
 # --- Import the functions we want to test ---
-from companion_v01.final_output_engine import normalize_activity_action
-from companion_v01.client_protocol import (
+from companion_v01.replies.fields import normalize_activity_action
+from companion_v01.channels.protocol import (
     ClientMode,
     ClientCapability,
     ClientProtocolContext,
     normalize_client_capabilities,
     default_capabilities_for_mode,
 )
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.prompt_profiles import PromptProfileRegistry
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.prompts.profiles import PromptProfileRegistry
 
 
 class TestNormalizeActivityAction:

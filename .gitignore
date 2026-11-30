@@ -107,9 +107,25 @@ tmp_*.wav
 .claude/settings.json
 .claude/settings.local.json
 models/
+# Configuration model definitions are source; model weights remain ignored.
+!/companion_v01/configuration/models/
+/companion_v01/configuration/models/*
+!/companion_v01/configuration/models/*.py
 downloads/
 local_tools/
 tools/
+# Backend tool implementations are source; local tool installations stay ignored.
+!/companion_v01/tools/
+!/companion_v01/tools/**/
+!/companion_v01/tools/**/*.py
+!/companion_v01/tools/README.md
+!/companion_v01/jobs/tools/
+!/companion_v01/jobs/tools/**/
+!/companion_v01/jobs/tools/**/*.py
+# Module relationship cards mirror source directories such as tools/ and models/.
+!/companion_v01/**/docs/
+!/companion_v01/**/docs/**/
+!/companion_v01/**/docs/**/*.md
 
 # Local diagnostic/recovery archives
 qq-tool-fix-*.tar

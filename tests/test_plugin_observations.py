@@ -1,6 +1,7 @@
 """Public observations through admission, real worker RPC and model context."""
 
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 import asyncio
 import json
@@ -14,17 +15,18 @@ from unittest.mock import AsyncMock, patch
 
 from akane_plugin import PluginInvocationContext as InvocationContext
 from akane_plugin import EventBinding, ObservationReceipt, Plugin, ToolContext
-from companion_v01.engine_services import response_builder
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-from companion_v01.plugin_resources import ResourceInvocation
-from companion_v01.prompt_profiles import PromptModule
-from companion_v01.prompt_builder import PromptBuilder
-from companion_v01.persona_config import load_persona_config
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+from companion_v01.plugins.host_services.resources import ResourceInvocation
+from companion_v01.prompts.profiles import PromptModule
+from companion_v01.prompts.builder import PromptBuilder
+from companion_v01.characters.profiles import load_persona_config
 from tests import test_plugin_events_v2 as event_tests
-from tests.test_memcore_integration import _PromptContextEngine, _PromptContextMemcoreManager
+from tests.support.memcore import _PromptContextEngine, _PromptContextMemcoreManager
 
 
 CONTEXT = InvocationContext("owner", "session", "web", character_pack_id="akane")
@@ -74,11 +76,20 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         engine.plugin_observations_provider = self.broker.observations.prompt_context
         def prepare():
             with patch("config.MEMORY_BACKEND", "legacy"):
-                return response_builder.prepare_context(engine, session_id="session", profile_user_id="owner",
-                    character_pack_id="akane", user_message="next move", recent_raw=[],
-                    recent_episodic_summaries=[], recent_semantic_summaries=[], confirmed_snippets=[], now_ts=100)
+                return response_builder.prepare_context(
+                    engine,
+                    request=ContextRequest(
+                        session_id="session",
+                        profile_user_id="owner",
+                        character_pack_id="akane",
+                        user_message="next move",
+                        recent_raw=[],
+                        confirmed_snippets=[],
+                        now_ts=100,
+                    ),
+                )
         before = prepare()
-        provider_context = PromptBuilder(load_persona_config()).build_final_generation_context(**engine.prompt_builder.kwargs)
+        provider_context = PromptBuilder(load_persona_config()).build_generation_context(**engine.prompt_builder.kwargs)
         self.assertIn("A1", str(provider_context["ephemeral_turns"]))
         self.assertIn('"move": "A1"', json.dumps(before["ephemeral_turns"], ensure_ascii=False).replace('\\"', '"'))
         self.assertNotIn("插件当前观察", engine.prompt_builder.kwargs["extra_context"])

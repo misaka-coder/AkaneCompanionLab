@@ -7,18 +7,20 @@ from pathlib import Path
 
 from capcore import InvocationContext
 from akane_plugin import Plugin, ServiceDependency
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_generation import PluginGenerationProcess
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import PluginGenerationSource, ManagedPluginArtifactStore
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_host import FakeEntryPoint
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.plugins.process.process import PluginGenerationProcess
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.contracts import PluginGenerationSource
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_host import FakeEntryPoint
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -257,27 +259,26 @@ class DependencyRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(catalog["configured_provider"], "example.first")
                 self.assertEqual(catalog["selected_provider"], "example.first")
                 self.assertEqual(len(catalog["providers"]), 2)
-                with bridge.turn_scope():
-                    pending = asyncio.create_task(runtime.invoke("example.consumer.run", {"value": 3, "directory": str(gate)}, context=context))
-                    async with asyncio.timeout(5):
-                        while not (gate / "entered").exists():
-                            if pending.done():
-                                self.fail(str(pending.result()))
-                            await asyncio.sleep(0.01)
-                    store.save(selections, service_bindings=({**binding, "plugin_id": "example.second"},))
-                    # Enablement writes preserve the same deployment overlay.
-                    store.save(selections)
-                    reloaded = await service.restart()
-                    self.assertTrue(reloaded["ok"], reloaded)
-                    self.assertEqual(service.public_snapshot()["service_bindings"][0]["plugin_id"], "example.second")
-                    with bridge.service_scope():
-                        catalog, = bridge.list_services("statistics")
-                        self.assertEqual(catalog["selected_provider"], "example.second")
-                    fresh = await runtime.invoke("example.consumer.run", {"value": 3}, context=context)
-                    self.assertEqual(fresh.value, 103, fresh)
-                    (gate / "release").touch()
-                    frozen = await asyncio.wait_for(pending, 10)
-                    self.assertEqual(frozen.value, 3, frozen)
+                pending = asyncio.create_task(runtime.invoke("example.consumer.run", {"value": 3, "directory": str(gate)}, context=context))
+                async with asyncio.timeout(5):
+                    while not (gate / "entered").exists():
+                        if pending.done():
+                            self.fail(str(pending.result()))
+                        await asyncio.sleep(0.01)
+                store.save(selections, service_bindings=({**binding, "plugin_id": "example.second"},))
+                # Enablement writes preserve the same deployment overlay.
+                store.save(selections)
+                reloaded = await service.restart()
+                self.assertEqual(reloaded["status"], "busy", reloaded)
+                self.assertEqual(bridge.list_services("statistics")[0]["selected_provider"], "example.first")
+                (gate / "release").touch()
+                frozen = await asyncio.wait_for(pending, 10)
+                self.assertEqual(frozen.value, 3, frozen)
+                reloaded = await service.restart()
+                self.assertTrue(reloaded["ok"], reloaded)
+                self.assertEqual(service.public_snapshot()["service_bindings"][0]["plugin_id"], "example.second")
+                fresh = await runtime.invoke("example.consumer.run", {"value": 3}, context=context)
+                self.assertEqual(fresh.value, 103, fresh)
                 await asyncio.wait_for(runtime._active.drain_retired(), 5)
                 store.save(selections, service_bindings=())
                 reloaded = await service.restart()

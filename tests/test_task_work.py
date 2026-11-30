@@ -1,7 +1,7 @@
 import threading
 import unittest
 
-from companion_v01.task_work import TaskWork
+from companion_v01.agent.controls.work import TaskWork
 
 
 class TaskWorkTests(unittest.TestCase):

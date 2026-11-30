@@ -82,7 +82,9 @@ slot; known malformed constraints are no longer silently ignored.
 `Result(value=data, followup="none")` releases the result's implicit model
 consumer while preserving its data and normal delivery. Full schemas work with
 all followup modes; the host does not inject a `finish_turn` argument. See
-`docs/plugin_followup_migration_v2.md` for the V1 compatibility boundary.
+the current [result guide](../../companion_v01/plugins/docs/results.md); the
+[P4 migration record](../../docs/archive/plugin_system_v2_20260908/plugin_followup_migration_v2.md)
+describes the historical V1 window rather than a current compatibility promise.
 
 The successful Host result has `has_value=True` and the validated canonical JSON
 in `value`, including scalar, array and null values. `content` remains the v1
@@ -133,4 +135,4 @@ the existing Host Job path. Do not copy the runner into each plugin.
 
 常驻工具按本轮原生声明调用；按需工具用 `capability_invoke(capability_id, arguments)`，不清楚用法时按精确 ID `capability_load`。加载不扩大原生 schema，不需要先搜索，也不要求版本引用。兼容更新直接使用当前实现；真实参数错误按返回字段修正。纯提示词、Skill、程序服务贡献不需要增加虚构工具。
 
-参见 [SDK 说明](../../akane_plugin/README.md)与[压缩边界及迁移记录](../../docs/tool_exposure_memcore_implementation_20260910.md)。
+参见 [SDK 说明](../../akane_plugin/README.md)与[压缩边界及迁移记录](../../docs/archive/tool_exposure_20260911/tool_exposure_memcore_implementation_20260910.md)。

@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from companion_v01.channels.qq.delivery.artifacts import _qq_has_visible_action_receipt
+from companion_v01.channels.qq.delivery.outcomes import summarize_qq_delivery
 from companion_v01.channels.qq.turns.attention_state import AttentionTicket, QQGroupAttentionState
 from companion_v01.channels.qq.turns.work import _session_work_key
 
@@ -44,12 +44,13 @@ def _apply_group_attention_actor_scope(turn_payload: dict[str, Any], *, reason: 
 
 class QQGroupAttentionRuntime:
     def __init__(
-        self, *, engine, config_module, qq_gateway, logger, log_event,
+        self, *, engine, config_module, qq_gateway, preferences, logger, log_event,
         turn_coordinator, state, queue_has_work, run_turn, schedule_task,
     ):
         self.engine = engine
         self.config_module = config_module
         self.qq_gateway = qq_gateway
+        self.preferences = preferences
         self.logger = logger
         self.log_event = log_event
         self.turn_coordinator = turn_coordinator
@@ -148,19 +149,21 @@ class QQGroupAttentionRuntime:
             return str(resolver(getattr(context, "group_id", 0), default=default_mode) or default_mode)
         return QQGroupAttentionState.normalize_mode(default_mode)
 
+    def has_selected_subagent(self, context: Any) -> bool:
+        return bool(self.preferences.selected_subagent(
+            profile_user_id=context.profile_user_id, session_id=context.session_id,
+            character_pack_id=context.character_pack_id,
+        ))
+
     def has_visible_delivery(self, result: Any) -> bool:
         payload = result if isinstance(result, dict) else {}
         frame = payload.get("frame") if isinstance(payload.get("frame"), dict) else {}
-        if bool(payload.get("visible_action_delivered")) or _qq_has_visible_action_receipt(
-            frame.get("tool_events")
-        ):
+        delivery = summarize_qq_delivery(payload)
+        if delivery["action_delivered"]:
             return True
         if frame.get("_transient_final_failure"):
             return False
-        if list(payload.get("reply_messages") or []):
-            return True
-        file_result = payload.get("file_send_result") if isinstance(payload.get("file_send_result"), dict) else {}
-        return bool(file_result.get("ok")) and int(file_result.get("count") or 0) > 0
+        return delivery["reply_delivered"]
 
     def mark_engaged(self, context: Any, result: Any) -> None:
         if getattr(context, "dialogue_target", None) is not None:
@@ -207,6 +210,8 @@ class QQGroupAttentionRuntime:
             reason = "cancelled"
         elif self.state.is_superseded(ticket):
             reason = "window_participant_followup"
+        elif self.has_selected_subagent(context):
+            reason = "subagent_selected"
         elif self.mode(context) == "off":
             reason = "mode_off"
         if not reason:
@@ -264,6 +269,9 @@ class QQGroupAttentionRuntime:
         if next_snapshot is None:
             return
         next_context = next_snapshot[0]
+        if self.has_selected_subagent(next_context):
+            self._latest.pop(ticket.key, None)
+            return
         next_ticket, next_reason = self.state.arm(
             ticket.key,
             mode=self.mode(next_context),
@@ -367,6 +375,11 @@ class QQGroupAttentionRuntime:
                 ][:5]
                 if native_images:
                     turn_payload["native_user_images"] = native_images
+                # Carry the load notice even when nothing was sent, so a dropped
+                # image is stated rather than silently assumed seen.
+                native_notice = str((native_result or {}).get("notice") or "").strip()
+                if native_notice:
+                    turn_payload["native_media_notice"] = native_notice
                 self.log_event(
                     "qq_group_attention_media_bound",
                     session_id=context.session_id,
@@ -416,6 +429,10 @@ class QQGroupAttentionRuntime:
         if not bool(getattr(context, "is_group", False)):
             return {"scheduled": False, "reason": "not_group"}
         key = _session_work_key(context)
+        if self.has_selected_subagent(context):
+            self.cancel(context)
+            self._pending_media.pop(key, None)
+            return {"scheduled": False, "reason": "subagent_selected"}
         participant_keys = participant_keys or (self.actor_key(context),)
         anchor_source_id = str(projection_anchor_source_id or "").strip()
 

@@ -1,5 +1,7 @@
 # Petdesk Stop And Discovery M55
 
+历史实施记录（2026-07-08，M55）；2026-11-08第108组独立全文核验后原位保全，真实测试直接读取本路径。默认只按进程名及解析后的EXE路径匹配，路径不可读可漏配；All扩大到所有同名进程，Force是显式强停，不能把脚本标记当可信进程身份认证。历史15项与无运行进程的CheckOnly不证明已验真实关闭或强杀；仅发CloseMainWindow也不证明退出。当前归属与限制见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)和[同组入口](archive/README.md#petdesk-操作与发布工具链)，旧命令不是停止授权。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

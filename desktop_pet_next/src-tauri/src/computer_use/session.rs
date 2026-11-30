@@ -23,7 +23,8 @@ pub fn input_enabled() -> bool {
     INPUT_ENABLED.load(Ordering::SeqCst)
 }
 static OWNER: OnceLock<Mutex<(String, String, String)>> = OnceLock::new();
-static OPERATIONS: OnceLock<Mutex<HashMap<String, (String, Value)>>> = OnceLock::new();
+static OPERATIONS: OnceLock<Mutex<crate::device_operation_ledger::DeviceOperationLedger>> =
+    OnceLock::new();
 static WORKFLOW_PROGRESS: OnceLock<Mutex<Value>> = OnceLock::new();
 static CONTEXTS: OnceLock<Mutex<super::context::Contexts>> = OnceLock::new();
 const OBSERVATION_TTL_MS: u128 = 60_000;
@@ -239,7 +240,7 @@ pub fn execute(invocation: &str, args: &Value) -> Value {
         let operation = string(args, "operation_id");
         if !operation.is_empty() {
             return OPERATIONS
-                .get_or_init(|| Mutex::new(HashMap::new()))
+                .get_or_init(Default::default)
                 .lock()
                 .ok()
                 .and_then(|ops| {
@@ -273,29 +274,30 @@ pub fn execute(invocation: &str, args: &Value) -> Value {
     }
     let key = format!("{epoch}/{scope}/{invocation}");
     let digest = args.to_string();
-    let ledger = OPERATIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let ledger = OPERATIONS.get_or_init(Default::default);
     {
         let Ok(mut ops) = ledger.lock() else {
             return fail("operation_ledger_unavailable");
         };
-        if let Some((previous, result)) = ops.get(&key) {
-            return if previous == &digest {
-                result.clone()
-            } else {
-                fail("invocation_id_request_conflict")
-            };
-        }
-        if ops.len() >= 2048 {
-            return fail("operation_budget_exhausted");
-        }
-        ops.insert(
+        match ops.reserve(
+            epoch,
             key.clone(),
-            (
-                digest.clone(),
-                json!({"ok":false,"operation_id":invocation,"device_epoch":epoch,
+            digest.clone(),
+            json!({"ok":false,"operation_id":invocation,"device_epoch":epoch,
             "action_state":"unknown","observation_state":"failed","reason":"executing"}),
-            ),
-        );
+        ) {
+            Ok(Some(result)) => return result,
+            Ok(None) => {}
+            Err(reason) => {
+                let mut result = fail(reason);
+                if reason == "operation_budget_exhausted" {
+                    result["next_action"] = json!(
+                        "reconnect_device_before_new_operations_existing_receipts_remain_queryable"
+                    );
+                }
+                return result;
+            }
+        }
     }
     // The ledger is checked against the original request before resolving an
     // alias. A repeated invocation never becomes fresh input after eviction.
@@ -321,7 +323,7 @@ pub fn execute(invocation: &str, args: &Value) -> Value {
         }
     }
     if let Ok(mut ops) = ledger.lock() {
-        ops.insert(key, (digest, retained));
+        ops.complete(epoch, &key, &digest, retained);
     }
     result
 }
@@ -1935,6 +1937,53 @@ fn launch(args: &Value, scope: &str, epoch: &str) -> Value {
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
+
+    #[test]
+    fn operation_budget_preserves_receipts_and_recovers_after_epoch_change() {
+        let scope = "b".repeat(64);
+        let epoch = "computer-operation-budget";
+        crate::control_lease::begin_connection(epoch);
+        crate::control_lease::stop();
+        OPERATIONS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .clear();
+        // An unresolved context fails before native dispatch, even with input
+        // enabled elsewhere. No window enumeration or input is performed.
+        let args = json!({"action":"click","context_ref":"missing-budget-context","_control_scope":scope,"_device_epoch":epoch});
+        let first = execute("0", &args);
+        assert_ne!(first["ok"], true);
+        for i in 1..2048 {
+            assert_ne!(
+                execute(&i.to_string(), &args)["reason"],
+                "operation_budget_exhausted"
+            );
+        }
+        let exhausted = execute("overflow", &args);
+        assert_eq!(exhausted["reason"], "operation_budget_exhausted");
+        assert!(exhausted["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("reconnect_device"));
+        assert_eq!(execute("0", &args), first);
+        let status = json!({"action":"status","operation_id":"0","_control_scope":scope,"_device_epoch":epoch});
+        assert_eq!(execute("query", &status), first);
+        let mut changed = args.clone();
+        changed["x"] = json!(99);
+        assert_eq!(
+            execute("0", &changed)["reason"],
+            "invocation_id_request_conflict"
+        );
+        crate::control_lease::begin_connection("computer-operation-budget-next");
+        assert_eq!(execute("0", &args)["reason"], "device_epoch_expired");
+        changed["_device_epoch"] = json!("computer-operation-budget-next");
+        assert_ne!(
+            execute("new", &changed)["reason"],
+            "operation_budget_exhausted"
+        );
+        OPERATIONS.get().unwrap().lock().unwrap().clear();
+    }
     #[test]
     fn pause_keeps_workflow_identity_and_discards_input_evidence() {
         let flow = workflow::Flow::new("flow".into(), "scope".into(), "control".into(), vec![]);

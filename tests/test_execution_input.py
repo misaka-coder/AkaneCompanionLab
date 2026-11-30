@@ -4,10 +4,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from companion_v01.execution_input import InputChannel
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.execution_run import ExecutionRunOwner
-from companion_v01.tool_handlers.execution import ExecInputToolHandler
+from companion_v01.execution.input import InputChannel
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.execution.runs.models import ExecutionRunOwner
+from companion_v01.tools.handlers.execution import ExecInputToolHandler
 from tests.test_execution_local import _python_command, _shutdown_executor
 from tests.test_execution_wiring import _context
 
@@ -109,7 +109,7 @@ class ExecutionInputTests(unittest.TestCase):
                 def input(self, **kwargs):
                     raise AssertionError("must not execute before authorization")
             handler = ExecInputToolHandler(execution_provider=Provider(), config_base_dir=directory)
-            call = handler.normalize_call({"type": "exec_input", "run_id": "execrun_" + "a"*32,
+            call = handler.normalize_call({"type": "write_command_input", "run_id": "execrun_" + "a"*32,
                 "action": "write", "sequence": 1, "text": "print(1)\n"})
             result = handler.execute(call=call, context=_context())
             self.assertEqual(result.stream_events[0]["type"], "capability_approval_required")

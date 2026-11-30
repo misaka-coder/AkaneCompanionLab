@@ -1,96 +1,75 @@
 ---
 name: coding-project
-description: Use for building or modifying executable programs, scripts, interactive web apps, games, or multi-file projects that must be run, tested, or debugged. Skip one-off text, documents, and static presentation files that need no runtime validation.
+description: Build, change, or debug programs, scripts, games, and interactive web apps that need runtime verification.
 metadata:
   required_tools:
     - project_inspect
-    - workspace_write
-    - workspace_patch
-    - exec_run
-    - exec_status
-    - exec_cancel
+    - write_file
+    - apply_patch
+    - run_command
+    - read_task_output
+    - cancel_task
 ---
 
-# Coding Project Loop
+# Coding Project Workflow
 
-Turn “generate code” into a project with real run evidence. This Skill adds no tools or
-permissions; use only the tools visible in the current request.
+Complete the requested program or change in real files. Let the user's requirements,
+repository conventions, and runtime evidence guide technical decisions.
 
-## Keep engineering authoritative
+## Locate the project
 
-- During a coding task, character style may shape wording, but it must not change the
-  requested scope, technical judgment, verification standard, or completion criteria.
-- Convert explicit requirements into a short acceptance checklist before substantial
-  edits. Inspect enough of the repository and its conventions to choose a coherent
-  approach, then execute; do not substitute a smaller MVP for requirements the user
-  already specified. Planning is preparation for the next real action, not a separate
-  ceremony or a reason to delay useful work.
-- When `manage_task_workspace` is visible and the task has many acceptance items or may
-  span a long run, use it as a lightweight task checklist. Update it at meaningful phase
-  boundaries or when evidence changes, not after every command. The checklist supports
-  execution; it must not become a gate before useful tools can run.
+- Use the task directory supplied by the host or confirmed by tool output. Read the
+  applicable `AGENTS.md` and the project's development entry points.
+- `project_inspect`, `write_file`, `apply_patch`, and `run_command` share the current
+  working directory when `cwd`/`workspace_id` is omitted. An explicit `cwd` applies to
+  one call. Project registration is optional: `manage_project_workspace`, when available,
+  can create, open, or select a persistent named project and set the current directory.
+  `workspace:/` addresses reading materials; source tools use the execution directory.
+- Reuse the project's package manager, environment, and lock files. Install needed
+  dependencies within the task's scope, using the package manager's shared cache.
+  Use project-local runtime isolation when versions need to differ.
 
-## Work in the real project
+## Inspect and edit
 
-- Use the real task directory supplied by the host, or discover it from tool output; never
-  guess. For a new multi-file project, call `manage_project_workspace(create)` with a clear
-  display name. For an existing host directory, confirm the exact absolute directory from
-  tool output and call `manage_project_workspace(open)`. Use `select` for an already
-  registered project.
-- Create, open, and select set the conversation's current working directory. Afterwards,
-  `project_inspect`, `workspace_write`, `workspace_patch`, and `exec_run` all use it when
-  `cwd`/`workspace_id` is omitted. An explicit cwd overrides one call only. Use `close`
-  when the user wants to leave the project; closing does not delete files or change
-  permissions.
-- A Project Workspace is a persistent directory identity, not a file-access permission.
-  Tool and operating-system permissions are still evaluated for every operation.
-- `workspace:/` is a material-reading namespace, not the coding directory, and
-  task-workspace records are not a filesystem.
+- Use `project_inspect` for relevant source and revisions, and Shell for version-control
+  queries. Check actual interfaces and call sites before writing code or test fixtures.
+- Apply the shared batching rule to repeated uses of the same tool: submit reads of
+  known independent files, or edits to different non-conflicting files, together with
+  separate arguments for each call. Keep dependent or conflicting edits sequential.
+- Use `write_file` to create or fully replace a file, `edit` for one literal
+  `old_string` → `new_string` replacement in an existing file, and `apply_patch`
+  for multi-file or structural changes. Tool definitions provide syntax and path rules.
+  After a rejected edit, use its `reason`, location, and source context to correct it;
+  refresh the affected region and revision when the file has changed.
+- Shell generation is useful for mechanical changes; inspect the resulting diff.
+  Keep each change focused on the requested behavior and preserve existing user work.
+- For substantial tasks, track outstanding requested outcomes and finish each coherent
+  change with its relevant verification before moving on.
 
-## Inspect and edit deliberately
+## Run commands and inspect results
 
-- Inspect the relevant files and repository conventions before changing them. Use
-  `project_inspect` for precise code context and Shell for version-control or specialized
-  repository queries. Preserve user work and unrelated changes.
-- Use `workspace_write` for creation or deliberate full replacement and `workspace_patch`
-  for targeted atomic edits. Their current tool definitions own the exact syntax, path,
-  hash, and paging contracts. When a tool reports stale state or a non-applicable edit,
-  reread the affected region and follow its structured feedback before retrying.
-- Shell-based generation remains valid when it is the clearest mechanical workflow;
-  keep its output inspectable and verify the resulting files.
-- Build in small verified increments. Fix the narrow root cause instead of regenerating
-  the project or changing unrelated code.
-
-## Execute and diagnose honestly
-
-- Read the platform, Shell, filesystem, and runtime facts supplied by the host. Probe exact
-  availability or versions only when the task needs them. Do not download a language
-  runtime into a project to work around a missing host toolchain; report the blocker.
-- Keep dependency manifests and lock files per project, but use the package manager's
-  host-shared cache/store. Respect the existing package manager, project environment, and
-  lock files; create project-local isolation only when version isolation is needed.
-- Preserve dependent-step failures. Use `&&` or explicit status checks on POSIX/cmd.
-  In PowerShell, set `$ErrorActionPreference = "Stop"` for cmdlets and check
-  `$LASTEXITCODE` after native programs. Never let a later success mask an earlier
-  failure.
-- `running` plus `run_id` is a live task, not failure. Use `exec_status` and its cursor;
-  cancel only when warranted, and claim cancellation only after confirmed `cancelled`.
-- Treat `status`, `reason`, `recommended_action`, stdout, stderr, and exit code as the
-  next-step API. Do not blindly repeat an unchanged failed call.
+- Use the host's actual platform, Shell, and available toolchain. In a sequence of
+  dependent commands, stop on failure: use `&&` or explicit status checks on POSIX/cmd;
+  in PowerShell, set `$ErrorActionPreference = "Stop"` for cmdlets and check
+  `$LASTEXITCODE` after native programs.
+- For a long build or test, use `read_task_output` with the returned `task_ref` and a
+  suitable `wait_seconds`. Read the summary with `output_view="tail"`, locate a failure
+  with `"search"`, and inspect nearby lines with `"range"`.
+- Use the reported status, exit code, and failure output to choose the next action.
+  Fix the identified cause and rerun the affected check.
 
 ## Verify and deliver
 
-- Run the narrowest relevant check after each edit, then broaden according to risk.
-  Exit code 0, a generated file, or queue entry alone does not prove correctness.
-- A command snippet is not an automated test suite. If the request requires tests, create
-  durable test files, run the declared suite, and report its real count. Do not claim
-  “full tests” when only ad hoc shell assertions were run.
-- Claim only what was actually observed. A browser-open request, generated artifact, or
-  later final state is not evidence of behavior that was never exercised.
-- Before finishing, reconcile the acceptance checklist against real files and command
-  output. Report what passed, what was not run, and any remaining blocker; a progress
-  narration or generated file alone is not completion evidence.
-- Keep working in the same user turn while requested, executable work remains. Each
-  decision either issues the next real tool call or delivers an honest user reply;
-  never emit a tool-less `status="continue"` frame and expect the host to guess the
-  next action.
+- Test the changed behavior with the nearest existing test or a focused smoke check.
+  Expand coverage when a relevant failure or an actual dependency impact calls for it.
+  Once the relevant checks pass, move on to the next change or delivery.
+- For layout or interaction changes, exercise the affected screen in a browser. Start
+  with the installed browser's default graphics acceleration; use software rendering
+  to investigate an observed GPU/WebGL issue or when requested.
+- Track the temporary pages, browser instances, preview servers, and processes you
+  create. Reuse them within a check and close them in `finally` when that check ends,
+  including failure or cancellation. Preserve the user's own browser and previews
+  they asked to keep. Investigate a crashed preview before relaunching it.
+- When automated tests are requested, deliver runnable test files and their actual
+  results. Report the completed behavior, changed files, relevant checks, and anything
+  that remains unverified.

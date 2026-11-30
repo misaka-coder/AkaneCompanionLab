@@ -10,8 +10,8 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.deployment_security import QQChannelRuntimeConfig
-from companion_v01.plugin_api import PluginQQCommandResult
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
+from akane_plugin import PluginQQCommandResult
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.routes.qq import build_qq_router
 

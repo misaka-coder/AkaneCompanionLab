@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.capability_registry import READ_WORKSPACE_TOOL_SPEC, REGISTER_WORKSPACE_ITEMS_TOOL_SPEC
+from companion_v01.tools.definitions.workspace import (
+    READ_WORKSPACE_TOOL_SPEC,
+    REGISTER_WORKSPACE_ITEMS_TOOL_SPEC,
+)
 from companion_v01.paged_reading import slice_page
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.attachments import ReadAttachmentSectionToolHandler
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.workspace import (
-    ReadWorkspaceToolHandler,
-    RegisterWorkspaceItemsToolHandler,
-)
-from companion_v01.workspace_files import WorkspaceFileService
+from companion_v01.tools.handlers.attachments import ReadAttachmentSectionToolHandler
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.workspace import ReadWorkspaceToolHandler, RegisterWorkspaceItemsToolHandler
+from companion_v01.materials.workspace.service import WorkspaceFileService
 
 
 def _context() -> ToolExecutionContext:
@@ -71,9 +72,9 @@ class LongToolResultRepairTests(unittest.TestCase):
         properties = READ_WORKSPACE_TOOL_SPEC.input_schema["properties"]
         self.assertNotIn("max_chars", properties)
         handler = ReadWorkspaceToolHandler(workspace_service=self.workspace)
-        self.assertNotIn("max_chars", handler.build_prompt_instruction())
+        self.assertNotIn("max_chars", json.dumps(handler.tool_spec().input_schema))
         normalized = handler.normalize_call(
-            {"type": "read_workspace", "targets": ["workspace:/Inbox/a.md"], "max_chars": 1000}
+            {"type": "read_material_files", "targets": ["workspace:/Inbox/a.md"], "max_chars": 1000}
         )
         self.assertEqual(set(normalized or {}), {"type", "targets"})
 
@@ -87,7 +88,7 @@ class LongToolResultRepairTests(unittest.TestCase):
             attachment_ingest_service=_FakeIngest(),
         )
         call = handler.normalize_call(
-            {"type": "register_workspace_items", "targets": ["workspace:/Many"], "max_files": 500}
+            {"type": "register_material_files", "targets": ["workspace:/Many"], "max_files": 500}
         )
         seen: set[str] = set()
         pages = 0

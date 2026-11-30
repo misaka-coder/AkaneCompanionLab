@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from companion_v01.public_url_policy import (
+from companion_v01.network.urls import (
     PublicUrlPolicyError,
     is_ytdlp_provider_url,
     public_url_display_origin,
@@ -11,7 +11,7 @@ from companion_v01.public_url_policy import (
     validate_public_http_url,
     validate_response_peer,
 )
-from companion_v01.media_bridge_engine import redact_remote_media_urls_for_prompt
+from companion_v01.materials.ingest.links import redact_remote_media_urls_for_prompt
 
 
 class PublicUrlPolicyTests(unittest.TestCase):

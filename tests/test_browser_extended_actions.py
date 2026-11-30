@@ -5,8 +5,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
-from companion_v01.browser_page_runtime import ManagedBrowserPageRunner
-from companion_v01.tool_handlers.web_browser import BrowserPageToolHandler
+from companion_v01.browser.managed.runner import ManagedBrowserPageRunner
+from companion_v01.tools.handlers.web_browser import BrowserPageToolHandler
 from tests.test_browser_page_hybrid_observation import _make_context
 from tests.test_execution_resources import _Harness
 
@@ -18,6 +18,7 @@ class BrowserExtendedActionsTests(unittest.TestCase):
         self.addCleanup(self.runner.shutdown)
         self.handler = BrowserPageToolHandler(browser_runner=self.runner, approval_checker=lambda **kw: True)
         self.context = _make_context()
+        self.runner.set_session_identity(self.context.profile_user_id, self.context.session_id)
 
     def page(self, html):
         result = self.runner.run(action="navigate", url="data:text/html," + quote(html), observation_mode="text")

@@ -10,9 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from companion_v01.store import MemoryStore
-from companion_v01.tool_handlers.core import ToolExecutionContext
-from companion_v01.tool_handlers.workspace import ReadWorkspaceToolHandler
-from companion_v01.workspace_files import WorkspaceFileService
+from companion_v01.tools.contracts import ToolExecutionContext
+from companion_v01.tools.handlers.workspace import ReadWorkspaceToolHandler
+from companion_v01.materials.workspace.service import WorkspaceFileService
 
 
 def write_pdf(path: Path, texts: list[str]) -> None:
@@ -113,7 +113,7 @@ class WorkspaceDocumentReaderTests(unittest.TestCase):
         path = self.root / 'Inbox' / 'scan.pdf'
         path.write_bytes(b'%PDF-fixture')
         reader = SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: '')])
-        with patch('companion_v01.workspace_files.importlib.util.find_spec', return_value=object()):
+        with patch('importlib.util.find_spec', return_value=object()):
             with patch.dict(sys.modules, {'pypdf': SimpleNamespace(PdfReader=lambda _path: reader)}):
                 result = self.service._read_file_paged(path)
         self.assertEqual(result['status'], 'read_failed')

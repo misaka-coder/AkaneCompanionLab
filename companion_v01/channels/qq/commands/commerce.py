@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from companion_v01.care_runtime import format_care_feed_prompt
+from companion_v01.care.presentation import format_care_feed_prompt
 from companion_v01.channels.qq.commands.care_results import (
     QQCareCommandRequest,
     _commerce_listing,

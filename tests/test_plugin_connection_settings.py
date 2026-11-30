@@ -14,19 +14,20 @@ from unittest.mock import patch
 import httpx
 from fastapi import FastAPI
 from akane_plugin import ConnectionSpec, Plugin, ToolContext, InvocationContext
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.local_capability_config import load_capability_config, write_capability_config
-from companion_v01.plugin_connection_settings import PluginConnectionSettings
-from companion_v01.plugin_connections import ModelServicePluginConnectionProvider, ScopedPluginConnectionPort
-from companion_v01.plugin_contribution_policy import TrustedStatefulPluginContributionPolicy
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_host import PluginHost
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_resources import ResourceInvocation, current_resource_invocation
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.capabilities.configuration.storage import load_capability_config, write_capability_config
+from companion_v01.plugins.management.connections import PluginConnectionSettings
+from companion_v01.plugins.host_services.connections import ModelServicePluginConnectionProvider, ScopedPluginConnectionPort
+from companion_v01.plugins.contributions.policy import TrustedStatefulPluginContributionPolicy
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.host.runtime import PluginHost
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.plugins.host_services.resources import ResourceInvocation, current_resource_invocation
 from companion_v01.routes.plugins import build_plugins_router
-from tests.test_plugin_host import FakeEntryPoint
+from tests.support.plugin_host import FakeEntryPoint
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "example.http-query"
@@ -94,7 +95,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_corrupt_store_and_io_failure_are_structured_and_do_not_overwrite(self):
         self.assertTrue(self.save()["ok"])
-        with patch("companion_v01.local_capabilities.storage._write_capability_config", side_effect=OSError("private-path")):
+        with patch('companion_v01.capabilities.configuration.storage._write_capability_config', side_effect=OSError("private-path")):
             failed = self.save(expected_revision=1, values={"credential": "replacement"})
         self.assertEqual(failed["reason"], "connection_settings_io_failed")
         self.assertNotIn("private-path", json.dumps(failed))

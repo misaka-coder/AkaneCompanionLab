@@ -2,7 +2,6 @@
 from __future__ import annotations
 import asyncio
 import time
-from pathlib import Path
 from typing import Any, Callable
 from fastapi import Request
 from .definitions import LogEvent
@@ -85,17 +84,6 @@ def _resolve_identity_with_payload(
     )
     return session_id, profile_user_id
 
-def _resolve_provider_config_base_dir(
-    *,
-    capability_config_base_dir: str | Path | None,
-    config_module: Any = None,
-) -> Path | None:
-    if capability_config_base_dir is not None:
-        return Path(capability_config_base_dir)
-    data_dir = getattr(config_module, "DATA_DIR", None)
-    if data_dir:
-        return Path(data_dir)
-    return None
 
 def _observe_request(runtime_metrics: Any, name: str, started_at: float, ok: bool) -> None:
     if runtime_metrics is None:

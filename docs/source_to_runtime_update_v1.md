@@ -1,6 +1,10 @@
 # 从源码更新到运行实例指南 V1
 
-改完代码后，先确定修改对象，再更新对应产物或进程。本文按 `d6e79d29` 的启动器、构建配置和安装实现核对；配置保存与生效另见 [配置指南](configuration_effect_v1.md)。
+改完代码后，先确定修改对象，再更新对应产物或进程。配置保存与生效另见 [配置指南](configuration_effect_v1.md)。2026-10-16 起，普通双击启动会重启目标实例的前后端，不再自动复用健康后端或只激活旧桌宠窗口。
+
+本次启动行为调整及验收范围见[实现与验证记录](archive/runtime_reload_20261016/launcher_restart_semantics_fix_v1.md)。
+
+2026-10-27 补充：重启准备每次最多观察 45 秒；`preparing / writer_shutdown_in_progress` 表示写入方仍在退出，普通启动保持等待并继续查询，真实排空后才替换进程。默认真实失败、鉴权失败与 PID 改变拒绝替换；显式强制的有限例外与风险见下节。取消等待后再次启动可继续观察，不重新开放已关闭的写入准入。
 
 ## 1. 按修改对象选择操作
 
@@ -61,13 +65,19 @@ $updateTarget.Remove("EnvFile")
 
 ### Python 后端
 
-使用保存的 active profile 重启后端：
+普通双击 `启动_Akane.bat`，以及无参数转发到它的本地 QQ 等旧入口，都会使用保存的 active profile，等待当前对话结束并收尾，再重启后端、桌宠和设备执行器。控制台显示旧后端、新后端以及新桌宠/设备 PID；再次启动不再等同于激活旧窗口。配置、角色和记忆保留原实例数据。
+
+后台有对话时会明确显示等待提示，等待期间可用 Ctrl+C 取消。准备接口复用原队列/回合空闲判断与 Host 收尾；默认鉴权、进程身份或收尾失败时直接报错，不自动绕过准备强行停止。显式 `-ForceRestart` 可在已核目标的排空失败或 `writer_shutdown_in_progress` 时警告继续，可能丢失未刷写数据；它不绕过 HTTP 鉴权、PID 或实例身份核验，也不将 `busy` 当作可立即强停。无需强制时不要使用此开关。
+
+普通双击不传 `-ReuseBackend`；开发者显式传入根启动器才复用后端，`-Action Restart` 优先于该开关。独立 `-OpenWorkbench` 是另一入口：已运行时激活工作台，冷开 viewer 可内部复用受管后端，并拒绝与重启／替换选项混用；不能把它概括为普通 Start 的行为。重启与未排空的真实状态见[配置与任务路由专题](../companion_v01/routes/docs/configuration_tasks.md)。
+
+命令行等价入口：
 
 ```powershell
 pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap_akane_windows.ps1 -Action Restart
 ```
 
-此入口可复用或激活已匹配的桌宠，缺少桌宠时也可能启动它；它**不替换桌宠 EXE**。若明确只更新后端，在上节环境准备后使用：
+此入口会替换当前实例的运行进程，桌宠从现有构建产物复制并启动；源码变化后的前端编译仍按下一节显式执行 `-Rebuild`。若明确只更新后端，在上节环境准备后使用：
 
 ```powershell
 & .\start_akane_next.ps1 @updateTarget -Action Restart -SkipDesktop
@@ -81,6 +91,16 @@ $updateHealth | Select-Object status, instance_id, root_binding
 ```
 
 健康接口的预期字段为 `status="ok"`、目标 `instance_id`、`root_binding="valid"`，与 Launcher Status 的 `backend.status="healthy"` 不同。健康通过之后，再验证本次修改对应的路由或行为；不能仅凭 PID 宣称某个 commit 已加载。
+
+#### 后端与启动器的进程生命周期
+
+Windows 上仅用 `Start-Process -WindowStyle Hidden` 启动后端，仍可能继承调用者的进程作业。若终端或开发工具的作业启用了 `KILL_ON_JOB_CLOSE`，关闭工具会一起结束后端；隐藏窗口不能解除这个归属。机制见 [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)。
+
+自 2026-10-15 起，根启动器通过 `scripts/launch_akane_backend.py` 启动 Python 后端，显式指定 `CREATE_BREAKAWAY_FROM_JOB`、`DETACHED_PROCESS` 和 `CREATE_NEW_PROCESS_GROUP`。配置从原启动环境继承，标准输出和错误追加到实例日志；启动器仍核对进程存活、健康接口和实例身份。正常关闭调用它的终端或 Codex 后，后端可继续工作。显式停止或重启实例仍使用上面的既有生命周期入口。
+
+如果运行环境禁止脱离进程作业，启动会返回真实错误，不会悄悄改成依附终端的后台进程。可从 Windows 桌面直接双击公共入口启动，无需调整 Codex 的权限配置。
+
+回归 `tests.test_independent_backend_launcher` 使用独立的测试作业：关闭作业后，普通子进程退出，独立后端继续响应 HTTP；同时验证启动器退出、路径包含空格和中文、配置继承、日志保留及启动失败。Python 虚拟环境可能创建自身的进程作业，因此检查是否脱离调用者时，应核对具体作业，不能把“属于任意作业”直接判为失败。这项测试不会关闭真实 Codex 或正在使用的服务。
 
 ### 桌宠页面与原生 Rust
 
@@ -122,7 +142,7 @@ $updateBuildHash -eq $updateInstanceHash
 
 随后确认新进程及 `ready`，再操作本次修改的原生窗口。缺少 Rust/Node 工具或构建失败时保留真实错误，不把旧 EXE 启动成功当成更新成功。
 
-普通根启动器可复用已有桌宠或产物，源码变新时提示显式 `-Rebuild`；`desktop_pet_next/` 的 `npm run start:release` 会检查过期输入并决定重建，两者行为不同。
+普通根启动器会重启桌宠并使用现有构建产物，源码变新时提示显式 `-Rebuild`；`desktop_pet_next/` 的 `npm run start:release` 会检查过期输入并决定重建，两者行为不同。
 
 ### 已安装插件源码
 
@@ -135,9 +155,11 @@ $updateBuildHash -eq $updateInstanceHash
 | 暂存源码 | `await management.stage_source(source_path=...)`；`POST /admin/plugins/stages/source` | 正文 `{"source_path":"<绝对路径>"}`；成功返回 `stage_id`、`digest`、`permissions` |
 | 安装候选 | `await management.install_stage(stage_id=..., approved_permissions=...)`；`POST /admin/plugins/stages/{stage_id}/install` | 正文 `{"approved_permissions":[...]}`，内容来自已检查的 Stage 权限；成功响应包含 `digest`、`status`、`runtime` |
 
-管理 API 使用已有管理认证；服务方法属于运行中的扩展管理服务，不能当成独立脚本直接调用。实现见 `companion_v01/routes/plugins.py`、`extension_management_runtime/operations.py` 与 `installation.py`。
+管理 API 使用已有管理认证；服务方法属于运行中的扩展管理服务，不能当成独立脚本直接调用。实现见[管理路由](../companion_v01/routes/plugins.py)、[管理操作](../companion_v01/plugins/management/operations.py)与[安装事务](../companion_v01/plugins/management/installation.py)，职责和失败状态见[安装管理专题](../companion_v01/plugins/docs/installation_and_management.md)。
 
 核验同一次 Stage 与 Install 响应的 `digest` 一致。安装保留已有启停选择，所以 `ok=true` 并不总表示可调用：`disabled` 需要按使用意图启用，`waiting_dependency` 需要排查依赖；预期运行时应确认 `active`。
+
+Stage/probe/候选prepare会执行插件加载与注册代码，但不等于运行健康或完整激活；隔离site和worker也不是操作系统沙箱。安装返回busy可能已经消费stage，应按`stage_consumed`／`retry_action`重新stage后再安装，不能拿旧ID盲重试。回滚失败须按`rollback_failed`和真实运行状态处理，不能保证任何升级失败都仍保留可用旧版本。
 
 公共插件清单用 `runtime_status` 显示运行状态和贡献声明，不含产物 digest。不要在公共清单里查不存在的字段；安装回执提供产物身份，激活状态与实际调用提供运行证据。核对工具/service 贡献项及输入输出，版本号相同不能证明源码相同。
 
@@ -169,6 +191,8 @@ Test-AkaneLocalPackageContracts -PythonPath (Join-Path (Get-Location).Path ".ven
 ```
 
 导入应来自该宿主 `site-packages`。上述函数检查既有包接口和 MemCore 运行契约；`tests.test_windows_bootstrap` 检查启动器，不能替代已安装包验证。更新包之后还需重启使用它的进程。
+
+本地可用邻库构建符合 pin 的 wheel。公开引导另要求 [公开供给锁](../deploy/public-package-supply.json) 的版本与 pin 完全一致，并校验实际发布物的哈希；本地候选通过不能代替发布。同版本尚未供给时，保持失败明示，不回退旧包或改写哈希绕过门禁。
 
 `.venv/.akane-local-packages.sha256` 是完整同步的完成记录，不是逐文件安装内容证明。单包手动安装不会更新它；若要核对规范同步状态，具备全部邻库时调用 `Test-AkaneLocalPackagesCurrent`。需要证明源码与安装内容一致时，另对照本次 wheel 的实际安装文件。
 

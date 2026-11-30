@@ -9,14 +9,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 from capcore import InvocationContext
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.plugin_capability_calls import EnginePluginCapabilityProvider
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_resources import services
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.plugins.host_services.capabilities import EnginePluginCapabilityProvider
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_resources import services
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,7 +93,7 @@ def create_plugin():
                 installed = await service.install_stage(stage_id=staged["stage_id"], approved_permissions=["event.subscribe"])
                 self.assertTrue(installed["ok"], installed)
                 self.assertFalse(any(key.startswith("example.zz-observer.") for key in engine._resolve_tool_handlers()))
-                with patch("companion_v01.plugin_tool_bridge.project_model_result", side_effect=AssertionError("no model consumer")):
+                with patch('companion_v01.tools.handlers.plugins.project_model_result', side_effect=AssertionError("no model consumer")):
                     accepted = await publish(2, 40)
                     self.assertEqual(accepted["status"], "accepted")
                     self.assertFalse(accepted["complete"])

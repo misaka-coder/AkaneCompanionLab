@@ -49,7 +49,7 @@ QQ 主人可以直接开始、换同伴、切换世界后的陪玩，不需要�
 没有新事件、进展或障碍时保持安静。普通新消息可让后台回合让位，随后先核对最新状态再继续，不重复已经完成的动作。
 主人说停下就调用 `stop_session`，报告实际停止结果；明确停止或结果不明时不能自行恢复。
 
-建造前用 `load_skill(name=building_design, file="")` 读取游戏建筑指南。蓝图用
+建造前用游戏能力 `akane.minecraft.load_skill(name="building_design", file="")` 读取建筑指南；这是 Minecraft 工具，不是宿主 Skill 入口。蓝图用
 `blueprint(action=list)`、`blueprint_read` 检查尺寸和材料，`blueprint(action=build, control_id=当前编号, ...)` 建造。
 `create_companion` 和 `delete_companion` 只在主人明确要求时使用；删除会永久移除指定同伴。
 `get_events` 由后台独占消费并送入当前会话，不要另开消费者抢走任务完成事件。

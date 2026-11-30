@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import unittest
 
-from companion_v01 import music_control_store
+from companion_v01.music import preferences as music_control_store
 
 
 class MusicControlStoreTests(unittest.TestCase):

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from ..plugin_turn_intents import HostTurnIntent, HostTurnResult, PluginTurnError, apply_turn_intent, normalize_turn_intent
+from ..conversation.intents import HostTurnIntent, HostTurnResult, HostTurnError, apply_turn_intent, normalize_turn_intent
 
 import asyncio
 import json
@@ -15,47 +15,49 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from anyio import CancelScope
 
 import config
-from ..client_protocol import ClientMode, default_capabilities_for_mode
-from ..desktop_pet_contract import DESKTOP_PET_CONTRACT_VERSION, build_desktop_pet_error_payload
-from ..durable_session_queue import DurableSessionWorkQueue, RetryableSessionWorkError, SessionWorkError
-from ..host_completion_batch import (
-    completion_batch_key,
-    completion_input_fingerprint,
-    completion_metadata,
-    completion_timestamp,
-    prepare_completion_turn,
-    record_completion_delivery,
-    record_completion_error,
+from companion_v01.channels.protocol import ClientMode, default_capabilities_for_mode
+from companion_v01.channels.desktop.contracts import (
+    DESKTOP_PET_CONTRACT_VERSION,
+    build_desktop_pet_error_payload,
 )
-from ..turn_coordination import cancellation_requested, cancellation_scope
-from ..session_inbox import SessionInboxItem
-from ..plugin_api import DIRECT_CONVERSATION_EVENT, PluginInvocationContext
-from ..plugin_text_presentation import apply_plugin_text_presentation_policy
-from ..turn_coordination import TurnCoordinator
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.queues.contracts import RetryableSessionWorkError, SessionWorkError
+from ..conversation.job_completions import completion_batch_key, completion_input_fingerprint, completion_metadata, completion_timestamp
+from ..agent.completions.continuation import prepare_completion_turn
+from companion_v01.jobs.completions.delivery import record_completion_delivery, record_completion_error
+from companion_v01.jobs.observations import observation_scope
+from companion_v01.jobs.contracts import HostJobOwner
+from ..agent.controls.cancellation import cancellation_requested, cancellation_scope
+from companion_v01.conversation.inbox.contracts import SessionInboxItem
+from akane_plugin import DIRECT_CONVERSATION_EVENT, PluginInvocationContext
+from ..plugins.results.text import apply_plugin_text_presentation_policy
+from ..agent.controls.coordinator import TurnCoordinator
 from .think_stream import iterate_turn_events
-from .desktop_turn_events import DesktopTurnEventRelay, process_background_desktop_turn
+from companion_v01.agent.turns.context import is_transient_user_turn
+from companion_v01.channels.desktop.delivery.events import (
+    DesktopTurnEventRelay,
+    _EVENT_FIELDS as _DESKTOP_TURN_EVENT_FIELDS,
+)
+from companion_v01.channels.desktop.delivery.mirror import (
+    DESKTOP_AGENT_EVENT_PRESENTATION_FIELDS as _DESKTOP_AGENT_EVENT_PRESENTATION_FIELDS,
+    DesktopEventMirror,
+    desktop_frame_presentation as _desktop_frame_presentation,
+    desktop_tool_completion_frame as _desktop_tool_completion_frame,
+)
+from companion_v01.channels.desktop.turns import process_background_desktop_turn
 
 logger = logging.getLogger("akane.think")
 
 
 LogEvent = Callable[..., None]
-
-_DESKTOP_AGENT_EVENT_PRESENTATION_FIELDS = (
-    "trace_id",
-    "status",
-    "emotion",
-    "speech",
-    "speech_segments",
-    "speech_protocol",
-    "utterances",
-    "activity",
-    "care_state",
-    "character",
-    "choices",
-    "tool_events",
-    "client_mode",
-    "client",
-)
+_WORKBENCH_SKIPPED_STREAM_EVENTS = frozenset({
+    "stream_start",
+    "stream_end",
+    "speech_chunk",
+    "voice_segment",
+    "voice_unit_end",
+    "speech_unit_text",
+})
 
 
 def _desktop_agent_event_presentation(
@@ -93,27 +95,6 @@ def _desktop_agent_event_presentation(
     return presentation
 
 
-def _desktop_frame_presentation(frame: dict[str, Any]) -> dict[str, Any]:
-    frame = _desktop_tool_completion_frame(frame)
-    return {
-        key: frame[key]
-        for key in _DESKTOP_AGENT_EVENT_PRESENTATION_FIELDS
-        if key in frame
-    }
-
-
-def _desktop_tool_completion_frame(frame: dict[str, Any]) -> dict[str, Any]:
-    """Keep completed tool deliveries renderable without creating a reply cue."""
-    if not frame.get("_deliberate_silence"):
-        return frame
-    if not any(event.get("type") in {"file_ready", "generated_file_ready"} and event.get("send_to_user")
-               for event in frame.get("tool_events", ()) if isinstance(event, dict)):
-        return frame
-    # The desktop's legacy silence flag skips its entire render function.
-    # File-only completion needs that existing function, but no reply effects.
-    return {key: value for key, value in frame.items() if key not in {"_deliberate_silence", "emotion", "activity"}}
-
-
 def build_think_router(
     *,
     engine: Any,
@@ -127,6 +108,7 @@ def build_think_router(
     desktop_agent_frame_delivery: Callable[[dict[str, Any]], Any] | None = None,
     desktop_agent_event_delivery: Callable[[dict[str, Any]], Any] | None = None,
     desktop_agent_event_available: Callable[[], bool] | None = None,
+    desktop_workbench: Any = None,
     plugin_turn_router: Any = None,
     plugin_conversation_ref_issuer: Callable[..., str] | None = None,
     admin_auth: Any = None,
@@ -138,16 +120,22 @@ def build_think_router(
         policy = getattr(engine, "owner_private_policy", None)
         payload.pop("_memory_desktop_ref", None)
         payload.pop("_memory_qq_ref", None)
+        payload.pop("_workbench_requested_skills", None)
+        payload.pop("_workbench_requested_memories", None)
         payload.pop("memory_channel", None)
         if policy is None:
             return
-        from ..deployment_security import AdminWriteAuth
+        from companion_v01.host.security.deployment import AdminWriteAuth
         decision = (admin_auth or AdminWriteAuth.local_compatibility()).authorize(request)
         if policy.enabled and not decision.ok:
             raise HTTPException(status_code=decision.status_code, detail=decision.reason)
         character = engine._resolve_payload_character_pack_id(payload)
         policy.stamp_desktop(payload, owner_authenticated=decision.ok, character=character)
         payload["character_pack_id"] = character
+        profile, _session, actor = _turn_identity(payload)
+        payload.setdefault("actor_stable_id", actor)
+        payload.setdefault("actor_profile_user_id", profile)
+        payload.setdefault("authorization_profile_user_id", profile)
 
     def _coordination_identity(payload):
         profile, session, actor = _turn_identity(payload)
@@ -166,6 +154,181 @@ def build_think_router(
         profile_user_id = str(payload.get("real_user_id") or session_id)
         actor_id = str(payload.get("actor_stable_id") or f"desktop:{profile_user_id}").strip()
         return profile_user_id, session_id, actor_id
+
+    def _workbench_scope(payload: dict[str, Any]):
+        if desktop_workbench is None:
+            return None
+        profile_user_id, session_id, _ = _turn_identity(payload)
+        candidate = dict(payload)
+        candidate["user_id"] = session_id
+        candidate["real_user_id"] = profile_user_id
+        try:
+            return desktop_workbench.scope(candidate)
+        except ValueError:
+            return None
+
+    def _is_silent_proactive_frame(frame: Any) -> bool:
+        if not isinstance(frame, dict):
+            return True
+        if bool(frame.get("_deliberate_silence")) or bool(frame.get("_private_activity_deferred")):
+            return True
+        if str(frame.get("speech") or "").strip():
+            return False
+        if any(str(item or "").strip() for item in (frame.get("speech_segments") or ())):
+            return False
+        if any(isinstance(unit, dict) and str(unit.get("text") or "").strip() for unit in (frame.get("utterances") or ())):
+            return False
+        if any(isinstance(ev, dict) and ev.get("send_to_user") for ev in (frame.get("tool_events") or ())):
+            return False
+        return True
+
+    def _workbench_input_artifacts(wb_scope, payload: dict[str, Any]) -> list[dict[str, str]]:
+        raw_ids = payload.get("current_attachment_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return []
+        try:
+            from companion_v01.channels.desktop.inbound.attachments import resolve_desktop_attachment_refs
+            profile, session = desktop_workbench.material_identity(wb_scope, "")
+            items, _ = resolve_desktop_attachment_refs(
+                engine,
+                profile_user_id=profile,
+                session_id=session,
+                character_pack_id=wb_scope.character,
+                attachment_ids=raw_ids,
+            )
+            return [{"handle": item["attachment_handle"]} for item in items if item.get("attachment_handle")]
+        except Exception:
+            return []
+
+    def _workbench_record_input(wb_scope, *, run_id: str, payload: dict[str, Any], source_message_id: str) -> None:
+        if wb_scope is None or desktop_workbench is None or not run_id or is_transient_user_turn(payload):
+            return
+        try:
+            desktop_workbench.history_boundary(wb_scope, "")
+            text = str(payload.get("message") or "")
+            speaker = str(payload.get("actor_display_name") or "我")
+            artifacts = _workbench_input_artifacts(wb_scope, payload)
+            desktop_workbench.record(
+                wb_scope,
+                "",
+                run_id,
+                f"input:{source_message_id}",
+                "input",
+                {"message_id": source_message_id, "speaker": speaker, "text": text[:1000], "artifacts": artifacts},
+                text,
+            )
+        except Exception as exc:
+            logger.warning("desktop_workbench_input_sync_failed error_type=%s", type(exc).__name__)
+
+    class _WorkbenchTurnSync:
+        """Pure SQLite workbench mirror for live /think and /think_once turns (never pushes to desktop pet)."""
+
+        def __init__(self, wb_scope, *, run_id: str, attempt: int, payload: dict[str, Any]) -> None:
+            self.scope = wb_scope
+            self.run_id = run_id
+            self.attempt = attempt
+            self.transient = is_transient_user_turn(payload)
+            self.started = False
+            self.final_recorded = False
+            self._stream_seq = 0
+            self._role_deliver = desktop_workbench.role_delivery(wb_scope, run_id, attempt)
+            self._observer = desktop_workbench.observer(wb_scope, "", run_id, epoch=attempt)
+            try:
+                desktop_workbench.history_boundary(wb_scope, "")
+            except Exception as exc:
+                logger.warning("desktop_workbench_boundary_sync_failed error_type=%s", type(exc).__name__)
+
+        def record_input(self, payload: dict[str, Any], source_message_id: str) -> None:
+            _workbench_record_input(self.scope, run_id=self.run_id, payload=payload, source_message_id=source_message_id)
+
+        def start(self) -> None:
+            if not self.transient:
+                self.ensure_started()
+
+        def ensure_started(self) -> None:
+            if self.started:
+                return
+            self.started = True
+            try:
+                desktop_workbench.record(
+                    self.scope,
+                    "",
+                    self.run_id,
+                    f"start:{self.attempt}",
+                    "run_start",
+                    {"attempt": self.attempt, "execution_epoch": self.attempt},
+                )
+            except Exception as exc:
+                logger.warning("desktop_workbench_start_sync_failed error_type=%s", type(exc).__name__)
+
+        def observation_sink(self):
+            def sink(kind, data, content):
+                if self.transient and kind != "model_retry":
+                    return
+                try:
+                    self._observer(kind, data, content)
+                except Exception as exc:
+                    logger.warning("desktop_workbench_observation_sync_failed error_type=%s", type(exc).__name__)
+            return sink
+
+        def on_stream_event(self, event: Any) -> None:
+            if not isinstance(event, dict):
+                return
+            event_type = str(event.get("type") or "")
+            if event_type == "final":
+                final_payload = event.get("payload")
+                if isinstance(final_payload, dict):
+                    self.record_final(final_payload)
+                return
+            if self.transient:
+                return
+            if event_type not in _DESKTOP_TURN_EVENT_FIELDS or event_type in _WORKBENCH_SKIPPED_STREAM_EVENTS:
+                return
+            projected = {
+                "type": event_type,
+                **{key: event[key] for key in _DESKTOP_TURN_EVENT_FIELDS[event_type] if key in event},
+            }
+            self._stream_seq += 1
+            try:
+                self._role_deliver({"_desktop_turn_event": {"sequence": self._stream_seq, "events": [projected]}})
+            except Exception as exc:
+                logger.warning("desktop_workbench_stream_sync_failed error_type=%s", type(exc).__name__)
+
+        def record_final(self, final_payload: Any) -> None:
+            if self.final_recorded or not isinstance(final_payload, dict):
+                return
+            if self.transient and _is_silent_proactive_frame(final_payload):
+                return
+            self.ensure_started()
+            self.final_recorded = True
+            try:
+                speech = str(final_payload.get("speech") or "")
+                desktop_workbench.record(
+                    self.scope,
+                    "",
+                    self.run_id,
+                    f"final:{self.attempt}",
+                    "final",
+                    desktop_workbench.final_data(final_payload),
+                    speech,
+                )
+            except Exception as exc:
+                logger.warning("desktop_workbench_final_sync_failed error_type=%s", type(exc).__name__)
+
+        def record_error(self, exc: Exception) -> None:
+            if self.transient and not self.started:
+                return
+            try:
+                desktop_workbench.record(
+                    self.scope,
+                    "",
+                    self.run_id,
+                    f"failed:{self.attempt}",
+                    "run_error",
+                    {"reason": str(getattr(exc, "reason", "") or type(exc).__name__)},
+                )
+            except Exception as record_exc:
+                logger.warning("desktop_workbench_error_sync_failed error_type=%s", type(record_exc).__name__)
 
     def _plugin_context(payload):
         profile, session, _ = _turn_identity(payload)
@@ -268,17 +431,18 @@ def build_think_router(
         except Exception:
             return False
 
-    async def _deliver_desktop_frame(frame: dict[str, Any], relay: DesktopTurnEventRelay | None = None) -> dict[str, Any]:
+    async def _deliver_desktop_frame(frame: dict[str, Any], relay: DesktopTurnEventRelay | None = None, *, delivery=None) -> dict[str, Any]:
         if cancellation_requested():
             return {"ok": False, "status": "cancelled", "reason": "turn_scope_revoked"}
-        if _desktop_tool_completion_frame(frame).get("_deliberate_silence"):
+        if _desktop_tool_completion_frame(frame).get("_deliberate_silence") and delivery is None:
             if relay is not None:
                 await relay.end()
             return {"ok": True, "status": "not_requested"}
-        if desktop_agent_frame_delivery is None:
+        sender = delivery or desktop_agent_frame_delivery
+        if sender is None:
             return {"ok": False, "status": "unavailable", "reason": "desktop_client_unavailable"}
         presentation = _desktop_frame_presentation(frame)
-        delivered = desktop_agent_frame_delivery(relay.final_presentation(presentation) if relay else presentation)
+        delivered = sender(relay.final_presentation(presentation) if relay else presentation)
         if hasattr(delivered, "__await__"):
             delivered = await delivered
         return delivered if isinstance(delivered, dict) else {
@@ -287,25 +451,66 @@ def build_think_router(
             "reason": "desktop_delivery_result_invalid",
         }
 
-    async def _deliver_completion_files(completion) -> dict[str, Any]:
-        results = []
-        for event in completion.direct_events():
-            if not event.get("send_to_user"):
-                continue
-            target = event["generated_file"]
-            with cancellation_scope(lambda target=target: not completion.allows_file_target(target)):
-                try:
-                    delivered = await _deliver_desktop_frame({
-                        "status": "ok", "speech": "", "speech_segments": [],
-                        "_deliberate_silence": True, "tool_events": [event],
-                        "client_mode": "desktop_pet"})
-                except Exception as exc:
-                    delivered = {"ok": False, "status": "failed", "reason": type(exc).__name__}
-            results.append({"generated_id": target["generated_id"], **delivered})
+    def _completion_file_summary(results):
         all_ok = all(result.get("ok") for result in results)
         any_ok = any(result.get("ok") for result in results)
-        return {"ok": all_ok, "status": "queued" if all_ok and results else "not_requested" if all_ok
+        statuses = {str(result.get("status") or "unknown") for result in results}
+        completed_status = next(iter(statuses)) if len(statuses) == 1 else "completed"
+        return {"ok": all_ok, "status": completed_status if all_ok and results else "not_requested" if all_ok
                 else "partial" if any_ok else "failed", "count": len(results), "results": results}
+
+    async def _deliver_completion_files(completion, items, *, delivery=None) -> dict[str, Any]:
+        results = []
+        for job in completion.direct_jobs():
+            events = [event for event in completion.direct_events(job_ids={job.job_id}) if event.get("send_to_user")]
+            previous = job.delivery_receipt
+            saved = {result["generated_id"]: result for result in previous.get("files", {}).get("results", [])}
+            job_results = []
+            for event in events:
+                generated_id = event["generated_file"]["generated_id"]
+                prior = saved.get(generated_id)
+                if prior is None and previous.get("stage") == "delivery" and previous.get("status") in {"completed", "failed"}:
+                    # Legacy aggregate receipts cannot prove which failed item is safe to retry.
+                    prior = {"ok": previous["status"] == "completed",
+                             "status": previous.get("delivery_status") if previous["status"] == "completed" else "unknown"}
+                job_results.append({"generated_id": generated_id, **(prior or {"ok": False, "status": "not_started"})})
+            if not events and saved:
+                # Revocation can remove all current events after an interrupted
+                # send. It cannot erase earlier ACKs or turn a lost ACK into no send.
+                job_results = [dict(result) for result in saved.values()]
+
+            def record_files(*, in_progress=False):
+                summary = _completion_file_summary(job_results)
+                record_completion_delivery(engine, items, ok=summary["ok"], model_status="not_requested",
+                    delivery_status=summary["status"], files=summary, job_ids={job.job_id}, retain_file_results=True,
+                    files_in_progress=in_progress)
+
+            for event, result in zip(events, job_results):
+                if result.get("ok") or result.get("status") not in {"failed", "not_started"}:
+                    continue
+                target = event["generated_file"]
+                # Persist uncertainty before crossing the transport boundary. An interrupted
+                # or lost ACK must not become permission to send the same picture again.
+                result.update(ok=False, status="unknown")
+                record_files(in_progress=True)
+                with cancellation_scope(lambda target=target, job_id=job.job_id:
+                                        not completion.allows_file_target(target, job_ids={job_id})):
+                    try:
+                        delivered = await _deliver_desktop_frame({
+                            "status": "ok", "speech": "", "speech_segments": [],
+                            "_deliberate_silence": True, "tool_events": [event],
+                            "client_mode": "desktop_pet"}, delivery=delivery)
+                    except Exception as exc:
+                        delivered = {"ok": False, "status": "unknown", "reason": type(exc).__name__}
+                result.pop("reason", None)
+                if delivered.get("reason") == "desktop_delivery_result_invalid":
+                    delivered = {**delivered, "status": "unknown"}
+                result.update(delivered)
+                record_files(in_progress=True)
+            if events or previous.get("stage") != "delivery" or previous.get("status") == "processing":
+                record_files()
+            results.extend(job_results)
+        return _completion_file_summary(results)
 
     async def _reserve_desktop_turn(payload: dict[str, Any]) -> dict[str, Any]:
         policy = getattr(engine, "owner_private_policy", None)
@@ -406,7 +611,7 @@ def build_think_router(
 
         try:
             event_request = normalize_turn_intent(event_request)
-        except PluginTurnError as exc:
+        except HostTurnError as exc:
             return HostTurnResult(False, "rejected", exc.reason)
         if event_request.requires_queue and not isinstance(session_work_queue, DurableSessionWorkQueue):
             return HostTurnResult(False, "rejected", "agent_turn_queue_unavailable")
@@ -431,6 +636,10 @@ def build_think_router(
             "session_id": session_id,
             "real_user_id": profile_user_id,
             "actor_stable_id": "host:plugin_event",
+            # The event remains a system stimulus, but its signed desktop
+            # conversation owns the same approval policy as a human turn.
+            "actor_profile_user_id": profile_user_id,
+            "authorization_profile_user_id": profile_user_id,
             "message": message,
             "memory_message": message,
             "timestamp": timestamp,
@@ -459,6 +668,14 @@ def build_think_router(
                 "mentions": [],
             },
         }
+        payload.update(turn_kind=str(getattr(event_request, "turn_kind", "") or "plugin_event"),
+            initiative_rule_id=str(getattr(event_request, "initiative_rule_id", "") or ""),
+            initiative_fire=getattr(event_request, "initiative_fire", None))
+        if event_request.source == "host.goals" and event_request.event_type == "goal.continue":
+            continuation = getattr(engine, "goal_continuation", None)
+            envelope = (event_request.data or {}).get("continuation") if isinstance(event_request.data, dict) else None
+            if continuation is None or not continuation.restore_authority(payload, envelope):
+                return HostTurnResult(False, "stopped", "goal_continuation_expired", "not_sent")
         if isinstance(session_work_queue, DurableSessionWorkQueue):
             source_event_id = str(
                 getattr(event_request, "idempotency_key", "") or event_request.trace_id or ""
@@ -498,9 +715,9 @@ def build_think_router(
         async with relay, turn_coordinator.hold(
             profile_user_id,
             session_id,
-            actor_id="host:plugin_event",
+            actor_id=payload["actor_stable_id"],
             channel="desktop_pet",
-            turn_kind="plugin_event",
+            turn_kind=payload["turn_kind"],
             memory_domain=character_pack_id,
         ) as turn_control_id:
             payload["_turn_control_id"] = turn_control_id
@@ -537,10 +754,23 @@ def build_think_router(
                     str(delivery_result.get("reason") or "agent_event_delivery_failed"),
                     str(delivery_result.get("status") or "not_sent"),
                 )
+            if payload.get("initiative_rule_id"):
+                engine._note_initiative_turn_outcome(payload=payload, delivery={"frame": frame,
+                    "send_result": delivery_result, "reply_messages": [frame.get("speech", "")],
+                    "final_frame_received": True}, profile_user_id=profile_user_id, session_id=session_id,
+                    character_pack_id=character_pack_id)
             return HostTurnResult(True, "completed", "", str(delivery_result.get("status") or "queued"))
 
     if plugin_agent_event_handler_registrar is not None:
         plugin_agent_event_handler_registrar("desktop_pet", _submit_plugin_agent_event)
+
+    def _agent_message_already_recorded(payload, profile_user_id, session_id):
+        event = payload.get("plugin_external_event") or {}
+        if event.get("event_type") != "agent.message" or event.get("source") != "host.agent_messages":
+            return False
+        message_id = (event.get("data") or {}).get("message_id", "")
+        return bool(message_id and engine.agent_messages.parent_message_recorded(
+            message_id, owner=HostJobOwner(profile_user_id, session_id)))
 
     async def _handle_queued_desktop_work(_key: str, items: list[SessionInboxItem]) -> None:
         if not items:
@@ -549,14 +779,25 @@ def build_think_router(
         request_id = str(item.payload.get("plugin_turn_request_id") or "")
         if request_id:
             if plugin_turn_router is None:
-                raise PluginTurnError("agent_turn_scope_expired")
+                raise HostTurnError("agent_turn_scope_expired")
             plugin_turn_router.require_pending(request_id)
         payload = dict(item.payload.get("turn_payload") or {})
+        envelope = payload.get("_goal_continuation")
+        if envelope is not None:
+            continuation = getattr(engine, "goal_continuation", None)
+            if continuation is None or continuation.validate_envelope(envelope) is None:
+                return
         profile_user_id, session_id, actor_id = _turn_identity(payload)
         if profile_user_id != item.profile_user_id or session_id != item.session_id:
             raise ValueError("desktop_session_work_identity_mismatch")
         profile_user_id, session_id, actor_id = _coordination_identity(payload)
-        if not _desktop_delivery_is_available():
+        # Live collection can settle the input before its queued wake runs.
+        # Retire it even when no desktop delivery is currently available.
+        if _agent_message_already_recorded(payload, profile_user_id, session_id):
+            return
+        view_delivery = desktop_workbench.queued_delivery(item, payload) if desktop_workbench else None
+        wb_scope = _workbench_scope(payload) if view_delivery else None
+        if view_delivery is None and not _desktop_delivery_is_available():
             raise RetryableSessionWorkError(
                 "desktop_client_unavailable",
                 retry_delay_seconds=5.0,
@@ -566,101 +807,141 @@ def build_think_router(
             "client_capabilities",
             list(default_capabilities_for_mode(ClientMode.DESKTOP_PET)),
         )
-        relay = DesktopTurnEventRelay(payload, desktop_agent_event_delivery,
+        mirror = None
+        if view_delivery is not None:
+            mirror = DesktopEventMirror(desktop_agent_event_delivery, available=desktop_agent_event_available)
+
+            def _dual_queued_delivery(envelope):
+                result = view_delivery(envelope)
+                mirror.enqueue(envelope)
+                return result
+
+            active_delivery = _dual_queued_delivery
+        else:
+            active_delivery = desktop_agent_event_delivery
+        relay = DesktopTurnEventRelay(payload, active_delivery,
                                      phase="resuming" if item.attempts > 1 else "queued",
                                      defer_start=bool(completion_batch_key(item)))
         if not completion_batch_key(item) and not request_id:
             payload["memory_idempotency_key"] = f"session-inbox:{item.item_id}"
-        with _inbound_scope(payload) if payload.get("turn_kind") != "plugin_event" else nullcontext("") as inbound:
-            if payload.get("turn_kind") != "plugin_event":
-                await _publish_plugin_direct_event(None, payload)
-            async with relay, turn_coordinator.hold(
-                profile_user_id,
-                session_id,
-                actor_id=f"desktop:{profile_user_id}" if request_id else actor_id,
-                channel="desktop_pet",
-                turn_kind=str(payload.get("turn_kind") or ""),
-                memory_domain=str(payload.get("character_pack_id") or ""),
-            ) as turn_control_id:
-                if completion_batch_key(item) or request_id:
-                    await session_work_queue.begin_processing(items)
-                if completion_batch_key(item):
-                    completion = prepare_completion_turn(engine, items)
-                    payload, prepared_frame = completion.payload, completion.prepared_frame
-                    payload.setdefault("client_mode", ClientMode.DESKTOP_PET.value)
-                    payload.setdefault("client_capabilities", list(default_capabilities_for_mode(ClientMode.DESKTOP_PET)))
-                else:
-                    completion, prepared_frame = None, None
-                payload["_turn_control_id"] = turn_control_id
-                if request_id:
-                    apply_turn_intent(payload, plugin_turn_router.begin(request_id, turn_control_id))
-                with completion.processing(turn_coordinator, turn_control_id) if completion else nullcontext():
-                    with plugin_turn_router.processing(request_id) if request_id else _inbound_processing(inbound, turn_control_id):
-                        if prepared_frame is not None:
-                            frame, model_status = prepared_frame, "not_requested"
-                        elif cancellation_requested():
-                            frame, model_status = {"status": "stopped", "speech": ""}, "not_requested"
+        try:
+            with _inbound_scope(payload) if not payload.get("plugin_external_event") else nullcontext("") as inbound:
+                if not payload.get("plugin_external_event"):
+                    await _publish_plugin_direct_event(None, payload)
+                async with relay, turn_coordinator.hold(
+                    profile_user_id,
+                    session_id,
+                    actor_id=f"desktop:{profile_user_id}" if request_id else actor_id,
+                    channel="desktop_pet",
+                    turn_kind=str(payload.get("turn_kind") or ""),
+                    memory_domain=str(payload.get("character_pack_id") or ""),
+                ) as turn_control_id:
+                    with session_work_queue.active_turn(items, turn_control_id):
+                        # The previous turn may collect it while this handler waits
+                        # for ownership; only the check inside the hold closes that race.
+                        if _agent_message_already_recorded(payload, profile_user_id, session_id):
+                            return
+                        if view_delivery and wb_scope is not None:
+                            desktop_workbench.history_boundary(wb_scope, "")
+                            desktop_workbench.record(wb_scope, "", item.item_id,
+                                f"start:{item.attempts}", "run_start", {"attempt": item.attempts, "execution_epoch": item.attempts})
+                        if completion_batch_key(item) or request_id:
+                            await session_work_queue.begin_processing(items)
+                        if completion_batch_key(item):
+                            completion = prepare_completion_turn(engine, items)
+                            payload, prepared_frame = completion.payload, completion.prepared_frame
+                            payload.setdefault("client_mode", ClientMode.DESKTOP_PET.value)
+                            payload.setdefault("client_capabilities", list(default_capabilities_for_mode(ClientMode.DESKTOP_PET)))
                         else:
-                            frame = await process_background_desktop_turn(engine, payload, relay)
-                            model_status = "stopped" if isinstance(frame, dict) and frame.get("status") == "stopped" else "completed"
-                    if cancellation_requested():
-                        frame = {"status": "stopped", "speech": ""}
-                    if prepared_frame is not None and not completion.direct_events():
-                        await relay.end()
-                        record_completion_delivery(engine, items, ok=True, model_status="not_requested",
-                            delivery_status="not_requested")
-                        return
-                    if isinstance(frame, dict) and frame.get("status") == "stopped":
-                        await relay.end(stopped=True)
-                        record_completion_delivery(engine, items, ok=False, model_status=model_status,
-                            delivery_status="not_sent", reason="host_completion_stopped")
-                        _finish_inbound(inbound, frame=frame)
+                            completion, prepared_frame = None, None
+                        payload["_turn_control_id"] = turn_control_id
                         if request_id:
-                            plugin_turn_router.finish(request_id, model_status="stopped",
-                                                      reason=str(frame.get("reason") or ""))
-                        return
-                    if not isinstance(frame, dict) or bool(frame.get("_transient_final_failure")):
-                        if completion_batch_key(item):
-                            raise SessionWorkError("host_completion_turn_incomplete")
-                        raise RuntimeError("desktop_session_turn_incomplete")
-                    try:
-                        model_delivery = await _deliver_desktop_frame(frame, relay)
-                        files = (await _deliver_completion_files(completion)
-                                 if completion and model_delivery.get("ok") else None)
-                        delivery_result = model_delivery
-                        if files and (not files["ok"] or model_delivery.get("status") == "not_requested"):
-                            delivery_result = {"ok": files["ok"], "status": files["status"],
-                                               "reason": "" if files["ok"] else "host_completion_file_delivery_incomplete"}
-                    except Exception:
-                        _finish_inbound(inbound, frame=frame, delivery_status="failed", reason="agent_turn_delivery_failed")
-                        if request_id:
-                            plugin_turn_router.finish(request_id, model_status="completed", delivery_status="failed",
-                                                      reason="agent_turn_delivery_failed")
-                        raise
-                    record_completion_delivery(engine, items, ok=model_delivery.get("ok") is True,
-                        model_status=model_status, delivery_status=str(model_delivery.get("status") or "failed"),
-                        reason="" if model_delivery.get("ok") else "host_completion_frame_delivery_failed",
-                        files=files, files_for_direct_jobs=True)
-                    if delivery_result.get("ok") is not True:
-                        _finish_inbound(inbound, frame=frame, delivery_status=str(delivery_result.get("status") or "failed"), reason="agent_turn_delivery_failed")
-                        if request_id:
-                            plugin_turn_router.finish(request_id, model_status="completed",
-                                delivery_status=str(delivery_result.get("status") or "failed"), reason="agent_turn_delivery_failed")
-                        if completion_batch_key(item):
-                            raise SessionWorkError("host_completion_frame_delivery_failed")
-                        raise RuntimeError(str(delivery_result.get("reason") or "desktop_delivery_failed"))
-                    if request_id:
-                        plugin_turn_router.finish(request_id, model_status="completed",
-                                                  delivery_status=str(delivery_result.get("status") or "queued"))
-                    _finish_inbound(inbound, frame=frame, delivery_status=str(delivery_result.get("status") or "queued"))
-                    log_event(
-                        "desktop_session_work_completed",
-                        session_id=session_id,
-                        profile_user_id=profile_user_id,
-                        source_event_id=item.source_event_id,
-                        delivery_status=str(delivery_result.get("status") or "queued"),
-                        batch_count=len(items),
-                    )
+                            apply_turn_intent(payload, plugin_turn_router.begin(request_id, turn_control_id))
+                        receipt_job_ids = completion.model_job_ids if completion else None
+                        files = None
+                        if completion:
+                            # Direct artifacts do not depend on another Job's model followup.
+                            # Keep explicit turn stops and each file's own revocation, but do not
+                            # apply the required-model Job's scope to independent direct Jobs.
+                            with cancellation_scope(lambda: turn_coordinator.stop_requested(turn_control_id)):
+                                files = await _deliver_completion_files(completion, items, delivery=active_delivery if view_delivery else None)
+                        with completion.processing(turn_coordinator, turn_control_id, model_only=True) if completion else nullcontext():
+                            with plugin_turn_router.processing(request_id) if request_id else _inbound_processing(inbound, turn_control_id):
+                                if prepared_frame is not None:
+                                    frame, model_status = prepared_frame, "not_requested"
+                                elif cancellation_requested():
+                                    frame, model_status = {"status": "stopped", "speech": ""}, "not_requested"
+                                else:
+                                    sink = (desktop_workbench.observer(wb_scope, "", item.item_id,
+                                            epoch=item.attempts) if view_delivery and wb_scope is not None else None)
+                                    with observation_scope(sink):
+                                        frame = await process_background_desktop_turn(engine, payload, relay)
+                                    model_status = "stopped" if isinstance(frame, dict) and frame.get("status") == "stopped" else "completed"
+                            if cancellation_requested():
+                                frame = {"status": "stopped", "speech": ""}
+                            if prepared_frame is not None:
+                                await relay.end()
+                                if files and not files["ok"]:
+                                    raise SessionWorkError("host_completion_file_delivery_incomplete")
+                                return
+                            if isinstance(frame, dict) and frame.get("status") == "stopped":
+                                await relay.end(stopped=True)
+                                record_completion_delivery(engine, items, ok=False, model_status=model_status,
+                                    delivery_status="not_sent", reason="host_completion_stopped", job_ids=receipt_job_ids)
+                                _finish_inbound(inbound, frame=frame)
+                                if request_id:
+                                    plugin_turn_router.finish(request_id, model_status="stopped",
+                                                              reason=str(frame.get("reason") or ""))
+                                return
+                            if not isinstance(frame, dict) or bool(frame.get("_transient_final_failure")):
+                                if completion_batch_key(item):
+                                    raise SessionWorkError("host_completion_turn_incomplete")
+                                raise RuntimeError("desktop_session_turn_incomplete")
+                            try:
+                                model_delivery = await _deliver_desktop_frame(frame, relay, delivery=active_delivery if view_delivery else None)
+                                delivery_result = model_delivery
+                                if files and (not files["ok"] or model_delivery.get("status") == "not_requested"):
+                                    delivery_result = {"ok": files["ok"], "status": files["status"],
+                                                       "reason": "" if files["ok"] else "host_completion_file_delivery_incomplete"}
+                            except Exception:
+                                _finish_inbound(inbound, frame=frame, delivery_status="failed", reason="agent_turn_delivery_failed")
+                                if request_id:
+                                    plugin_turn_router.finish(request_id, model_status="completed", delivery_status="failed",
+                                                              reason="agent_turn_delivery_failed")
+                                raise
+                            record_completion_delivery(engine, items, ok=model_delivery.get("ok") is True,
+                                model_status=model_status, delivery_status=str(model_delivery.get("status") or "failed"),
+                                reason="" if model_delivery.get("ok") else "host_completion_frame_delivery_failed",
+                                files=files, files_for_direct_jobs=True, job_ids=receipt_job_ids)
+                            if delivery_result.get("ok") is not True:
+                                _finish_inbound(inbound, frame=frame, delivery_status=str(delivery_result.get("status") or "failed"), reason="agent_turn_delivery_failed")
+                                if request_id:
+                                    plugin_turn_router.finish(request_id, model_status="completed",
+                                        delivery_status=str(delivery_result.get("status") or "failed"), reason="agent_turn_delivery_failed")
+                                if completion_batch_key(item):
+                                    raise SessionWorkError("host_completion_frame_delivery_failed")
+                                raise RuntimeError(str(delivery_result.get("reason") or "desktop_delivery_failed"))
+                            if request_id:
+                                plugin_turn_router.finish(request_id, model_status="completed",
+                                                          delivery_status=str(delivery_result.get("status") or "queued"))
+                            _finish_inbound(inbound, frame=frame, delivery_status=str(delivery_result.get("status") or "queued"))
+                            if payload.get("initiative_rule_id"):
+                                engine._note_initiative_turn_outcome(payload=payload, delivery={"frame": frame,
+                                    "send_result": delivery_result, "reply_messages": [frame.get("speech", "")],
+                                    "final_frame_received": True}, profile_user_id=profile_user_id, session_id=session_id,
+                                    character_pack_id=str(payload.get("character_pack_id") or ""))
+                            log_event(
+                                "desktop_session_work_completed",
+                                session_id=session_id,
+                                profile_user_id=profile_user_id,
+                                source_event_id=item.source_event_id,
+                                delivery_status=str(delivery_result.get("status") or "queued"),
+                                batch_count=len(items),
+                            )
+        finally:
+            if mirror is not None:
+                await mirror.close()
+
 
     def _desktop_session_work_error(
         _key: str,
@@ -668,6 +949,9 @@ def build_think_router(
         exc: BaseException,
     ) -> None:
         item = items[0] if items else None
+        continuation = getattr(engine, "goal_continuation", None)
+        if continuation is not None:
+            continuation.on_queue_error(_key)
         if not isinstance(exc, RetryableSessionWorkError):
             record_completion_error(engine, items, exc)
         request_id = str(item.payload.get("plugin_turn_request_id") or "") if item else ""
@@ -723,7 +1007,10 @@ def build_think_router(
         if isinstance(payload, JSONResponse):
             return payload
         profile_user_id, session_id, actor_id = _coordination_identity(payload)
-        if not isinstance(session_work_queue, DurableSessionWorkQueue) or not turn_coordinator.is_busy(
+        if not isinstance(session_work_queue, DurableSessionWorkQueue):
+            return JSONResponse({"ok": False, "status": "rejected", "reason": "agent_turn_queue_unavailable"},
+                status_code=503, headers={"Cache-Control": "no-store"})
+        if not turn_coordinator.is_busy(
             profile_user_id,
             session_id,
         ):
@@ -739,15 +1026,24 @@ def build_think_router(
                 memory_domain=str(payload.get("character_pack_id") or ""),
             )
             status_code = 202 if result.get("ok") else (409 if result.get("status") == "finalizing" else 404)
+            if result.get("ok"):
+                steer_source_id = str(payload.get("source_message_id") or f"steer:{uuid.uuid4().hex}")
+                _workbench_record_input(_workbench_scope(payload), run_id=steer_source_id,
+                                        payload=payload, source_message_id=steer_source_id)
             return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
 
         reservation = await _reserve_desktop_turn(payload)
         if not reservation.get("ok"):
             return JSONResponse(reservation, status_code=409, headers={"Cache-Control": "no-store"})
         if reservation.get("status") in {"queued", "duplicate"}:
+            if reservation.get("status") == "queued":
+                queued_item_id = str(reservation.get("item_id") or "")
+                source_message_id = str(payload.get("source_message_id") or queued_item_id)
+                _workbench_record_input(_workbench_scope(payload), run_id=queued_item_id,
+                                        payload=payload, source_message_id=source_message_id)
             return JSONResponse(reservation, status_code=202, headers={"Cache-Control": "no-store"})
         item_id = str(reservation.get("item_id") or "")
-        result = turn_coordinator.offer_steer(
+        result = session_work_queue.offer_steer(turn_coordinator, item=reservation["items"][0],
             profile_user_id=profile_user_id,
             session_id=session_id,
             actor_id=actor_id,
@@ -757,11 +1053,12 @@ def build_think_router(
             channel="desktop_pet",
             source_id=f"steer_{item_id}",
             memory_domain=str(payload.get("character_pack_id") or ""),
-            receipt_item_id=item_id,
-            receipt_claim_token=str(reservation.get("claim_token") or ""),
             current_attachment_ids=payload.get("current_attachment_ids"),
         )
         if result.get("ok"):
+            source_message_id = str(payload.get("source_message_id") or item_id)
+            _workbench_record_input(_workbench_scope(payload), run_id=item_id,
+                                    payload=payload, source_message_id=source_message_id)
             return JSONResponse(result, status_code=202, headers={"Cache-Control": "no-store"})
         requeued = await session_work_queue.requeue_claim(
             item_id,
@@ -771,6 +1068,9 @@ def build_think_router(
         if not requeued.get("ok"):
             return JSONResponse(requeued, status_code=409, headers={"Cache-Control": "no-store"})
         await session_work_queue.schedule_session(str(reservation.get("session_key") or ""))
+        source_message_id = str(payload.get("source_message_id") or item_id)
+        _workbench_record_input(_workbench_scope(payload), run_id=item_id,
+                                payload=payload, source_message_id=source_message_id)
         return JSONResponse(
             {"ok": True, "status": "queued", "reason": "steer_not_accepted_requeued"},
             status_code=202,
@@ -807,25 +1107,33 @@ def build_think_router(
         status_code = 202 if result.get("ok") else (409 if result.get("status") == "finalizing" else 404)
         return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
 
-    @router.post("/think")
-    async def think(request: Request):
+    async def _admit_desktop_turn(
+        request: Request,
+        *,
+        route_name: str,
+        started_at: float | None = None,
+    ) -> tuple[dict[str, Any], Any, dict[str, Any]] | JSONResponse:
         try:
             payload = await request.json()
         except Exception as exc:
+            if started_at is not None:
+                runtime_metrics.observe_request(route_name, duration_ms=(time.perf_counter() - started_at) * 1000, ok=False)
             return JSONResponse(
                 build_desktop_pet_error_payload(
                     error="invalid_json",
-                    message=f"无法读取 /think 请求：{str(exc)[:160]}",
+                    message=f"无法读取 /{route_name} 请求：{str(exc)[:160]}",
                     retryable=False,
                 ),
                 status_code=400,
                 headers={"Cache-Control": "no-store"},
             )
         if not isinstance(payload, dict):
+            if started_at is not None:
+                runtime_metrics.observe_request(route_name, duration_ms=(time.perf_counter() - started_at) * 1000, ok=False)
             return JSONResponse(
                 build_desktop_pet_error_payload(
                     error="invalid_payload",
-                    message="/think payload must be a JSON object",
+                    message=f"/{route_name} payload must be a JSON object",
                     retryable=False,
                 ),
                 status_code=400,
@@ -838,21 +1146,37 @@ def build_think_router(
             runtime_metrics.incr(f"public_guard_blocked_{guard_decision.reason}_total", 1)
             log_event(
                 "public_guard_blocked",
-                route="think",
+                route=route_name,
                 reason=guard_decision.reason,
                 message=guard_decision.message,
                 session_id=str(payload.get("user_id") or ""),
             )
             raise HTTPException(status_code=429, detail=guard_decision.message)
 
-        reservation = await _reserve_desktop_turn(payload)
+        try:
+            reservation = await _reserve_desktop_turn(payload)
+        except BaseException:
+            # Execution has not taken ownership yet, including when the
+            # durable inbox wait is cancelled before a response is created.
+            if guard_decision.acquired:
+                public_guard.release()
+            raise
         if not reservation.get("ok"):
             if guard_decision.acquired:
                 public_guard.release()
+            if started_at is not None:
+                runtime_metrics.observe_request(route_name, duration_ms=(time.perf_counter() - started_at) * 1000, ok=False)
             return JSONResponse(reservation, status_code=409, headers={"Cache-Control": "no-store"})
         if reservation.get("status") in {"queued", "duplicate"}:
             if guard_decision.acquired:
                 public_guard.release()
+            if reservation.get("status") == "queued":
+                queued_item_id = str(reservation.get("item_id") or "")
+                source_message_id = str(payload.get("source_message_id") or queued_item_id)
+                _workbench_record_input(_workbench_scope(payload), run_id=queued_item_id,
+                                        payload=payload, source_message_id=source_message_id)
+            if started_at is not None:
+                runtime_metrics.observe_request(route_name, duration_ms=(time.perf_counter() - started_at) * 1000, ok=True)
             return JSONResponse(
                 {
                     "type": "turn_queued",
@@ -863,6 +1187,21 @@ def build_think_router(
                 status_code=202,
                 headers={"Cache-Control": "no-store", "X-Akane-Contract": DESKTOP_PET_CONTRACT_VERSION},
             )
+        return payload, guard_decision, reservation
+
+    @router.post("/think")
+    async def think(request: Request):
+        admitted = await _admit_desktop_turn(request, route_name="think")
+        if isinstance(admitted, JSONResponse):
+            return admitted
+        payload, guard_decision, reservation = admitted
+        wb_scope = _workbench_scope(payload)
+        source_message_id = str(payload.get("source_message_id") or f"desktop:{uuid.uuid4().hex}")
+        wb_run_id = str(reservation["items"][0].item_id) if reservation.get("items") else source_message_id
+        wb_attempt = int(reservation["items"][0].attempts) if reservation.get("items") else 1
+        wb_sync = _WorkbenchTurnSync(wb_scope, run_id=wb_run_id, attempt=wb_attempt, payload=payload) if wb_scope is not None else None
+        if wb_sync is not None:
+            wb_sync.record_input(payload, source_message_id)
 
         stream_outcome = {"ok": False, "disconnected": False}
 
@@ -906,6 +1245,8 @@ def build_think_router(
                                 )
                                 partial["emotion"] = str(final_payload.get("emotion") or partial.get("emotion") or "")
                                 partial["speech"] = str(final_payload.get("speech") or partial.get("speech") or "")
+                        if wb_sync is not None:
+                            wb_sync.on_stream_event(event)
                         yield json.dumps(event, ensure_ascii=False) + "\n"
                     ok = True
                     stream_outcome["ok"] = True
@@ -914,6 +1255,8 @@ def build_think_router(
                     stream_outcome["disconnected"] = True
                     raise
                 except Exception as exc:
+                    if wb_sync is not None:
+                        wb_sync.record_error(exc)
                     yield json.dumps(
                         {
                             "type": "stream_error",
@@ -964,14 +1307,18 @@ def build_think_router(
                             profile_user_id, session_id, actor_id=actor_id, channel="desktop_pet",
                             memory_domain=str(payload.get("character_pack_id") or ""),
                         ) as turn_control_id:
-                            payload["_turn_control_id"] = turn_control_id
-                            active_stream = _stream_active(inbound, turn_control_id)
-                            try:
-                                async for chunk in active_stream:
-                                    yield chunk
-                            finally:
-                                with CancelScope(shield=True):
-                                    await active_stream.aclose()
+                            with session_work_queue.active_turn(reservation["items"], turn_control_id) if reservation.get("items") else nullcontext():
+                                payload["_turn_control_id"] = turn_control_id
+                                if wb_sync is not None:
+                                    wb_sync.start()
+                                active_stream = _stream_active(inbound, turn_control_id)
+                                try:
+                                    with observation_scope(wb_sync.observation_sink() if wb_sync is not None else None):
+                                        async for chunk in active_stream:
+                                            yield chunk
+                                finally:
+                                    with CancelScope(shield=True):
+                                        await active_stream.aclose()
                 except (GeneratorExit, asyncio.CancelledError):
                     stream_outcome["disconnected"] = True
                     raise
@@ -999,72 +1346,17 @@ def build_think_router(
     @router.post("/think_once")
     async def think_once(request: Request):
         started_at = time.perf_counter()
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            runtime_metrics.observe_request("think_once", duration_ms=(time.perf_counter() - started_at) * 1000, ok=False)
-            return JSONResponse(
-                build_desktop_pet_error_payload(
-                    error="invalid_json",
-                    message=f"无法读取 /think_once 请求：{str(exc)[:160]}",
-                    retryable=False,
-                ),
-                status_code=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        if not isinstance(payload, dict):
-            runtime_metrics.observe_request("think_once", duration_ms=(time.perf_counter() - started_at) * 1000, ok=False)
-            return JSONResponse(
-                build_desktop_pet_error_payload(
-                    error="invalid_payload",
-                    message="/think_once payload must be a JSON object",
-                    retryable=False,
-                ),
-                status_code=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        _stamp_desktop_origin(request, payload)
-        guard_decision = public_guard.try_acquire()
-        if not guard_decision.allowed:
-            runtime_metrics.incr("public_guard_blocked_total", 1)
-            runtime_metrics.incr(f"public_guard_blocked_{guard_decision.reason}_total", 1)
-            log_event(
-                "public_guard_blocked",
-                route="think_once",
-                reason=guard_decision.reason,
-                message=guard_decision.message,
-                session_id=str(payload.get("user_id") or ""),
-            )
-            raise HTTPException(status_code=429, detail=guard_decision.message)
-
-        reservation = await _reserve_desktop_turn(payload)
-        if not reservation.get("ok"):
-            if guard_decision.acquired:
-                public_guard.release()
-            runtime_metrics.observe_request(
-                "think_once",
-                duration_ms=(time.perf_counter() - started_at) * 1000,
-                ok=False,
-            )
-            return JSONResponse(reservation, status_code=409, headers={"Cache-Control": "no-store"})
-        if reservation.get("status") in {"queued", "duplicate"}:
-            if guard_decision.acquired:
-                public_guard.release()
-            runtime_metrics.observe_request(
-                "think_once",
-                duration_ms=(time.perf_counter() - started_at) * 1000,
-                ok=True,
-            )
-            return JSONResponse(
-                {
-                    "type": "turn_queued",
-                    "contract_version": DESKTOP_PET_CONTRACT_VERSION,
-                    "status": str(reservation.get("status") or "queued"),
-                    "reason": str(reservation.get("reason") or "session_inbox_waiting"),
-                },
-                status_code=202,
-                headers={"Cache-Control": "no-store", "X-Akane-Contract": DESKTOP_PET_CONTRACT_VERSION},
-            )
+        admitted = await _admit_desktop_turn(request, route_name="think_once", started_at=started_at)
+        if isinstance(admitted, JSONResponse):
+            return admitted
+        payload, guard_decision, reservation = admitted
+        wb_scope = _workbench_scope(payload)
+        source_message_id = str(payload.get("source_message_id") or f"desktop:{uuid.uuid4().hex}")
+        wb_run_id = str(reservation["items"][0].item_id) if reservation.get("items") else source_message_id
+        wb_attempt = int(reservation["items"][0].attempts) if reservation.get("items") else 1
+        wb_sync = _WorkbenchTurnSync(wb_scope, run_id=wb_run_id, attempt=wb_attempt, payload=payload) if wb_scope is not None else None
+        if wb_sync is not None:
+            wb_sync.record_input(payload, source_message_id)
         with _inbound_scope(payload) as inbound:
             try:
                 await _publish_plugin_direct_event(request, payload)
@@ -1091,11 +1383,19 @@ def build_think_router(
                         memory_domain=str(payload.get("character_pack_id") or ""),
                     ) as turn_control_id,
                 ):
-                    payload["_turn_control_id"] = turn_control_id
-                    with _inbound_processing(inbound, turn_control_id):
-                        frame = await asyncio.to_thread(engine.process_turn, payload)
+                    with session_work_queue.active_turn(reservation["items"], turn_control_id) if reservation.get("items") else nullcontext():
+                        payload["_turn_control_id"] = turn_control_id
+                        if wb_sync is not None:
+                            wb_sync.start()
+                        with _inbound_processing(inbound, turn_control_id), observation_scope(
+                                wb_sync.observation_sink() if wb_sync is not None else None):
+                            frame = await asyncio.to_thread(engine.process_turn, payload)
+                        if wb_sync is not None:
+                            wb_sync.record_final(frame)
                 completed = isinstance(frame, dict) and not bool(frame.get("_transient_final_failure"))
             except Exception as exc:
+                if wb_sync is not None:
+                    wb_sync.record_error(exc)
                 duration_ms = (time.perf_counter() - started_at) * 1000
                 runtime_metrics.observe_request("think_once", duration_ms=duration_ms, ok=False)
                 log_event("think_once_error", session_id=str(payload.get("user_id") or ""), message=str(exc))

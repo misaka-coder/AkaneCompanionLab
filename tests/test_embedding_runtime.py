@@ -6,8 +6,8 @@ import types
 import unittest
 from unittest.mock import patch
 
-from companion_v01.embedding_provider import CachedEmbeddingProvider
-from companion_v01.huggingface_provider import HuggingFaceEmbeddingProvider
+from companion_v01.embeddings.cache import CachedEmbeddingProvider
+from companion_v01.embeddings.providers.huggingface import HuggingFaceEmbeddingProvider
 
 
 class CudaOOM(RuntimeError):
@@ -100,7 +100,7 @@ class EmbeddingRuntimeTests(unittest.TestCase):
             "sentence_transformers": types.SimpleNamespace(SentenceTransformer=FakeModel),
             "torch": types.SimpleNamespace(cuda=self.cuda, OutOfMemoryError=CudaOOM),
         }))
-        self.stack.enter_context(patch("companion_v01.embedding_runtime.threading.Timer", FakeTimer))
+        self.stack.enter_context(patch("companion_v01.embeddings.runtime.threading.Timer", FakeTimer))
 
     def provider(self, **kwargs):
         provider = HuggingFaceEmbeddingProvider(model_name="fixture", **kwargs)
@@ -297,10 +297,10 @@ class EmbeddingRuntimeTests(unittest.TestCase):
 class EmbeddingRuntimeWiringTests(unittest.TestCase):
     def test_factory_passes_resource_configuration_to_real_provider_slot(self):
         import config
-        from companion_v01.engine_services.service_factories import ServiceFactoryMixin
-        from companion_v01.embedding_provider import HashedEmbeddingProvider
+        from companion_v01.embeddings.assembly import EmbeddingFactoryMixin
+        from companion_v01.embeddings.providers.hashed import HashedEmbeddingProvider
 
-        engine = ServiceFactoryMixin()
+        engine = EmbeddingFactoryMixin()
         with (
             patch.object(config, "MEMCORE_RETRIEVAL_MODE", "hybrid"),
             patch.object(config, "EMBEDDING_PROVIDER", "huggingface"),
@@ -308,7 +308,7 @@ class EmbeddingRuntimeWiringTests(unittest.TestCase):
             patch.object(config, "EMBEDDING_PRECISION", "float16"),
             patch.object(config, "EMBEDDING_BATCH_SIZE", 3),
             patch.object(config, "EMBEDDING_IDLE_CACHE_SECONDS", 7.0),
-            patch("companion_v01.engine_services.service_factories.HuggingFaceEmbeddingProvider",
+            patch("companion_v01.embeddings.assembly.HuggingFaceEmbeddingProvider",
                   return_value=HashedEmbeddingProvider()) as factory,
         ):
             engine._build_embedding_provider()
@@ -318,13 +318,13 @@ class EmbeddingRuntimeWiringTests(unittest.TestCase):
 
     def test_load_failure_preserves_sanitized_degraded_reason(self):
         import config
-        from companion_v01.engine_services.service_factories import ServiceFactoryMixin
+        from companion_v01.embeddings.assembly import EmbeddingFactoryMixin
 
-        engine = ServiceFactoryMixin()
+        engine = EmbeddingFactoryMixin()
         with (
             patch.object(config, "MEMCORE_RETRIEVAL_MODE", "hybrid"),
             patch.object(config, "EMBEDDING_PROVIDER", "huggingface"),
-            patch("companion_v01.engine_services.service_factories.HuggingFaceEmbeddingProvider",
+            patch("companion_v01.embeddings.assembly.HuggingFaceEmbeddingProvider",
                   side_effect=RuntimeError("private-path private-key")),
         ):
             engine._build_embedding_provider()
@@ -342,13 +342,13 @@ class EmbeddingRuntimeWiringTests(unittest.TestCase):
                  "cuda_metrics_available": True, "cuda_allocated_bytes": 1024,
                  "model_path": "private-path", "last_error": "private-key"}
         engine = types.SimpleNamespace(
-            vector_store=None, llm=types.SimpleNamespace(snapshot_metrics=lambda: {}),
-            snapshot_embedding_reindex_status=lambda: {}, snapshot_embedding_runtime=lambda: state,
+            llm=types.SimpleNamespace(snapshot_metrics=lambda: {}),
+            snapshot_embedding_runtime=lambda: state,
         )
         app = FastAPI()
         app.include_router(build_system_router(
             engine=engine, runtime_metrics=types.SimpleNamespace(snapshot=lambda: {}),
-            public_guard=types.SimpleNamespace(snapshot=lambda: {}), log_event=lambda *args, **kwargs: None,
+            public_guard=types.SimpleNamespace(snapshot=lambda: {}),
         ))
         with TestClient(app) as client:
             response = client.get("/metrics")

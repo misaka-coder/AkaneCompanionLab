@@ -38,6 +38,10 @@ export function createPerceptionController({
   const proactivePreparation = new ScreenObservationPreparation();
 
   let proactiveWakeRunning = false;
+  let proactiveWakeNextAt = 0;
+  let proactiveWakeWaitingReason = "";
+  let proactivePresenceError = null;
+  let proactiveResult = null;
 
   let screenObservationLastSentAt = 0;
 
@@ -95,6 +99,7 @@ export function createPerceptionController({
     } else {
       lifecycle.clearTimeout(proactiveWakeTimer);
       proactiveWakeTimer = 0;
+      proactiveWakeNextAt = 0;
       proactiveWakeNextAllowedAt = 0;
       proactivePreparation.clear();
       if (proactiveWakeRunning) chatPort.interruptReply({ announce: false });
@@ -317,38 +322,43 @@ export function createPerceptionController({
     if (scope === screenObservationScope()) settingsPort.scheduleSettingsSnapshot();
   }
 
-  function scheduleProactiveWake({ immediate = false, delayMs = null } = {}) {
+  function scheduleProactiveWake({ immediate = false, delayMs = null, reason = "interval" } = {}) {
     lifecycle.clearTimeout(proactiveWakeTimer);
     proactiveWakeTimer = 0;
+    proactiveWakeNextAt = 0;
     if (!platformPort.isTauriRuntime || !state.proactiveWakeEnabled) return;
     const now = Date.now();
     const delay = proactiveWakeDelay({ now, nextAllowedAt: proactiveWakeNextAllowedAt, intervalMs: getProactiveWakeIntervalMs(), immediate, delayMs });
+    proactiveWakeNextAt = now + delay;
+    proactiveWakeWaitingReason = reason;
     proactiveWakeTimer = lifecycle.setTimeout(() => {
       proactiveWakeTimer = 0;
+      proactiveWakeNextAt = 0;
       void runProactiveWake();
     }, delay);
+    settingsPort.scheduleSettingsSnapshot();
   }
 
   async function runProactiveWake() {
     if (!state.proactiveWakeEnabled) return;
     if (resourceState.health === "online" && proactivePreparation.scope !== screenObservationScope()) void prepareProactiveObservation();
     if (proactivePreparation.status === "preparing") {
-      scheduleProactiveWake({ delayMs: PROACTIVE_WAKE_RETRY_MS });
+      scheduleProactiveWake({ delayMs: PROACTIVE_WAKE_RETRY_MS, reason: "preparing" });
       return;
     }
     const remainingMs = proactiveWakeNextAllowedAt - Date.now();
     if (remainingMs > 0) {
-      scheduleProactiveWake({ delayMs: remainingMs });
+      scheduleProactiveWake({ delayMs: remainingMs, reason: "interval" });
       return;
     }
     if (state.screenVisionEnabled && (!screenObservation.ready(screenObservationScope(), state)
         || (state.screenVisionPacking === "contact_sheet" && state.screenVisionSheetCount > 1
           && Date.now() - screenObservationLastSentAt < observationDuration(state) * 1000))) {
-      scheduleProactiveWake({ delayMs: normalizeScreenObservationSettings(state).screenVisionSampleIntervalSec * 1000 });
+      scheduleProactiveWake({ delayMs: normalizeScreenObservationSettings(state).screenVisionSampleIntervalSec * 1000, reason: "collecting_frames" });
       return;
     }
     if (!canStartProactiveWake()) {
-      scheduleProactiveWake({ delayMs: Math.max(PROACTIVE_WAKE_RETRY_MS, getProactiveWakeRemainingMs()) });
+      scheduleProactiveWake({ delayMs: Math.max(PROACTIVE_WAKE_RETRY_MS, getProactiveWakeRemainingMs()), reason: "busy" });
       return;
     }
     const requestScope = screenObservationScope();
@@ -360,20 +370,23 @@ export function createPerceptionController({
       const presence = await readJsonResponse(response);
       if (requestScope !== screenObservationScope() || !state.proactiveWakeEnabled) return;
       if (!response.ok || !presence?.ok) throw Error("私人会话状态暂时不可用");
+      proactivePresenceError = null;
       if (presence.shared) {
         const latestAt = Math.max(Number(presence.last_user_at || 0), Number(presence.last_reply_at || 0)) * 1000;
         const delay = latestAt + getProactiveWakeIntervalMs() - Date.now();
         if (presence.busy || delay > 0) {
-          scheduleProactiveWake({ delayMs: Math.max(PROACTIVE_WAKE_RETRY_MS, delay) });
+          scheduleProactiveWake({ delayMs: Math.max(PROACTIVE_WAKE_RETRY_MS, delay), reason: "private_activity" });
           return;
         }
       }
-    } catch {
-      scheduleProactiveWake({ delayMs: PROACTIVE_WAKE_RETRY_MS });
+    } catch (error) {
+      if (requestScope !== screenObservationScope() || !state.proactiveWakeEnabled) return;
+      proactivePresenceError = { scope: requestScope, message: formatError(error).slice(0, 160) };
+      scheduleProactiveWake({ delayMs: PROACTIVE_WAKE_RETRY_MS, reason: "presence_error" });
       return;
     }
     if (!canStartProactiveWake()) {
-      scheduleProactiveWake({ delayMs: PROACTIVE_WAKE_RETRY_MS });
+      scheduleProactiveWake({ delayMs: PROACTIVE_WAKE_RETRY_MS, reason: "busy" });
       return;
     }
     await sendProactiveWake();
@@ -403,10 +416,11 @@ export function createPerceptionController({
     const turnToken = chatPort.beginTurn("proactive");
     let didReply = false;
     const startedAt = Date.now();
+    const result = { scope: screenObservationScope(), startedAt, finishedAt: 0, outcome: "not_sent", error: "" };
+    proactiveResult = result;
     proactiveWakeLastAt = startedAt;
     proactiveWakeNextAllowedAt = startedAt + getProactiveWakeIntervalMs();
     proactiveWakeRunning = true;
-    chatPort.setVoiceSending(true);
     bubblePort.resetReplyIdentity();
     ttsPort.resetStreamingTtsState(turnToken);
     attachmentsPort.resetFileDeliveryTracking();
@@ -435,11 +449,18 @@ export function createPerceptionController({
         desktopScreenFrames
       });
       didReply = await chatPort.processThinkStream(stream, turnToken, { backgroundObservation: true });
+      result.outcome = chatPort.isTurnActive(turnToken) ? (didReply ? "replied" : "quiet") : "interrupted";
       proactiveWakeLastAt = startedAt;
     } catch (error) {
-      if (!chatPort.isTurnActive(turnToken) || chatPort.isAbortLike(error)) return;
+      if (!chatPort.isTurnActive(turnToken) || chatPort.isAbortLike(error)) {
+        result.outcome = "interrupted";
+        return;
+      }
+      result.outcome = "failed";
+      result.error = formatError(error).slice(0, 160);
       statusPort.setRuntimeStatus(`主动搭话暂时失败：${formatError(error)}`, { mode: "error" });
     } finally {
+      result.finishedAt = Date.now();
       chatPort.markTurnLatency("turn-finished");
       if (chatPort.isTurnActive(turnToken)) {
         proactiveWakeRunning = false;
@@ -468,12 +489,28 @@ export function createPerceptionController({
 
   function cancelProactiveRun() { proactiveWakeRunning = false; }
 
+  function proactiveWakeSnapshot() {
+    const result = proactiveResult?.scope === screenObservationScope() ? proactiveResult : null;
+    return {
+      phase: !state.proactiveWakeEnabled ? "off" : proactiveWakeRunning ? "evaluating" : "waiting",
+      nextAt: state.proactiveWakeEnabled ? proactiveWakeNextAt : 0,
+      waitingReason: proactiveWakeWaitingReason,
+      lastStartedAt: result?.startedAt || 0,
+      lastFinishedAt: result?.finishedAt || 0,
+      lastOutcome: result?.outcome || "",
+      error: proactiveWakeWaitingReason === "presence_error"
+        ? (proactivePresenceError?.scope === screenObservationScope() ? proactivePresenceError.message : "")
+        : result?.error || ""
+    };
+  }
+
   return {
     cancelProactiveRun,
     get proactiveWakeTimer() { return proactiveWakeTimer; },
     get proactiveWakeLastAt() { return proactiveWakeLastAt; },
     get proactivePreparation() { return proactivePreparation; },
     get proactiveWakeRunning() { return proactiveWakeRunning; },
+    get proactiveWakeStatus() { return proactiveWakeSnapshot(); },
     get screenObservationLastSentAt() { return screenObservationLastSentAt; },
     get screenObservation() { return screenObservation; },
     get screenVisionStatus() { return screenVisionStatus; },

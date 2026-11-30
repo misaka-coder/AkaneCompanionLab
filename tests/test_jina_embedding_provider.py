@@ -6,7 +6,7 @@ from unittest.mock import patch
 from memcore import RoleAwareHTTPEmbeddingProvider
 
 from companion_v01.memcore_integration.adapters import build_akane_embedding_provider
-from companion_v01.jina_embedding_provider import JinaEmbeddingProvider
+from companion_v01.embeddings.providers.jina import JinaEmbeddingProvider
 
 
 class _FakeRoleAwareHTTPEmbeddingProvider:

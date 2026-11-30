@@ -26,21 +26,15 @@ from companion_v01.channels.qq.turns.work import (
     passive_batch_key,
     passive_retry_can_yield,
 )
-from companion_v01.durable_session_queue import (
-    DurableSessionWorkQueue,
-    RetryableSessionWorkError,
-    SessionWorkError,
-    _is_sqlite_lock_error,
-)
-from companion_v01.host_completion_batch import (
-    completion_batch_key,
-    prepare_completion_turn,
-    record_completion_delivery,
-    record_completion_error,
-)
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue, _is_sqlite_lock_error
+from companion_v01.conversation.queues.contracts import RetryableSessionWorkError, SessionWorkError
+from companion_v01.conversation.job_completions import completion_batch_key
+from companion_v01.agent.completions.continuation import prepare_completion_turn
+from companion_v01.jobs.completions.delivery import record_completion_delivery, record_completion_error
+from companion_v01.jobs.contracts import HostJobOwner
 from companion_v01.local_timings import LocalTimings, timing_scope
-from companion_v01.plugin_turn_intents import PluginTurnError, apply_turn_intent
-from companion_v01.turn_coordination import SessionWorkQueue
+from companion_v01.conversation.intents import HostTurnError, apply_turn_intent
+from companion_v01.conversation.queues.memory import SessionWorkQueue
 
 # A failed passive memory write is retried, because the admitted envelope is
 # the only surviving copy of the group history. The attempts bound keeps a
@@ -415,7 +409,7 @@ class QQSessionQueue:
         request_id = str(first_payload.get("plugin_turn_request_id") or "")
         if request_id:
             if self.plugin_turn_router is None:
-                raise PluginTurnError("agent_turn_scope_expired")
+                raise HostTurnError("agent_turn_scope_expired")
             self.plugin_turn_router.require_pending(request_id)
         qq_user_id = int(getattr(context, "user_id", 0) or 0)
         actor_id = str(turn_payload.get("actor_stable_id") or (f"qq:{qq_user_id}" if qq_user_id else f"qq-profile:{profile_user_id}"))
@@ -431,21 +425,38 @@ class QQSessionQueue:
                 turn_kind=str(turn_payload.get("turn_kind") or ""),
                 memory_domain=str(getattr(context, "character_pack_id", "") or ""),
             ) as turn_control_id:
+                event_fields = (turn_payload.get("plugin_external_event") or {}).get("data") or {}
+                message_id = event_fields.get("message_id", "") if (turn_payload.get("plugin_external_event") or {}).get("event_type") == "agent.message" else ""
+                if message_id and self.engine.agent_messages.parent_message_recorded(
+                        message_id, owner=HostJobOwner(profile_user_id, session_id)):
+                    return
                 stages.mark("turn_ownership_ms")
                 queue_wait_ms = _session_item_wait_ms(items[0])
                 # Every non-passive QQ turn can reach a non-idempotent model or
                 # delivery side effect. Fence it before preparation/model work,
                 # not only for completion batches and plugin-originated turns.
+                preflight = None
+                if (items[0].kind == "turn" and not str(turn_payload.get("turn_kind") or "")
+                        and not request_id):
+                    from companion_v01.agent.turns.media import gate_pending_turn
+                    await self._restore_native_images(context, turn_payload)
+                    await asyncio.to_thread(gate_pending_turn, self.engine, turn_payload,
+                        profile_user_id=profile_user_id, session_id=session_id,
+                        character_pack_id=str(getattr(context, "character_pack_id", "") or ""))
+                    preflight = turn_payload.get("_queued_turn_media")
                 if isinstance(self.queue, DurableSessionWorkQueue):
                     await self.queue.begin_processing(items)
                 completion = prepare_completion_turn(self.engine, items)
                 turn_payload, prepared_frame = completion.payload, completion.prepared_frame
+                if preflight is not None and not completion.jobs:
+                    turn_payload["_queued_turn_media"] = preflight
                 turn_payload.pop("_plugin_inbound_turn_id", None)
                 turn_payload.pop("_plugin_inbound_required", None)
                 if len(items) > 1:
                     context = self.restore_context(items[0], {**first_payload, "turn_payload": turn_payload})
                 stages.mark("completion_prepare_ms")
-                await self._restore_native_images(context, turn_payload)
+                if preflight is None:
+                    await self._restore_native_images(context, turn_payload)
                 stages.mark("image_ready_ms")
                 turn_payload["_turn_control_id"] = turn_control_id
                 if request_id:
@@ -522,6 +533,9 @@ class QQSessionQueue:
             )
         except Exception as exc:
             duration_ms = (time.perf_counter() - started_at) * 1000
+            from ....agent.turns.media import PendingTurnCooldown
+            if isinstance(exc, PendingTurnCooldown):
+                raise
             self.runtime_metrics.observe_request("qq_group_turn_queue", duration_ms=duration_ms, ok=False)
             self.logger.exception("queued qq group turn failed")
             self.log_event(
@@ -559,6 +573,9 @@ class QQSessionQueue:
         raise SessionWorkError("passive_memory_record_failed")
 
     def on_error(self, _key: str, items: list[Any], exc: BaseException) -> None:
+        from ....agent.turns.media import PendingTurnCooldown
+        if isinstance(exc, PendingTurnCooldown):
+            return
         if not isinstance(exc, RetryableSessionWorkError):
             record_completion_error(self.engine, items, exc)
         payload = items[0].payload if items and isinstance(items[0].payload, dict) else {}

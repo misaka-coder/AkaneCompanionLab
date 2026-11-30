@@ -6,20 +6,22 @@ import asyncio
 import time
 from typing import Mapping
 
+from companion_v01.channels.qq.turns.availability import qq_delivery_unavailable_reason
 from companion_v01.channels.qq.turns.work import _durable_qq_work_payload, _session_work_key
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
-from companion_v01.host_completion_batch import completion_input_fingerprint, completion_metadata, completion_timestamp
-from companion_v01.plugin_turn_intents import HostTurnIntent, HostTurnResult, PluginTurnError, normalize_turn_intent
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
+from companion_v01.conversation.job_completions import completion_input_fingerprint, completion_metadata, completion_timestamp
+from companion_v01.conversation.intents import HostTurnIntent, HostTurnResult, HostTurnError, normalize_turn_intent
 
 
 class QQPluginTurnAdapter:
     def __init__(
-        self, *, qq_gateway, logger, session_queue, run_turn,
+        self, *, qq_gateway, logger, session_queue, run_turn, goal_continuation=None,
     ):
         self.qq_gateway = qq_gateway
         self.logger = logger
         self.session_queue = session_queue
         self.run_turn = run_turn
+        self.goal_continuation = goal_continuation
 
     async def submit(self,
         request: HostTurnIntent,
@@ -29,7 +31,7 @@ class QQPluginTurnAdapter:
 
         try:
             request = normalize_turn_intent(request)
-        except PluginTurnError as exc:
+        except HostTurnError as exc:
             return HostTurnResult(False, "rejected", exc.reason)
         if request.requires_queue and not isinstance(self.session_queue.queue, DurableSessionWorkQueue):
             return HostTurnResult(False, "rejected", "agent_turn_queue_unavailable")
@@ -91,6 +93,10 @@ class QQPluginTurnAdapter:
         message = str(request.message or "").strip()
         if not message:
             return HostTurnResult(False, "rejected", "agent_event_message_required")
+        if request.event_type == "finance.news":
+            unavailable = await qq_delivery_unavailable_reason(self.qq_gateway)
+            if unavailable:
+                return HostTurnResult(False, "unavailable", unavailable, "not_sent")
         event_timestamp = completion_timestamp(request, int(time.time()))
         sender_label = "插件事件"
         if str(request.source or "").strip().lower().startswith("host."):
@@ -114,6 +120,7 @@ class QQPluginTurnAdapter:
             session_id=resolved_session_id,
         )
         from companion_v01.channels.qq.context import QQMessageContext
+        from companion_v01.channels.qq.identity import build_qq_stable_context
 
         context = QQMessageContext(
             should_respond=True,
@@ -125,9 +132,13 @@ class QQPluginTurnAdapter:
             group_id=group_id,
             session_id=resolved_session_id,
             profile_user_id=resolved_profile_user_id,
+            # Direct references were checked against the live QQ identity above.
+            # Group storage profiles never supply the requesting actor.
+            actor_profile_user_id=resolved_profile_user_id if conversation_kind == "direct" else "",
             clean_message=message,
             raw_message=message,
             extra_context=extra_context,
+            stable_extra_context=build_qq_stable_context(master_qq=getattr(self.qq_gateway, "master_qq", "")),
             sender_label=sender_label,
             character_pack_id=character_pack_id,
             reply_mode=self.qq_gateway.resolve_reply_mode(resolved_session_id),
@@ -141,12 +152,17 @@ class QQPluginTurnAdapter:
             turn_payload["actor_stable_id"] = causal_actor
             if causal_actor_profile:
                 turn_payload["actor_profile_user_id"] = causal_actor_profile
+        # Host-owned intents may name their own turn kind (a self-scheduled
+        # wake-up does); plugin deliveries keep the historical plugin_event.
+        request_turn_kind = str(getattr(request, "turn_kind", "") or "").strip().lower() or "plugin_event"
+        initiative_rule_id = str(getattr(request, "initiative_rule_id", "") or "").strip()
+        initiative_fire = getattr(request, "initiative_fire", None)
         turn_payload.update(
             {
                 "message": message,
                 "memory_message": message,
                 "timestamp": event_timestamp,
-                "turn_kind": "plugin_event",
+                "turn_kind": request_turn_kind,
                 "transient_user_message": memory_mode == "current_turn",
                 "plugin_external_event": request.event_payload(),
                 "memory_idempotency_key": str(getattr(request, "idempotency_key", "") or "").strip(),
@@ -155,6 +171,16 @@ class QQPluginTurnAdapter:
                 "plugin_text_suffix": str(getattr(request, "presentation_suffix", "") or "").strip(),
                 "plugin_text_strip_leading_addresses": list(
                     getattr(request, "strip_leading_addresses", ())
+                ),
+                **(
+                    {
+                        "initiative_rule_id": initiative_rule_id,
+                        "initiative_fire": dict(initiative_fire)
+                        if isinstance(initiative_fire, dict)
+                        else {},
+                    }
+                    if initiative_rule_id or isinstance(initiative_fire, dict)
+                    else {}
                 ),
                 "message_addressing": {
                     "mode": "current_request",
@@ -166,6 +192,10 @@ class QQPluginTurnAdapter:
                 },
             }
         )
+        if request.source == "host.goals" and request.event_type == "goal.continue":
+            envelope = (request.data or {}).get("continuation") if isinstance(request.data, dict) else None
+            if self.goal_continuation is None or not self.goal_continuation.restore_authority(turn_payload, envelope):
+                return HostTurnResult(False, "stopped", "goal_continuation_expired", "not_sent")
         if isinstance(self.session_queue.queue, DurableSessionWorkQueue):
             queued = await self.session_queue.queue.enqueue(
                 session_key=_session_work_key(context),

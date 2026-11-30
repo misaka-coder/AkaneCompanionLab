@@ -11,20 +11,22 @@ from unittest.mock import AsyncMock
 
 from capcore import InvocationContext
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.bot_runtime_components.completion import _dispatch_host_job_completion
-from companion_v01.capability_registry import ExecutorBroker
+from companion_v01.agent.completions.dispatch import _dispatch_host_job_completion
+from companion_v01.execution.broker.service import ExecutorBroker
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.extension_management import ExtensionManagementService, PluginSelectionStore
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.mode_profiles import ModeProfileRegistry
-from companion_v01.plugin_generation_candidate import PluginGenerationCandidateBuilder
-from companion_v01.plugin_generation_runtime import PluginGenerationRuntime
-from companion_v01.plugin_installation import ManagedPluginArtifactStore
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_runtime import ToolExecutionContext
-from tests.test_plugin_engine_bridge import EngineFacade
-from tests.test_plugin_resources import services
+from companion_v01.plugins.management.service import ExtensionManagementService
+from companion_v01.plugins.management.selections import PluginSelectionStore
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.channels.modes import ModeProfileRegistry
+from companion_v01.plugins.generations.candidate import PluginGenerationCandidateBuilder
+from companion_v01.plugins.runtime import PluginGenerationRuntime
+from companion_v01.plugins.installation.store import ManagedPluginArtifactStore
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.contracts import ToolExecutionContext
+from tests.support.plugin_engine import EngineFacade
+from tests.support.plugin_resources import services
 from tests.test_turn_mainline_contract import _Harness, _tool_round_output
 
 

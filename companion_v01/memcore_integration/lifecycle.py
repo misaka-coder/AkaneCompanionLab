@@ -1,26 +1,26 @@
 """Runtime leases, namespace construction, index warmup and cooperative shutdown."""
+
 from __future__ import annotations
 
-from dataclasses import replace
-from concurrent.futures import Future, wait
 import logging
 import threading
 import time
+from concurrent.futures import Future, wait
+from dataclasses import replace
 from typing import Any
+
 import config
-from ..assistant_history_projection import configure_assistant_history_projection
+
+from ..configuration.memcore_profiles import MemcoreContextProfile, baseline_memcore_profiles
+from ..conversation.private.scope import memory_scope
 from .adapters import build_akane_embedding_provider, build_akane_llm_client, build_akane_token_counter
-from ..owner_private_session import memory_scope
+from .assembly import _render_prompt_context_snapshot
 from .contracts import _PROMPT_CONTEXT_KIND_PREFIX, _PROMPT_CONTEXT_RENDERER_ID
+from .projection.renderers import configure_assistant_history_projection
 
 logger = logging.getLogger("akane.memcore")
 
 
-def _render_prompt_context_snapshot(entry: Any, timezone: str) -> str:
-    """Render trusted host context as instructions, without timeline metadata."""
-
-    del timezone
-    return str(getattr(entry, "semantic_text", "") or "").strip()
 
 
 _PROCESS_RUNTIME_LOCK = threading.RLock()
@@ -60,33 +60,6 @@ def _release_process_runtime(runtime: Any, *, wait_for_workers: bool = True) -> 
         runtime_to_close.close(wait=wait_for_workers)
 
 
-def _build_persona_text_provider(engine: Any) -> Any:
-    """Build a persona_text provider that resolves character identity for memcore compaction prompts.
-
-    Returns a callable (profile_user_id, character_pack_id) -> str that extracts the
-    character's system_context persona text. Output/tool contracts are not persona
-    material and are never copied into compaction prompts as a fallback.
-    """
-    default_text = ""
-
-    def _resolve(profile_user_id: str, character_pack_id: str) -> str:
-        if not profile_user_id:
-            return default_text
-        try:
-            build_context = getattr(engine, "_build_memory_compaction_persona_context", None)
-            if not callable(build_context):
-                return default_text
-            context = build_context(
-                profile_user_id=profile_user_id,
-                session_id=profile_user_id,
-                character_pack_id=character_pack_id or "",
-            )
-            system_context = str(context.get("system_context") or "").strip() if isinstance(context, dict) else ""
-            return system_context or default_text
-        except Exception:
-            return default_text
-
-    return _resolve
 
 
 class MemcoreLifecycleMixin:
@@ -99,6 +72,7 @@ class MemcoreLifecycleMixin:
             self._closing = True
             self._shutdown_event.set()
             self._pending_compactions.clear()
+            self._cancel_all_maintenance_locked()
             systems = list(self._systems.values())
             futures = list(self._background_futures)
         for system in systems:
@@ -157,11 +131,12 @@ class MemcoreLifecycleMixin:
             systems = list(self._systems.values())
             self._systems.clear()
             self._session_llms.clear()
-            self._session_token_limits.clear()
             self._index_warmup_futures.clear()
             self._compaction_chat_model_overrides.clear()
             self._compaction_turn_model_hints.clear()
             store = self._store
+            branch_stores = list(self._branch_stores.values())
+            self._branch_stores.clear()
             self._store = None
             self._index = None
             runtime = self._runtime
@@ -177,6 +152,11 @@ class MemcoreLifecycleMixin:
                 system.close()
             except Exception as exc:
                 logger.debug("memcore MemorySystem close failed: %s", exc)
+        for branch_store in branch_stores:
+            try:
+                branch_store.close()
+            except Exception as exc:
+                logger.debug("memcore branch store close failed: %s", exc)
         if store is not None:
             try:
                 store.close()
@@ -213,7 +193,9 @@ class MemcoreLifecycleMixin:
                 if self.retrieval_mode == "hybrid" else None
             )
             self._token_counter = build_akane_token_counter()
-            self._memory_config = self._build_memory_config(memcore)
+            profiles = self._context_profiles or baseline_memcore_profiles(config)
+            self._memory_config = self._build_memory_config(memcore, profile=profiles.effective_character())
+            self._work_memory_config = self._build_memory_config(memcore, profile=profiles.work)
             store = memcore.SQLiteMemoryStore(str(self.storage_path))
             index = memcore.InMemoryVectorIndex(embedding=self._embedding) if self._embedding is not None else None
             if self._runtime is None:
@@ -246,36 +228,21 @@ class MemcoreLifecycleMixin:
 
         return memcore
 
-    def _build_memory_config(self, memcore: Any) -> Any:
+    def _build_memory_config(self, memcore: Any, *, profile: MemcoreContextProfile | None = None) -> Any:
+        resolved = profile or (self._context_profiles or baseline_memcore_profiles(config)).effective_character()
         return memcore.MemoryConfig(
             retrieval_mode=self.retrieval_mode,
             compaction_request_mode=str(getattr(config, "MEMCORE_COMPACTION_REQUEST_MODE", "independent")),
-            working_token_trigger=max(0, int(getattr(config, "MEMCORE_WORKING_TOKEN_TRIGGER", 200000))),
-            raw_token_trigger=max(
-                1000,
-                int(getattr(config, "MEMCORE_RAW_TOKEN_TRIGGER", 48000) or 48000),
-            ),
-            raw_token_batch_ratio=max(
-                0.01,
-                min(0.99, float(getattr(config, "MEMCORE_RAW_TOKEN_BATCH_RATIO", 0.67) or 0.67)),
-            ),
+            tool_card_input_token_trigger=resolved.tool_card_input_token_trigger,
+            history_compaction_ratio=resolved.history_compaction_ratio,
             llm_timeout_s=max(
                 1.0,
-                min(120.0, float(getattr(config, "MEMCORE_LLM_TIMEOUT_SECONDS", 55.0) or 55.0)),
+                min(600.0, float(getattr(config, "MEMCORE_LLM_TIMEOUT_SECONDS", 180.0) or 180.0)),
             ),
-            episodic_visible_max=max(
-                1,
-                int(getattr(config, "EPISODIC_VISIBLE_MAX", 10) or 10),
-            ),
-            episodic_compact_trigger_count=max(
-                1,
-                int(getattr(config, "EPISODIC_COMPACT_TRIGGER_COUNT", 10) or 10),
-            ),
-            episodic_compact_batch_size=max(
-                1,
-                int(getattr(config, "EPISODIC_COMPACT_BATCH_SIZE", 5) or 5),
-            ),
-            semantic_visible_limit=max(1, int(getattr(config, "SEMANTIC_VISIBLE_LIMIT", 5) or 5)),
+            episodic_visible_max=resolved.episodic_visible_max,
+            episodic_compact_trigger_count=resolved.episodic_compact_trigger_count,
+            episodic_compact_batch_size=resolved.episodic_compact_batch_size,
+            semantic_visible_limit=resolved.semantic_visible_limit,
             retrieval_result_token_budget=max(
                 0,
                 int(getattr(config, "MEMCORE_RETRIEVAL_RESULT_TOKEN_BUDGET", 0) or 0),
@@ -286,15 +253,6 @@ class MemcoreLifecycleMixin:
             ),
             visible_memory_scope=self.visible_scope,
             enable_flavor=self.enable_flavor,
-            operation_projection_policy=str(
-                getattr(config, "MEMCORE_OPERATION_PROJECTION_POLICY", "full_until_raw_compaction") or ""
-            )
-            or "full_until_raw_compaction",
-            operation_settlement_min_saved_ratio=float(
-                getattr(config, "MEMCORE_OPERATION_SETTLEMENT_MIN_SAVED_RATIO", 0.3)
-            ),
-            operation_argument_min_utf8_bytes=int(getattr(config, "MEMCORE_OPERATION_ARGUMENT_MIN_UTF8_BYTES", 1024)),
-            operation_argument_preview_chars=int(getattr(config, "MEMCORE_OPERATION_ARGUMENT_PREVIEW_CHARS", 96)),
         )
 
     def _get_system_or_none(
@@ -350,6 +308,8 @@ class MemcoreLifecycleMixin:
                 raise RuntimeError("subagent_memory_deleted")
             existing = self._systems.get(key)
             if existing is None:
+                namespace_epoch = object()
+                self._namespace_epochs[key] = namespace_epoch
                 namespace = self._memcore_module.Namespace(
                     user_id=user_id,
                     tenant_id="",
@@ -364,6 +324,9 @@ class MemcoreLifecycleMixin:
                     except Exception as exc:
                         logger.debug("memcore persona_text_provider failed: %s", exc)
                 renderer_registry = self._memcore_module.default_renderer_registry()
+                from .projection.renderers import register_experience_note_renderer, register_tool_reference_renderer
+                register_tool_reference_renderer(renderer_registry)
+                register_experience_note_renderer(renderer_registry)
                 renderer_registry.register_prefix(
                     _PROMPT_CONTEXT_KIND_PREFIX,
                     renderer_id=_PROMPT_CONTEXT_RENDERER_ID,
@@ -371,23 +334,30 @@ class MemcoreLifecycleMixin:
                     renderer=_render_prompt_context_snapshot,
                     compact_renderer=_render_prompt_context_snapshot,
                 )
+                store = self._store_for_namespace(key)
                 existing = self._memcore_module.MemorySystem(
                     llm=build_akane_llm_client(
                         self._subagent_summary_runtime(key) if is_child else self.llm,
-                        cancellation_requested=self._shutdown_event.is_set,
+                        cancellation_requested=lambda key=key, epoch=namespace_epoch: (
+                            self._shutdown_event.is_set() or key in self._deleting_namespaces
+                            or self._namespace_epochs.get(key) is not epoch
+                        ),
                         chat_model_override_provider=lambda key=key: self._compaction_chat_model_override(key),
+                        failure_observer=lambda failure, key=key, epoch=namespace_epoch: self._observe_compaction_failure(key, epoch, failure),
+                        observation_factory=lambda budget, key=key, epoch=namespace_epoch: self._compaction_phase_observer(key, epoch, budget),
                     ),
                     namespace=namespace,
                     timezone=str(getattr(config, "MEMCORE_TIMEZONE", "") or "Asia/Shanghai").strip() or "Asia/Shanghai",
                     storage_dir=str(self.storage_path),
-                    config=(self._subagent_memory_config(key) if is_child else (
+                    config=(self._subagent_memory_config() if is_child else (
                         replace(self._memory_config, visible_memory_scope="conversation")
                         if (conversation_id == "master" and user_id == "master")
                         or conversation_id.startswith(("qq_pri_", "qq_group_shared_"))
                         else replace(self._memory_config)
                     )),
-                    store=self._store,
-                    index=self._index,
+                    store=store,
+                    index=(self._memcore_module.InMemoryVectorIndex(embedding=self._embedding)
+                           if store is not self._store and self._embedding is not None else self._index),
                     embedding=self._embedding,
                     token_counter=self._token_counter,
                     persona_text=persona_text,
@@ -395,7 +365,19 @@ class MemcoreLifecycleMixin:
                     renderer_registry=renderer_registry,
                     runtime=self._runtime,
                 )
-                configure_assistant_history_projection(existing)
+                recovered_at = int(time.time())
+                recovered = self._runtime.recover_namespace_once(
+                    store_identity=store.runtime_identity(), namespace=namespace,
+                    recover=lambda: store.abort_stale_open_turns(
+                        namespace=namespace, opened_before=recovered_at + 1,
+                        closed_at=recovered_at, reason="host_previous_execution_interrupted",
+                    ),
+                )
+                if recovered:
+                    logger.warning("memcore startup recovery status=recovered count=%d", len(recovered))
+                configure_assistant_history_projection(existing, reference_store=self.reference_store,
+                    coordinates={"profile_user_id": profile_user_id, "session_id": session_id,
+                                 "character_pack_id": character_pack_id})
                 self._systems[key] = existing
         if warm_index:
             self._warm_index_for_system(existing, operation="get_system")

@@ -8,13 +8,13 @@ from typing import Any, Mapping
 
 from capcore import CapabilityDescriptor, CapabilityResult, InvocationContext
 
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_generation import PluginGenerationError
-from companion_v01.plugin_generation_candidate import (
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.process.contracts import PluginGenerationError
+from companion_v01.plugins.generations.candidate import (
     PluginGenerationCandidateBuilder,
     PluginGenerationCandidateError,
 )
-from companion_v01.plugin_installation import PluginGenerationSource, PluginInstallationError
+from companion_v01.plugins.installation.contracts import PluginGenerationSource, PluginInstallationError
 
 
 def _descriptor(capability_id: str) -> CapabilityDescriptor:

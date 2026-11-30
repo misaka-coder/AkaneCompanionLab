@@ -22,11 +22,11 @@ try {
     assert.deepEqual(snapshot.music.recommendations, []);
     assert.equal(elements.chatForm.children.length, before);
     assert.throws(() => { app.controllers.chat.sending = true; }, TypeError);
-    await app.controllers.settings.handleSettingsCommand({ command: "setVoiceVolume", value: 0.4, operationId: "volume" });
+    const volumeResult = await app.controllers.settings.handleSettingsCommand({ command: "setVoiceVolume", value: 0.4, operationId: "volume" });
     assert.equal(app.state.voiceVolume, 0.4);
-    assert.equal(app.controllers.settings.lastSettingsCommandResult.ok, true);
-    await app.controllers.settings.handleSettingsCommand({ command: "unknown", operationId: "unknown" });
-    assert.equal(app.controllers.settings.lastSettingsCommandResult.status, "not-supported");
+    assert.equal(volumeResult.ok, true);
+    const unknownResult = await app.controllers.settings.handleSettingsCommand({ command: "unknown", operationId: "unknown" });
+    assert.equal(unknownResult.status, "not-supported");
     app.dispose();
     await assert.rejects(app.start(), /disposed/);
   }
@@ -114,7 +114,7 @@ try {
     app.dispose();
   }
 
-  // Failed commands report the actual outcome; a slow older command cannot replace a new result.
+  // Failed commands report the actual outcome; each concurrent command returns its own result.
   {
     const { app } = make();
     const originalUrl = app.state.backendUrl;
@@ -129,10 +129,10 @@ try {
     // This isolates transport timing while executing the real command dispatcher.
     app.controllers.character.refreshCharacterPacksFromSettings = async value => value === "old" ? pending.promise : true;
     const old = app.controllers.settings.handleSettingsCommand({ command: "refreshCharacterPacks", value: "old", operationId: "old" });
-    await app.controllers.settings.handleSettingsCommand({ command: "refreshCharacterPacks", value: "new", operationId: "new" });
+    const newer = await app.controllers.settings.handleSettingsCommand({ command: "refreshCharacterPacks", value: "new", operationId: "new" });
     pending.resolve(true);
-    await old;
-    assert.equal(app.controllers.settings.lastSettingsCommandResult.operationId, "new");
+    assert.equal((await old).operationId, "old");
+    assert.equal(newer.operationId, "new");
     app.dispose();
   }
 

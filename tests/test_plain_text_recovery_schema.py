@@ -1,11 +1,13 @@
 """Terminal recovery keeps provider schemas without reopening tool execution."""
+from companion_v01.prompts.contracts import ContextRequest
 from copy import deepcopy
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.model_request_control import ModelRequestCancelled
+from companion_v01.model_runtime.contracts import ChatJSONResult, ChatJSONStreamResult, ChatTextResult
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.model_runtime.requests.cancellation import ModelRequestCancelled
 from services.gemini_native_client import _build_gemini_payload
 from services.llm_client import _build_anthropic_payload
 from tests.test_final_response_contract import build_engine, drain, generation_args
@@ -71,14 +73,22 @@ class PlainTextRecoverySchemaTests(unittest.TestCase):
                 }
                 original = deepcopy(inputs)
                 structured = runtime._build_completion_kwargs(bundle=bundle, native_tool_choice="auto", **inputs)
-                inputs["ephemeral_turns"] = [*inputs["ephemeral_turns"], {"role": "user", "content": "Please finish as plain text."}]
+                feedback = "Please finish as plain text."
+                inputs["ephemeral_turns"] = [*inputs["ephemeral_turns"], {"role": "user", "content": feedback}]
                 observations = []
                 result = runtime.call_chat_text(**inputs, request_observer=observations.append)
                 self.assertEqual(result.text, "这是模型的最终答复。")
                 self.assertEqual(len(requests), 1)
                 recovery = requests[0]
                 self.assertEqual(recovery["tools"], structured["tools"])
-                self.assertEqual(recovery["messages"][:-1], structured["messages"])
+                # Without a tool-result suffix, adjacent ephemeral user text is
+                # coalesced. The persistent prefix is unchanged and the last
+                # message must retain the pre-existing ephemeral content.
+                self.assertEqual(recovery["messages"][:-1], structured["messages"][:-1])
+                self.assertEqual(structured["messages"][-1], {"role": "user", "content": "energy: 80"})
+                self.assertEqual(recovery["messages"][-1], {
+                    "role": "user", "content": f"energy: 80\n\n{feedback}",
+                })
                 self.assertEqual(recovery["tool_choice"], "none")
                 self.assertEqual(observations[0]["tool_schema"], runtime._responses_tools_from_chat(structured["tools"])
                                  if protocol == "responses" else structured["tools"])
@@ -90,7 +100,10 @@ class PlainTextRecoverySchemaTests(unittest.TestCase):
                     before = runtime._responses_payload_from_chat(structured)
                     after = runtime._responses_payload_from_chat(recovery)
                     self.assertEqual(after["instructions"], before["instructions"])
-                    self.assertEqual(after["input"][:-1], before["input"])
+                    self.assertEqual(after["input"][:-1], before["input"][:-1])
+                    self.assertEqual(after["input"][-1], {
+                        "role": "user", "content": f"energy: 80\n\n{feedback}",
+                    })
                     self.assertEqual(after["tools"], before["tools"])
                     self.assertEqual(after["tool_choice"], "none")
                 elif protocol == "anthropic":
@@ -142,19 +155,24 @@ class PlainTextRecoverySchemaTests(unittest.TestCase):
 
                 class LLM:
                     def call_chat_json_result(self, **kwargs):
-                        calls.append(("json", kwargs))
-                        return SimpleNamespace(parsed={}, raw_text='{"speech":', fallback_used=True)
+                        calls.append(("markup", kwargs))
+                        return ChatJSONResult(parsed={}, raw_text='<line emotion="normal"', fallback_used=True)
 
                     def stream_chat_json(self, **kwargs):
                         yield from ()
-                        return self.call_chat_json_result(**kwargs)
+                        result = self.call_chat_json_result(**kwargs)
+                        return ChatJSONStreamResult(
+                            parsed=result.parsed, raw_text=result.raw_text, fallback_used=result.fallback_used,
+                            elapsed_ms=0.0, error="", latest_emotion="", latest_speech="",
+                        )
 
                     def call_chat_text(self, **kwargs):
                         calls.append(("text", kwargs))
-                        return SimpleNamespace(text="完整答复。", raw_text="完整答复。", error="")
+                        return ChatTextResult(text="完整答复。", raw_text="完整答复。")
 
                 context = {"system_prompt": "stable system", "user_prompt": "current input",
                     "fallback": {"speech": "", "tool_call": None}, "visual_defaults": {},
+                    "assistant_output_format": "character_markup",
                     "debug_enabled": False, "allow_tool_call": True,
                     "native_tools": deepcopy(TOOLS), "native_tool_choice": "auto",
                     "history_turns": [{"role": "assistant", "content": "old reply"}],
@@ -166,10 +184,19 @@ class PlainTextRecoverySchemaTests(unittest.TestCase):
                     ]}
                 engine = build_engine(LLM(), context=context)
                 engine._build_memcore_request_observer = lambda **_kwargs: lambda _request: None
-                result = drain(engine._stream_final_response(**generation_args()))[1] if mode == "stream" else engine._build_final_response(**generation_args())
+                result = drain(engine._stream_model_response(
+                    inputs=ContextRequest(
+                        **generation_args(),
+                    ),
+                ))[1] if mode == "stream" else engine._generate_model_response(
+                    inputs=ContextRequest(
+                        **generation_args(),
+                    ),
+                )
                 self.assertEqual(result["speech"], "完整答复。")
-                self.assertEqual([kind for kind, _ in calls], ["json", "text"])
+                self.assertEqual([kind for kind, _ in calls], ["markup", "text"])
                 before, after = [kwargs for _, kwargs in calls]
+                self.assertIs(before["markup_output"], True)
                 self.assertIs(after["native_tools"], context["native_tools"])
                 for key in ("system_prompt", "user_prompt", "history_turns", "prompt_cache_key", "request_observer"):
                     self.assertEqual(after[key], before[key])

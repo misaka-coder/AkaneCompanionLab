@@ -1,18 +1,27 @@
 ---
 name: music-card-share
-description: Use when exec_run is available and the user wants to find a NetEase or QQ Music track, send a NetEase native card, or resolve a public audio URL for QQ voice.
+description: Find NetEase or QQ Music track IDs and public audio URLs with run_command. Sending a card or QQ voice requires the corresponding available delivery tool; a child can relay a request to its parent with agent_message.
 metadata:
   required_tools:
-    - exec_run
+    - run_command
 ---
 
 # Music Share
 
-Find the exact platform track id for a song, then let the model choose the delivery surface.
+Find the exact platform track id for a song, then choose among the available delivery tools.
 `send_music_card` attempts only a native card and returns the real QQ transport result.
 `send_audio` sends a verified public audio URL or an existing audio handle as QQ voice.
 Neither tool silently changes the requested surface. The script never downloads,
 decrypts, or uploads audio.
+
+## Delivery capabilities
+
+This Skill provides search instructions, not tool permissions. Use `send_music_card`
+or `send_audio` only when that tool is available. A successful search is not delivery.
+If you are a child and the user asks the parent character to recommend or send a song,
+relay that request with `agent_message(action="send", recipient="parent_model",
+disposition="dialogue", body=...)`; include verified track details if already found.
+Do not claim the parent was notified without the message tool's receipt.
 
 When a native platform result is unavailable and the user explicitly wants a
 custom card, load `custom-music-card` and follow its separate `url`/`audio`/
@@ -30,11 +39,11 @@ field is playable.
 - The user wants local playback control (pause, next, volume) of the desktop pet
   player or music platform.
 - The task is about song lyrics, albums, or playlists as documents.
-- `exec_run` is not available and no exact official song id is already known.
+- `run_command` is not available and no exact official song id is already known.
 
-## Search with the script (preferred, when exec_run is available)
+## Search with the script (preferred, when run_command is available)
 
-Run the bundled search script from the Skill directory using `exec_run`:
+Run the bundled search script from the Skill directory using `run_command`:
 
 ```
 python music-card-share/scripts/search_music.py --query "借口 陈海星" --limit 5
@@ -50,12 +59,10 @@ small result directly; no cursor paging is needed.
   `songmid` values, not numeric `songid` values.
 - Pick the result whose title + artist best matches the user's request. Honor
   "原唱", "Live", "翻唱" and similar qualifiers.
-- When multiple candidates are returned, inspect any available album, uploader,
-  duration, publish date, and popularity metadata before choosing. Do not use
-  title text alone; if the evidence remains ambiguous, ask one short question.
-- If several versions are all reasonable, choose by the user's wording; if you
-  really cannot decide, ask one short question instead of guessing.
-- If the user wants a card, select a NetEase result and call
+- When several versions fit, use the requested artist and qualifiers plus the
+  returned album or other metadata to choose. Ask one short question if those
+  details still do not identify the intended version.
+- If the user wants a card and `send_music_card` is available, select a NetEase result and call
   `send_music_card(platform=netease_music, track_id=...)`. QQ Music native cards
   are not exposed because the real transport does not support them.
   Its result is the real card transport receipt. On failure, do not claim success
@@ -68,16 +75,16 @@ python music-card-share/scripts/search_music.py --platform netease --audio-track
 python music-card-share/scripts/search_music.py --platform qq --audio-track-id "002XWgfo0IKPOH"
 ```
 
-  Only when the script returns `status=success` with `audio_url`, call
+  Only when `send_audio` is available and the script returns `status=success` with `audio_url`, call
   `send_audio(source=<audio_url>, name=<song title>)`.
   `send_audio` preflights the URL and returns the real QQ voice transport result.
 
 ## Without Shell
 
-If `exec_run` is not available, only call `send_music_card` when a search result
-or user input already gave an exact NetEase track id (or `web_search` returned a
-page whose official song url embeds a precise id). Otherwise say honestly that the
-exact id cannot be located right now; never invent an id from the song title.
+Without `run_command`, use available search capabilities to locate an official song
+page, or reuse the user's exact track id. A NetEase song URL can supply its precise
+id to `send_music_card`. If no available source resolves the requested version,
+explain that gap; do not invent an id from the song title.
 
 ## Behavior rules
 

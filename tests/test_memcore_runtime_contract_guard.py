@@ -11,9 +11,10 @@ class MemcoreRuntimeContractGuardTests(unittest.TestCase):
         import memcore
 
         if memcore.PROJECTION_VERSION < 6:
-            self.skipTest("run this acceptance case with the V6 release candidate")
+            self.skipTest("run this acceptance case with the current MemCore candidate")
         self.assertEqual(check_runtime()["status"], "ok")
         self.assertEqual(check_runtime()["authorship_cases_checked"], 6)
+        self.assertIs(check_runtime()["measured_compaction_contract"], True)
 
     def test_v4_is_rejected_even_when_action_only_completion_exists(self) -> None:
         with patch("memcore.PROJECTION_VERSION", 4):
@@ -36,6 +37,16 @@ class MemcoreRuntimeContractGuardTests(unittest.TestCase):
             patch("memcore.projection.ProjectionAdapter.context_surface_payload", polluted),
         ):
             self.assertEqual(check_runtime()["reason"], "assistant_authorship_changed")
+
+    def test_legacy_config_is_rejected_even_with_v6_authorship(self) -> None:
+        with patch("memcore.MemoryConfig", lambda *, retrieval_mode: None):
+            self.assertEqual(check_runtime()["reason"], "measured_two_stage_compaction_required")
+
+    def test_projection_generations_and_pressure_reader_are_required(self) -> None:
+        with patch("memcore.ChatContextSnapshot", lambda: None):
+            self.assertEqual(check_runtime()["reason"], "measured_request_projection_contract_required")
+        with patch("memcore.MemorySystem.read_chat_input_pressure", None):
+            self.assertEqual(check_runtime()["reason"], "measured_request_projection_contract_required")
 
 
 if __name__ == "__main__":

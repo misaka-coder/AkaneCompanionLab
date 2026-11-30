@@ -11,8 +11,8 @@ from typing import Any, AsyncIterator, Callable
 
 from anyio import CancelScope
 
-from ..model_request_control import ModelRequestCancelled
-from ..turn_coordination import cancellation_scope
+from ..model_runtime.requests.cancellation import ModelRequestCancelled
+from ..agent.controls.cancellation import cancellation_scope
 
 logger = logging.getLogger("akane.think")
 STREAM_PROGRESS_INTERVAL_SECONDS = 5.0

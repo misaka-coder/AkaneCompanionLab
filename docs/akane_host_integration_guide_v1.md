@@ -4,6 +4,8 @@
 >
 > 这不是内部实现说明，而是“宿主至少要遵守什么，才能让模型表现不被接坏”。
 
+具体请求、鉴权、字段和事件以[路由地图](../companion_v01/routes/README.md)、[渠道协议](../companion_v01/channels/README.md)、[回复地图](../companion_v01/replies/README.md)及[工具契约](../companion_v01/tools/docs/contracts_and_protocol.md)为准；本篇负责接入原则，不另维护一套接口 schema。客户端模式和能力是呈现声明，真实用户、授权身份及记忆/材料归属由可信入口核验。
+
 ---
 
 ## 这份文档解决什么
@@ -32,6 +34,8 @@ Akane 的核心不是“后端功能有多少”，而是**模型最终看见了
 - 工具注册名与参数契约；
 - 最终回复的结构化字段；
 - 工具结果是否需要再次展开。
+
+当前回复的 `utterances` 区分显示 `text` 与声音 `say/style`，`speech/speech_segments` 是显示兼容投影；显示正文不能反向替代声音单元。模型工具动作来自真实 provider Native transport，宿主内部调用使用 Typed 契约；正文中的 JSON 或叙述不是执行意图。工具加载、曝光和冻结也不替代执行时授权。
 
 不要在每轮请求里随意改这些字段的形状或语义，否则缓存、记忆和工具历史都会变得不稳定。
 
@@ -93,7 +97,7 @@ Akane 的核心不是“后端功能有多少”，而是**模型最终看见了
 - `final_ui` 与 `final` 的区别；
 - 任何需要继续展开的 handle / id / source。
 
-`final_ui` 是给界面看的最小交付，`final` 是给调试与审计保留的完整交付。不要把两者混成一个字段，也不要把调试字段塞进用户展示面。
+在共享 Agent 流式回合中，`final_ui` 是结算后的展示候选；随后附加 trace/debug 并发出内部 `final`。安全恢复已成功 stage 时可抑制公开 `final_ui`；非流式路径返回最终结果而非同样的事件序列。具体转发、取消和交付由渠道负责，两种事件都不单独证明用户收到、音频播放或另一 Agent 已消费。事件和字段交接见[回合生命周期](../companion_v01/agent/docs/turn_lifecycle.md)。
 
 ---
 
@@ -145,10 +149,12 @@ Akane 的核心不是“后端功能有多少”，而是**模型最终看见了
 
 ## 推荐阅读顺序
 
-1. `docs/akane_project_manifesto.md`
-2. `docs/engineering_invariants_v1.md`
-3. `docs/capability_registry_v1.md`
-4. `docs/akane_multimode_output_profiles_v1.md`
-5. `docs/tool_system_decoupling_v1.md`
+1. [项目定位](akane_project_manifesto.md)
+2. [工程不变量](engineering_invariants_v1.md)
+3. [当前工具接入与职责](../companion_v01/tools/README.md)；[V1 能力选择设计](archive/capability_selection/capability_registry_v1.md)仅作历史设计对照。
+4. [当前渠道与输出模式](../companion_v01/channels/README.md)、[共享回复](../companion_v01/replies/README.md)
+5. [提示装配](../companion_v01/prompts/README.md)与相应渠道地图
+
+追溯设计时再读[多模式输出 V1](archive/client_modes/akane_multimode_output_profiles_v1.md)及[工具协议演进](archive/tool_protocol_evolution/tool_system_decoupling_v1.md)；两篇保留中间方案，不是现行接口定义。
 
 如果你在接入记忆或外部工具，再继续读对应子系统文档；不要一次性把所有文档都啃完。

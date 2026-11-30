@@ -82,7 +82,7 @@ def build_market(output: Path, *, manifest: Path | None = None) -> Path:
     index = output / "index.json"
     raw = json.dumps(dict(schema_version=1, plugins=entries), ensure_ascii=False, indent=2)
     sys.path.insert(0, str(PROJECT_ROOT))
-    from companion_v01.plugin_market import parse_index
+    from companion_v01.plugins.management.market import parse_index
 
     parse_index(raw.encode("utf-8"))
     temporary_index = index.with_suffix(".tmp")

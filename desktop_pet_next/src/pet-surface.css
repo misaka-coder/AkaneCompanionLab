@@ -57,10 +57,11 @@
 }
 
 .bubble {
-  --bubble-surface: rgb(255 253 249 / 0.97);
-  --bubble-border: rgb(130 116 99 / 0.24);
-  --bubble-ink: #30343b;
-  --reply-aside-ink: #80627c;
+  --bubble-surface: rgb(252 253 249 / 0.97);
+  --bubble-border: rgb(104 134 121 / 0.30);
+  --bubble-ink: #30413e;
+  --reply-aside-ink: #795d78;
+  --bubble-shadow: 0 2px 5px rgb(34 49 43 / 0.04), 0 10px 26px rgb(34 49 43 / 0.11);
   position: absolute;
   left: clamp(
     calc(var(--overlay-side-gap) + var(--bubble-half-width)),
@@ -82,17 +83,17 @@
   min-height: 0;
   max-height: min(calc(184px * var(--pet-scale)), calc(calc(var(--pet-viewport-height) * 0.44) - var(--bubble-safe-top)));
   transform: translateX(-50%) translateY(4px);
-  padding: calc(10px * var(--pet-scale)) calc(15px * var(--pet-scale));
+  padding: calc(12px * var(--pet-scale)) calc(17px * var(--pet-scale));
   border: 1px solid var(--bubble-border);
-  border-radius: calc(16px * var(--pet-scale));
+  border-radius: calc(20px * var(--pet-scale));
   color: var(--bubble-ink);
   background: var(--bubble-surface);
-  box-shadow: 0 8px 24px rgb(25 30 40 / 0.12);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.35), var(--bubble-shadow);
   -webkit-backdrop-filter: blur(14px) saturate(1.06);
   backdrop-filter: blur(14px) saturate(1.06);
-  font-size: calc(14px * var(--pet-scale));
+  font-size: calc(15px * var(--pet-scale));
   font-weight: 400;
-  line-height: 1.65;
+  line-height: 1.7;
   text-align: left;
   white-space: normal;
   word-break: normal;
@@ -130,9 +131,62 @@
 
 .bubble-text .reply-aside { color: var(--reply-aside-ink); }
 
+.bubble-text.is-updating {
+  animation: pet-bubble-swap 0.19s ease-out 1;
+}
+
+.voice-bars {
+  display: inline-flex;
+  position: absolute;
+  right: calc(6px * var(--pet-scale));
+  bottom: calc(6px * var(--pet-scale));
+  align-items: flex-end;
+  gap: calc(2px * var(--pet-scale));
+  height: calc(10px * var(--pet-scale));
+  color: var(--bubble-ink);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.voice-bars > i {
+  display: block;
+  width: calc(2px * var(--pet-scale));
+  height: calc(4px * var(--pet-scale));
+  border-radius: 999px;
+  background: currentColor;
+  transform-origin: bottom center;
+}
+
+.bubble.visible[data-audio-speaking="true"]:not([data-waiting="true"]) .voice-bars {
+  opacity: 0.56;
+}
+
+.bubble.visible[data-audio-speaking="true"]:not([data-waiting="true"]) .voice-bars > i {
+  animation: pet-voice-bar 0.84s ease-in-out infinite;
+}
+
+.bubble.visible[data-audio-speaking="true"]:not([data-waiting="true"]) .voice-bars > i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.bubble.visible[data-audio-speaking="true"]:not([data-waiting="true"]) .voice-bars > i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes pet-bubble-swap {
+  0% { opacity: 0.25; transform: translateY(2px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pet-voice-bar {
+  0%, 100% { height: calc(3.5px * var(--pet-scale)); opacity: 0.45; }
+  50% { height: calc(9.5px * var(--pet-scale)); opacity: 0.92; }
+}
+
 .bubble[data-size="short"] {
-  padding-block: calc(8px * var(--pet-scale));
-  border-radius: calc(13px * var(--pet-scale));
+  padding-block: calc(9px * var(--pet-scale));
+  border-radius: calc(18px * var(--pet-scale));
 }
 
 .bubble[data-size="short"] .bubble-text {
@@ -147,12 +201,65 @@
   );
 }
 
+.thinking-dots {
+  display: none;
+}
+
+.bubble[data-waiting="true"] {
+  padding: calc(11px * var(--pet-scale)) calc(15px * var(--pet-scale));
+  line-height: 1;
+}
+
+.bubble[data-waiting="true"] .bubble-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.bubble[data-waiting="true"] .thinking-dots {
+  display: flex;
+  align-items: center;
+  gap: calc(5px * var(--pet-scale));
+}
+
+.thinking-dots > span {
+  width: calc(5px * var(--pet-scale));
+  height: calc(5px * var(--pet-scale));
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+}
+
+.bubble.visible[data-waiting="true"] .thinking-dots > span {
+  animation: pet-waiting-dot 1.4s ease-in-out infinite;
+}
+
+.bubble.visible[data-waiting="true"] .thinking-dots > span:nth-child(2) { animation-delay: 0.16s; }
+.bubble.visible[data-waiting="true"] .thinking-dots > span:nth-child(3) { animation-delay: 0.32s; }
+
+@keyframes pet-waiting-dot {
+  0%, 60%, 100% { opacity: 0.35; transform: translateY(0); }
+  30% { opacity: 0.9; transform: translateY(calc(-3px * var(--pet-scale))); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bubble.visible[data-waiting="true"] .thinking-dots > span,
+  .bubble.visible[data-audio-speaking="true"] .voice-bars > i,
+  .bubble-text.is-updating {
+    animation: none;
+  }
+  .bubble { transition: none; }
+}
+
 .bubble::after {
   content: "";
   position: absolute;
   pointer-events: none;
   left: 62%;
-  bottom: calc(-5px * var(--pet-scale));
+  bottom: calc(-4.5px * var(--pet-scale));
   width: calc(8px * var(--pet-scale));
   height: calc(8px * var(--pet-scale));
   border-right: 1px solid var(--bubble-border);
@@ -184,23 +291,77 @@
 }
 
 .stage[data-bubble-style="paper"] .bubble {
-  --bubble-surface: rgb(255 248 225 / 0.98);
-  --bubble-border: rgb(158 128 69 / 0.32);
-  --bubble-ink: #51432b;
+  --bubble-surface: rgb(255 250 238 / 0.98);
+  --bubble-border: rgb(160 130 83 / 0.32);
+  --bubble-ink: #554633;
+  --reply-aside-ink: #85616c;
+  --bubble-shadow: 0 2px 4px rgb(92 73 43 / 0.05), 0 9px 24px rgb(92 73 43 / 0.12);
+  border-radius: calc(13px * var(--pet-scale));
+  background-image: repeating-linear-gradient(transparent 0, transparent calc(25.5px * var(--pet-scale) - 1px), rgb(162 134 88 / 0.07) calc(25.5px * var(--pet-scale)));
+  background-position: 0 calc(12px * var(--pet-scale));
 }
 
 .stage[data-bubble-style="clear"] .bubble {
-  --bubble-surface: rgb(248 252 255 / 0.72);
-  --bubble-border: rgb(255 255 255 / 0.65);
-  --bubble-ink: #26384c;
+  --bubble-surface: rgb(242 249 255 / 0.90);
+  --bubble-border: rgb(146 177 201 / 0.40);
+  --bubble-ink: #2e4559;
+  --reply-aside-ink: #725e89;
+  --bubble-shadow: 0 2px 5px rgb(36 69 98 / 0.04), 0 10px 28px rgb(36 69 98 / 0.12);
   -webkit-backdrop-filter: blur(20px) saturate(1.12);
   backdrop-filter: blur(20px) saturate(1.12);
 }
 
 .stage[data-bubble-style="dark"] .bubble {
-  --bubble-surface: rgb(30 36 48 / 0.96);
-  --bubble-border: rgb(255 255 255 / 0.18);
-  --bubble-ink: #f4f7fb;
+  --bubble-surface: rgb(34 42 49 / 0.97);
+  --bubble-border: rgb(177 198 203 / 0.25);
+  --bubble-ink: #f0f3f3;
   --reply-aside-ink: #cdb3cd;
-  box-shadow: 0 8px 24px rgb(8 12 20 / 0.24);
+  --bubble-shadow: 0 3px 8px rgb(8 12 20 / 0.14), 0 12px 28px rgb(8 12 20 / 0.22);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06), var(--bubble-shadow);
 }
+
+.stage[data-bubble-style="sakura"] .bubble {
+  --bubble-surface: rgb(255 244 247 / 0.98);
+  --bubble-border: rgb(193 124 146 / 0.35);
+  --bubble-ink: #61414f;
+  --reply-aside-ink: #946175;
+  --bubble-shadow: 0 2px 5px rgb(130 66 92 / 0.04), 0 10px 26px rgb(130 66 92 / 0.13);
+  border-radius: calc(22px * var(--pet-scale)) calc(20px * var(--pet-scale)) calc(18px * var(--pet-scale));
+}
+
+.stage[data-bubble-style="sakura"] .bubble::before {
+  content: "";
+  position: absolute;
+  top: calc(7px * var(--pet-scale));
+  right: calc(11px * var(--pet-scale));
+  width: calc(6px * var(--pet-scale));
+  height: calc(9px * var(--pet-scale));
+  border-radius: 80% 20% 70% 30%;
+  background: rgb(220 156 177 / 0.55);
+  transform: rotate(32deg);
+  pointer-events: none;
+}
+
+.stage[data-bubble-style="moonlight"] .bubble {
+  --bubble-surface: rgb(40 39 60 / 0.98);
+  --bubble-border: rgb(185 167 220 / 0.36);
+  --bubble-ink: #f0ecf8;
+  --reply-aside-ink: #cbb4e2;
+  --bubble-shadow: 0 3px 8px rgb(24 18 44 / 0.14), 0 12px 28px rgb(24 18 44 / 0.24);
+  background-image: linear-gradient(140deg, rgb(135 111 169 / 0.10), transparent 60%);
+  box-shadow: inset 0 1px 0 rgb(221 204 248 / 0.10), var(--bubble-shadow);
+}
+
+.stage[data-bubble-style="moonlight"] .bubble::before {
+  content: "";
+  position: absolute;
+  top: calc(7px * var(--pet-scale));
+  right: calc(10px * var(--pet-scale));
+  width: calc(10px * var(--pet-scale));
+  height: calc(10px * var(--pet-scale));
+  border-radius: 50%;
+  box-shadow: inset calc(3px * var(--pet-scale)) calc(-2px * var(--pet-scale)) 0 rgb(211 190 233 / 0.75);
+  pointer-events: none;
+}
+
+.bubble[data-waiting="true"]::before { content: none; }

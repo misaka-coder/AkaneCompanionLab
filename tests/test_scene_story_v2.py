@@ -202,7 +202,8 @@ class SceneStoryV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.mock_generated), 2)
         # Check that prompt includes winding-down hint
         prompt_sent = self.mock_generated[1]["message"]
-        self.assertIn("温和引导玩家继续故事", prompt_sent)
+        self.assertIn("引导玩家继续故事", prompt_sent)
+        self.assertNotIn("时间不早了", prompt_sent)
 
         # Player clicks "继续故事" (advance_only=True)
         step_advance = await self.service.step(

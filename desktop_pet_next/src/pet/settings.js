@@ -1,4 +1,4 @@
-import { SETTINGS_COMMAND_EVENT, SETTINGS_SNAPSHOT_EVENT } from "../control-center/event-bridge.js";
+import { SETTINGS_COMMAND_EVENT, SETTINGS_SNAPSHOT_EVENT, SETTINGS_RESULT_EVENT, SETTINGS_MUSIC_PROGRESS_EVENT } from "../shared/settings-events.js";
 import { performChatFileAction } from "../chat-file-action.js";
 import { buildCharacterSnapshot } from "../character-profile.js";
 import { normalizeCareState } from "../care-feature.js";
@@ -35,9 +35,9 @@ export function createSettingsController({
 
   let settingsBridgeRegistered = false;
 
-  let lastSettingsCommandResult = null;
-
   let musicSnapshotTimer = 0;
+
+  let musicProgressTimer = 0;
 
   async function registerSettingsBridge() {
     if (!platformPort.isTauriRuntime || settingsBridgeRegistered) return;
@@ -60,21 +60,25 @@ export function createSettingsController({
     const revision = (commandRevisions.get(command) || 0) + 1;
     commandRevisions.set(command, revision);
     const isLatest = () => !lifecycle.disposed && commandRevisions.get(command) === revision;
+    let result;
     try {
-      const result = await executeSettingsCommand(payload);
-      if (isLatest() && result) lastSettingsCommandResult = result;
-      if (isLatest()) scheduleSettingsSnapshot(payload.operationId ? 0 : 40);
-      return result;
+      result = await executeSettingsCommand(payload);
     } catch (error) {
-      const result = { command, operationId: String(payload?.operationId || "").trim(),
+      result = { command, operationId: String(payload?.operationId || "").trim(),
         ok: false, status: "failed", reason: formatError(error), boundBotId: state.boundBotId, at: Date.now() };
       if (isLatest()) {
-        lastSettingsCommandResult = result;
         statusPort.setStatus(`设置命令失败：${result.reason}`);
-        scheduleSettingsSnapshot(0);
       }
-      return result;
     }
+    // Completion is per operation, never debounced or suppressed by a later command.
+    // A lost delivery remains unconfirmed; it must not rewrite the execution outcome.
+    if (!lifecycle.disposed && result?.operationId && platformPort.isTauriRuntime) {
+      try {
+        await platformPort.emit(SETTINGS_RESULT_EVENT, { ...buildSettingsSnapshot(), settingsCommandResult: result });
+      } catch { /* The requester retains its timeout/unknown semantics. */ }
+    }
+    if (isLatest()) scheduleSettingsSnapshot(payload.operationId ? 0 : 40);
+    return result;
   }
 
   async function executeSettingsCommand(payload) {
@@ -91,9 +95,18 @@ export function createSettingsController({
     }
 
     switch (command) {
-      case "requestSnapshot":
+      case "requestSnapshot": {
+        const lastCapturedAt = Number(systemMediaPort?.systemMedia?.capturedAt || 0);
+        if (
+          platformPort.isTauriRuntime &&
+          typeof systemMediaPort?.refreshSystemMediaSnapshot === "function" &&
+          (!lastCapturedAt || Date.now() - lastCapturedAt >= 2500)
+        ) {
+          await systemMediaPort.refreshSystemMediaSnapshot().catch(() => {});
+        }
         await broadcastSettingsSnapshot();
         break;
+      }
       case "openInput":
         windowPort.closeMenu();
         inputPort.showChatInput();
@@ -259,7 +272,7 @@ export function createSettingsController({
         await windowPort.setSkipTaskbar(Boolean(payload.value));
         break;
       case "setHitTestEnabled":
-        await windowPort.setHitTestEnabled(Boolean(payload.value));
+        commandResult = await windowPort.setHitTestEnabled(Boolean(payload.value));
         break;
       case "setHitboxOverlay":
         windowPort.setHitboxOverlay(Boolean(payload.value));
@@ -385,8 +398,24 @@ export function createSettingsController({
       case "setMusicPlayMode":
         musicPort.setMusicPlayMode(payload.value);
         break;
-      case "setMusicVolumeNormalization":
-        musicPort.setMusicVolumeNormalization(payload.value);
+      case "setMusicVolume":
+        musicPort.setMusicVolume(payload.value);
+        break;
+      case "refreshSystemLyrics":
+        commandResult = {
+          command,
+          operationId,
+          ...await systemMediaPort.refreshSystemMediaLyrics({ forceRefresh: payload.forceRefresh !== false }),
+          at: Date.now()
+        };
+        break;
+      case "refreshLocalLyrics":
+        commandResult = {
+          command,
+          operationId,
+          ...await musicPort.refreshLocalLyrics(),
+          at: Date.now()
+        };
         break;
       case "smtcAction":
         commandResult = { command, operationId,
@@ -449,14 +478,40 @@ export function createSettingsController({
     }, delay);
   }
 
+  function scheduleMusicProgress(delay = 180) {
+    if (!platformPort.isTauriRuntime || musicProgressTimer) return;
+    musicProgressTimer = lifecycle.setTimeout(() => {
+      musicProgressTimer = 0;
+      void broadcastMusicProgress();
+    }, delay);
+  }
+
+  async function broadcastMusicProgress() {
+    if (!platformPort.isTauriRuntime || typeof musicPort.buildMusicProgressSnapshot !== "function") return;
+    const payload = musicPort.buildMusicProgressSnapshot();
+    await Promise.allSettled([
+      platformPort.emitTo("workbench", SETTINGS_MUSIC_PROGRESS_EVENT, payload)
+    ]);
+    try {
+      await platformPort.emit(SETTINGS_MUSIC_PROGRESS_EVENT, payload);
+    } catch {
+      // Secondary windows may not be open yet.
+    }
+  }
+
   async function broadcastSettingsSnapshot() {
     if (!platformPort.isTauriRuntime) return;
+    lifecycle.clearTimeout(musicProgressTimer);
+    musicProgressTimer = 0;
     const payload = buildSettingsSnapshot();
     await Promise.allSettled([
       platformPort.emitTo("settings", SETTINGS_SNAPSHOT_EVENT, payload),
       platformPort.emitTo("workshop", SETTINGS_SNAPSHOT_EVENT, payload),
       platformPort.emitTo("workspace", SETTINGS_SNAPSHOT_EVENT, payload),
-      platformPort.emitTo("shop", SETTINGS_SNAPSHOT_EVENT, payload)
+      platformPort.emitTo("shop", SETTINGS_SNAPSHOT_EVENT, payload),
+      // The desk reads its 声音/感知/外观 switches from here: this window owns
+      // those values, so it is the only source that is not a second copy.
+      platformPort.emitTo("workbench", SETTINGS_SNAPSHOT_EVENT, payload)
     ]);
     try {
       await platformPort.emit(SETTINGS_SNAPSHOT_EVENT, payload);
@@ -471,7 +526,6 @@ export function createSettingsController({
     const issues = characterPort.buildResourceIssues(activeOutfit, emotions);
     return {
       character: buildCharacterSnapshot(),
-      settingsCommandResult: lastSettingsCommandResult ? { ...lastSettingsCommandResult } : null,
       state: {
         instanceId: state.instanceId,
         hostId: state.hostId,
@@ -493,14 +547,14 @@ export function createSettingsController({
         voiceEnabled: state.voiceEnabled,
         voiceInputEnabled: state.voiceInputEnabled,
         voiceVolume: state.voiceVolume,
+        musicVolume: state.musicVolume,
         screenVisionEnabled: state.screenVisionEnabled,
         ...normalizeScreenObservationSettings(state),
         proactiveWakeEnabled: state.proactiveWakeEnabled,
         proactiveWakeIntervalSec: state.proactiveWakeIntervalSec,
         hitTestEnabled: state.hitTestEnabled,
         hitboxOverlay: state.hitboxOverlay,
-        musicPlayMode: state.musicPlayMode,
-        musicVolumeNormalization: state.musicVolumeNormalization
+        musicPlayMode: state.musicPlayMode
       },
       resource: {
         health: resourceState.health,
@@ -553,6 +607,7 @@ export function createSettingsController({
         proactivePreparation: perceptionPort.proactivePreparation.status,
         proactivePreparationError: perceptionPort.proactivePreparation.error,
         proactiveWakeLastAt: perceptionPort.proactiveWakeLastAt,
+        proactiveWakeStatus: perceptionPort.proactiveWakeStatus,
         bubbleVisible: els.bubble.classList.contains("visible"),
         bubbleKind: bubblePort.bubbleKind,
         replyDisplayActive: bubblePort.replyDisplayActive
@@ -583,16 +638,23 @@ export function createSettingsController({
       visual: visualRenderer.getStatus(),
       music: musicPort.buildMusicSnapshot(),
       currentExpression: characterPort.buildCurrentExpressionSnapshot(),
+      currentVisual: typeof characterPort?.buildCurrentVisual === "function"
+        ? characterPort.buildCurrentVisual()
+        : null,
+      desktopActivity: typeof musicPort?.buildDesktopMusicActivity === "function"
+        ? musicPort.buildDesktopMusicActivity()
+        : null,
       webglEnabled: els.stage.classList.contains("show-webgl")
     };
   }
 
   return {
     handleSettingsCommand, buildSettingsSnapshot,
-    get lastSettingsCommandResult() { return lastSettingsCommandResult; },
     registerSettingsBridge,
     scheduleSettingsSnapshot,
     scheduleMusicSnapshot,
+    scheduleMusicProgress,
+    broadcastMusicProgress,
     broadcastSettingsSnapshot
   };
 }

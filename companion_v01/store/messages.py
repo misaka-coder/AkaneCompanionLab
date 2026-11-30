@@ -1,22 +1,18 @@
+"""Chat messages, idempotent source IDs, callbacks and row conversion."""
 from __future__ import annotations
 
 import json
 import logging
-import re
 import sqlite3
 import time
 import uuid
 from typing import Any, Callable
 
-from ..text_utils import timestamp_to_date_label, infer_time_of_day
-from .base import (
-    CHARACTER_PACK_ID_PATTERN,
-    GENERATED_FILE_FORMAT_PATTERN,
-    MessageSourceIdCollisionError,
-    normalize_character_pack_id,
-    _loads_json_object,
-    logger,
-)
+from ..text_utils import infer_time_of_day, timestamp_to_date_label
+from .contracts import MessageSourceIdCollisionError, normalize_character_pack_id
+from .json_utils import loads_json_object
+
+logger = logging.getLogger("akane.store")
 
 
 class MessageStoreMixin:
@@ -57,15 +53,11 @@ class MessageStoreMixin:
             ).fetchall()
         return [self._row_to_message(dict(row)) for row in rows]
 
-
-
     def set_message_write_callback(
         self,
         callback: Callable[[dict[str, Any]], None] | None,
     ) -> None:
         self._message_write_callback = callback
-
-
 
     def _notify_message_write(self, message: dict[str, Any]) -> None:
         callback = self._message_write_callback
@@ -75,8 +67,6 @@ class MessageStoreMixin:
             callback(dict(message))
         except Exception as exc:
             logger.warning("message write callback failed: %s", exc)
-
-
 
     def get_memory_timeline_messages(
         self,
@@ -106,8 +96,6 @@ class MessageStoreMixin:
             ).fetchall()
         return [self._row_to_message(dict(row)) for row in rows]
 
-
-
     def list_memory_timeline_days(self) -> list[dict[str, str]]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -127,8 +115,6 @@ class MessageStoreMixin:
             }
             for row in rows
         ]
-
-
 
     def get_memory_timeline_stats(
         self,
@@ -160,8 +146,6 @@ class MessageStoreMixin:
             "active_day_count": int(row["active_day_count"] or 0) if row else 0,
         }
 
-
-
     def next_seq_no(
         self,
         session_id: str,
@@ -186,8 +170,6 @@ class MessageStoreMixin:
                 params,
             ).fetchone()
         return int(row["max_seq"]) + 1
-
-
 
     def add_message(
         self,
@@ -296,8 +278,6 @@ class MessageStoreMixin:
         self._notify_message_write(message)
         return message
 
-
-
     def _resolve_idempotent_message(
         self,
         *,
@@ -329,8 +309,6 @@ class MessageStoreMixin:
             return existing
         raise MessageSourceIdCollisionError()
 
-
-
     def update_message_semantic_tags(self, source_id: str, semantic_tags: list[str]) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -344,8 +322,6 @@ class MessageStoreMixin:
                     str(source_id),
                 ),
             )
-
-
 
     def update_message_memory_metadata(self, source_id: str, memory_metadata: dict[str, Any] | None) -> None:
         with self._connect() as conn:
@@ -364,8 +340,6 @@ class MessageStoreMixin:
         if record is not None:
             self._notify_message_write(record)
 
-
-
     def update_message_index_in_vector(self, source_id: str, index_in_vector: bool) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -380,8 +354,6 @@ class MessageStoreMixin:
                 ),
             )
 
-
-
     def get_message_by_source_id(self, source_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -389,8 +361,6 @@ class MessageStoreMixin:
                 (source_id,),
             ).fetchone()
         return self._row_to_message(dict(row)) if row else None
-
-
 
     def get_message_by_seq_no(
         self,
@@ -420,16 +390,12 @@ class MessageStoreMixin:
             ).fetchone()
         return self._row_to_message(dict(row)) if row else None
 
-
-
     def get_record_by_source_id(self, source_id: str) -> dict[str, Any] | None:
         if source_id.startswith("semantic::"):
             return self.get_semantic_summary_by_id(source_id)
         if source_id.startswith("summary::"):
             return self.get_summary_by_id(source_id)
         return self.get_message_by_source_id(source_id)
-
-
 
     def get_context_slice(
         self,
@@ -461,3 +427,23 @@ class MessageStoreMixin:
                 params,
             ).fetchall()
         return [self._row_to_message(dict(row)) for row in rows]
+
+    def _row_to_message(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "source_id": row["source_id"],
+            "profile_user_id": row["profile_user_id"],
+            "session_id": row["session_id"],
+            "character_pack_id": normalize_character_pack_id(row.get("character_pack_id", "")),
+            "seq_no": int(row["seq_no"]),
+            "role": row["role"],
+            "content": row["content"],
+            "timestamp": int(row["timestamp"]),
+            "date_label": row["date_label"],
+            "time_of_day": row["time_of_day"],
+            "semantic_tags": json.loads(row.get("semantic_tags_json") or "[]"),
+            "memory_metadata": loads_json_object(row.get("memory_metadata_json")),
+            "index_in_vector": bool(int(row.get("index_in_vector", 1) or 0)),
+            "is_summarized": int(row.get("is_summarized", 0)),
+            "summary_id": row.get("summary_id", "") or "",
+            "entry_type": "raw",
+        }

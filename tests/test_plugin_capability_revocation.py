@@ -15,12 +15,14 @@ from capcore import CapabilityResult, InvocationContext
 
 from companion_v01.background_tasks import BackgroundTaskRunner
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.instance_profile import PluginSelection
-from companion_v01.plugin_active_generation import ActivePluginGeneration, PluginGenerationSnapshot
-from companion_v01.plugin_tool_bridge import PluginCapabilityToolBridge
-from companion_v01.tool_continuation import job_followup
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.instances.profiles import PluginSelection
+from companion_v01.plugins.generations.runtime import ActivePluginGeneration
+from companion_v01.plugins.generations.snapshot import PluginGenerationSnapshot
+from companion_v01.tools.handlers.plugins import PluginCapabilityToolBridge
+from companion_v01.tools.results.continuation import job_followup
 from tests.test_host_tool_jobs import _Engine, _context
 from tests.test_plugin_active_generation import FakeGeneration
 
@@ -65,9 +67,9 @@ class CapabilityRevocationTests(unittest.IsolatedAsyncioTestCase):
             await runtime.stop()
 
     async def test_real_sdk_worker_retains_completed_file_without_delivery_after_revocation(self):
-        from companion_v01.plugin_generation import PluginGenerationProcess
-        from companion_v01.plugin_managed_artifacts import GeneratedFileManagedArtifactSink
-        from tests.test_plugin_resources import services
+        from companion_v01.plugins.process.process import PluginGenerationProcess
+        from companion_v01.plugins.host_services.artifacts import GeneratedFileManagedArtifactSink
+        from tests.support.plugin_resources import services
         from tests.test_turn_mainline_contract import _Harness, _tool_round_output
 
         with tempfile.TemporaryDirectory() as directory:

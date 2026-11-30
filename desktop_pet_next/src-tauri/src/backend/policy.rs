@@ -62,9 +62,6 @@ pub(crate) fn is_allowed_admin_path(path: &str) -> bool {
         if bot_path == "desktop-pet/care/shop" || scene_window::is_scene_admin_path(bot_path) {
             return true;
         }
-        if bot_path == "sessions/ensure" {
-            return true;
-        }
         return [
             "control-center/",
             "capabilities/",
@@ -80,9 +77,6 @@ pub(crate) fn is_allowed_admin_path(path: &str) -> bool {
     if path == "/desktop-pet/care/shop"
         || scene_window::is_scene_admin_path(path.trim_start_matches('/'))
     {
-        return true;
-    }
-    if path == "/sessions/ensure" {
         return true;
     }
     [

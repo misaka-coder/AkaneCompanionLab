@@ -14,16 +14,17 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from companion_v01.care_runtime import CareModulePort
-from companion_v01.dialogue_targets import DialogueRegistry, DialogueTarget, trusted_target
-from companion_v01.durable_session_queue import DurableSessionWorkQueue
+from companion_v01.care.runtime import CareModulePort
+from companion_v01.conversation.targets import DialogueRegistry, DialogueTarget, trusted_target
+from companion_v01.channels.qq.commands.directed import parse_directed_dialogue
+from companion_v01.conversation.queues.durable import DurableSessionWorkQueue
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.memcore_integration.manager import MemcoreManager
+from companion_v01.memcore_integration.runtime import MemcoreManager
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.routes.qq import build_qq_router
-from companion_v01.session_inbox import SessionInboxStore
-from companion_v01.turn_coordination import TurnCoordinator
-from tests.test_memcore_integration import _FakeEmbeddingProvider, _FakeLLM
+from companion_v01.conversation.inbox.service import SessionInboxStore
+from companion_v01.agent.controls.coordinator import TurnCoordinator
+from tests.support.memcore import _FakeEmbeddingProvider, _FakeLLM
 from tests.test_qq_commands import _PluginBroker
 from tests import test_qq_multi_bot_dispatch as multi_fixtures
 from tests.test_service_character_shop import make_resources, qq_protocol
@@ -174,6 +175,15 @@ class QQDirectedDialogueTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 6)  # Two existing speech segments per reply.
         self.assertEqual(self.engine.records, [])
 
+    def test_directed_character_and_service_override_saved_child_selection(self):
+        self.gateway._preferences.select_subagent("subagent_" + "a" * 32, profile_user_id="master",
+            session_id="qq_pri_10002", character_pack_id="cecilia")
+        with patch("companion_v01.channels.qq.commands.handler.QQCommandHandler.handle_selected_subagent") as selected:
+            for text in ("/reimu 灵梦你好", "/售货员 看看商店"):
+                self.assertEqual(self.post(text)["status"], "ok")
+            selected.assert_not_called()
+        self.assertEqual(len(self.engine.turns), 2)
+
     def test_addressing_default_role_reuses_its_original_history(self):
         self.post("默认入口留下的记录")
         self.post("/cecilia 单次再来")
@@ -217,6 +227,37 @@ class QQDirectedDialogueTests(unittest.TestCase):
         self.assertEqual(payload["memory_message"], "同学你好")
         self.assertTrue(payload["message_addressing"]["explicit_assistant_mention"])
 
+    def test_group_service_uses_catalog_id_when_saved_preference_has_different_case(self):
+        self.gateway.character_pack_overrides["qq_group_shared_42"] = "Cecilia"
+        result = self.post("/售货员 看看商店", group=True, target=True)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertIsNot(result.get("command_ok"), False, result)
+        payload = self.engine.turns[-1]
+        self.assertEqual(payload["character_pack_id"], "service:shopkeeper:cecilia")
+        self.assertEqual(payload["_host_dialogue_target"], DialogueTarget("service", "shopkeeper", "cecilia"))
+        self.assertEqual(payload["actor_stable_id"], "qq:10002")
+        self.assertEqual(self.gateway.resolve_character_pack_id("qq_group_shared_42"), "Cecilia")
+        self.gateway.character_pack_overrides["qq_group_shared_42"] = "cecilia"
+        self.post("/售货员 继续刚才的话", group=True, target=True)
+        self.assertIn("看看商店", str(self.engine.surfaces[-1]))
+
+    def test_service_cannot_bind_a_missing_or_case_ambiguous_character(self):
+        registry = self.engine.dialogue_registry
+        missing = parse_directed_dialogue(registry, "/售货员 你好", default_pack="missing")
+        self.assertEqual(missing.error, "dialogue_target_unavailable")
+        with patch.object(registry, "packs", return_value={"cecilia": ""}):
+            ambiguous = parse_directed_dialogue(registry, "/售货员 你好", default_pack="Cecilia")
+        self.assertEqual(ambiguous.error, "dialogue_target_unavailable")
+        self.assertEqual(self.engine.turns, [])
+
+    def test_service_keeps_the_catalog_spelling_instead_of_lowercasing_every_id(self):
+        registry = self.engine.dialogue_registry
+        with patch.object(registry, "packs", return_value={"cecilia": "Cecilia"}), \
+             patch("companion_v01.conversation.targets.load_character_dialogue_services", return_value={}):
+            result = parse_directed_dialogue(registry, "/售货员 你好", default_pack="cecilia")
+        self.assertEqual(result.error, "")
+        self.assertEqual(result.target, DialogueTarget("service", "shopkeeper", "Cecilia"))
+
     def test_unknown_empty_standard_and_plugin_entries_stay_local(self):
         self.post("/not_installed 一句话")
         empty = self.post("/reimu")
@@ -236,7 +277,7 @@ class QQDirectedDialogueTests(unittest.TestCase):
 
     def test_durable_context_freezes_target_and_rejects_removed_service_or_pack(self):
         context = self.gateway.build_message_context(self.event("/售货员 先保存"))
-        selected = self.engine.dialogue_registry.parse(context.clean_message, default_pack=context.character_pack_id)
+        selected = parse_directed_dialogue(self.engine.dialogue_registry, context.clean_message, default_pack=context.character_pack_id)
         context = replace(
             context,
             clean_message=selected.body,
@@ -270,8 +311,11 @@ class QQDirectedDialogueTests(unittest.TestCase):
         self.assertEqual(
             engine._resolve_turn_speaker_identity(qq_protocol(), target.memory_domain)["assistant_name"], "售货员"
         )
-        sanitized = engine._prepare_care_context_for_turn(
-            payload, qq_protocol(), profile_user_id="master", character_pack_id=target.memory_domain, now_ts=1790790000
+        from companion_v01.care.feature import CareFeature
+        from companion_v01.care.runtime import CareModulePort
+        care = CareFeature(module=CareModulePort.disabled(), resources=engine.desktop_pet_character_resources)
+        sanitized = care.prepare_turn(
+            payload, qq_protocol(), scope=None, profile_user_id="master", character_pack_id=target.memory_domain, now_ts=1790790000
         )
         self.assertNotIn("care_state", sanitized)
 
@@ -293,9 +337,9 @@ class QQDirectedDialogueTests(unittest.TestCase):
             encoding="utf-8",
         )
         conflict = DialogueRegistry(self.engine.desktop_pet_character_resources, directory)
-        self.assertEqual(conflict.parse("/reimu hello", default_pack="cecilia").error, "dialogue_command_conflict")
-        self.assertIsNone(registry.parse("开头 /reimu hello", default_pack="cecilia"))
-        self.assertIsNone(registry.parse("/ping", default_pack="cecilia", plugin_broker=self.broker))
+        self.assertEqual(parse_directed_dialogue(conflict, "/reimu hello", default_pack="cecilia").error, "dialogue_command_conflict")
+        self.assertIsNone(parse_directed_dialogue(registry, "开头 /reimu hello", default_pack="cecilia"))
+        self.assertIsNone(parse_directed_dialogue(registry, "/ping", default_pack="cecilia", plugin_broker=self.broker))
 
     def test_duplicate_webhook_has_one_model_turn_and_one_segmented_delivery(self):
         event = self.event("/售货员 看一下现有商品")

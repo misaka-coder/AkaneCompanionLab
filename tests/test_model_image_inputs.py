@@ -10,8 +10,9 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from companion_v01.engine import AkaneMemoryEngine
-from companion_v01.model_image_inputs import image_source_metadata, model_image_blocks, model_image_source_label
-from companion_v01.vision_service import VisionObservationService
+from companion_v01.materials.references.image_sources import image_source_metadata
+from companion_v01.model_runtime.requests.images import model_image_blocks, model_image_source_label
+from companion_v01.vision.service import VisionObservationService
 from tests.test_multimodal_routing import _runtime
 
 
@@ -155,7 +156,7 @@ class ModelImageInputTests(unittest.TestCase):
     def test_pixel_and_byte_limits_do_not_send_poisoned_image(self):
         block = {"type": "image_url", "image_url": {"url": gif_url()}}
         for constant, reason in (("MAX_GIF_BYTES", "image_size_limit"), ("MAX_GIF_PIXELS", "image_pixel_limit")):
-            with patch("companion_v01.model_image_inputs." + constant, 1):
+            with patch("companion_v01.model_runtime.requests.images." + constant, 1):
                 self.assertIn(reason, model_image_blocks(block)[0]["text"])
 
     def test_current_history_and_tool_images_share_final_request_conversion(self):

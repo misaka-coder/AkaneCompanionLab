@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .internal_stream_observation import internal_stream_event, current_internal_stream
 
 import json
 import re
@@ -7,7 +8,7 @@ import uuid
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, Iterator
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from .provider_continuation import wire_data
@@ -62,6 +63,7 @@ class GeminiNativeCompatClient:
         max_retries: int = 0,
     ) -> None:
         self.api_key = str(api_key or "").strip()
+        self.api_version = _gemini_api_version(base_url)
         self.base_url = _normalize_gemini_base_url(base_url)
         self.timeout = float(timeout or 60.0)
         self.max_retries = max(0, int(max_retries or 0))
@@ -90,6 +92,7 @@ class _GeminiCompletions:
             model=model,
             operation="streamGenerateContent" if stream else "generateContent",
             stream=stream,
+            api_version=self._client.api_version,
         )
         payload = _build_gemini_payload(kwargs)
         response = _request_with_retries(
@@ -98,9 +101,11 @@ class _GeminiCompletions:
             url=endpoint,
             json_payload=payload,
             stream=stream,
+            extra_headers=kwargs.get("extra_headers"),
             timeout=float(kwargs.get("timeout", self._client.timeout) or self._client.timeout),
         )
         if stream:
+            internal_stream_event("headers")
             return _GeminiStream(response=response, model=model)
         return _build_openai_style_response(response.json(), model=model)
 
@@ -109,11 +114,14 @@ class _GeminiModels:
     def __init__(self, client: GeminiNativeCompatClient) -> None:
         self._client = client
 
-    def list(self) -> Any:
+    def list(self, *, extra_headers: dict[str, str] | None = None) -> Any:
         model_ids: set[str] = set()
         page_token = ""
         for _page_index in range(10):
-            endpoint = _gemini_models_endpoint(self._client.base_url)
+            endpoint = _gemini_models_endpoint(
+                self._client.base_url,
+                api_version=self._client.api_version,
+            )
             params: dict[str, Any] = {"pageSize": 100}
             if page_token:
                 params["pageToken"] = page_token
@@ -122,6 +130,7 @@ class _GeminiModels:
                 method="GET",
                 url=endpoint,
                 params=params,
+                extra_headers=extra_headers,
                 timeout=self._client.timeout,
             )
             payload = response.json()
@@ -146,6 +155,7 @@ class _GeminiStream:
         self.model = model
         self.usage: Any = None
         self._closed = False
+        self._observation = current_internal_stream()
         self.provider_content: list[dict[str, Any]] = []
 
     def __iter__(self) -> Iterator[Any]:
@@ -169,16 +179,20 @@ class _GeminiStream:
                 content = candidate.get("content") if isinstance(candidate, dict) else {}
                 parts = content.get("parts") if isinstance(content, dict) else []
                 text_parts: list[str] = []
+                reasoning_parts: list[str] = []
                 tool_calls: list[dict[str, Any]] = []
                 for part in parts if isinstance(parts, list) else []:
                     if not isinstance(part, dict):
                         continue
-                    if not bool(part.get("thought")) and part.get("text") is not None:
-                        text_parts.append(str(part.get("text") or ""))
+                    if part.get("text") is not None:
+                        if part.get("thought"):
+                            internal_stream_event("reasoning")
+                        (reasoning_parts if part.get("thought") else text_parts).append(str(part.get("text") or ""))
                     function_call = part.get("functionCall")
                     if not isinstance(function_call, dict):
                         self.provider_content.append(deepcopy(part))
                         continue
+                    internal_stream_event("tool")
                     call_id = str(function_call.get("id") or "").strip()
                     name = str(function_call.get("name") or "").strip()
                     arguments = function_call.get("args")
@@ -220,11 +234,14 @@ class _GeminiStream:
                 finish_reason = _map_gemini_finish_reason(
                     candidate.get("finishReason") if isinstance(candidate, dict) else ""
                 )
-                if not text_parts and not tool_calls and finish_reason is None:
+                if finish_reason == "stop":
+                    internal_stream_event("terminal")
+                if not text_parts and not reasoning_parts and not tool_calls and finish_reason is None:
                     continue
                 yield _build_stream_chunk(
                     model=model,
                     text="".join(text_parts),
+                    reasoning="".join(reasoning_parts),
                     tool_calls=tool_calls,
                     finish_reason=finish_reason,
                 )
@@ -235,22 +252,50 @@ class _GeminiStream:
         if self._closed:
             return
         self._closed = True
-        self._response.close()
+        try:
+            self._response.close()
+        finally:
+            if self._observation is not None:
+                self._observation.event("closed")
 
 
 def _normalize_gemini_base_url(base_url: str) -> str:
     normalized = str(base_url or "").strip().rstrip("/")
     if not normalized:
         normalized = "https://generativelanguage.googleapis.com"
-    for suffix in ("/v1beta/models", "/v1beta"):
+    # Accept either a provider root or a copied native endpoint. The client
+    # appends the model and operation itself, so discard those trailing parts.
+    normalized = re.sub(
+        r"/models/[^/]+(?::(?:generateContent|streamGenerateContent))?$",
+        "",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    for suffix in ("/v1beta/models", "/v1beta", "/v1/models", "/v1"):
         if normalized.endswith(suffix):
             normalized = normalized[: -len(suffix)].rstrip("/")
             break
     return normalized
 
 
-def _gemini_models_endpoint(base_url: str) -> str:
-    return f"{str(base_url or '').rstrip('/')}/{GEMINI_API_VERSION}/models"
+def _gemini_api_version(base_url: str) -> str:
+    raw_url = str(base_url or "").strip()
+    path = urlsplit(raw_url).path.rstrip("/")
+    versions = re.findall(r"/(v1beta|v1)(?=/|$)", path, flags=re.IGNORECASE)
+    if versions:
+        return versions[-1].lower()
+
+    parsed = urlsplit(raw_url)
+    host = (parsed.hostname or "").lower()
+    if host == "opencode.ai" and path.startswith("/inference/go/google"):
+        return "v1beta"
+    if host == "opencode.ai" and path.startswith("/inference/go"):
+        return "v1"
+    return GEMINI_API_VERSION
+
+
+def _gemini_models_endpoint(base_url: str, *, api_version: str = GEMINI_API_VERSION) -> str:
+    return f"{str(base_url or '').rstrip('/')}/{api_version}/models"
 
 
 def _gemini_model_endpoint(
@@ -259,12 +304,13 @@ def _gemini_model_endpoint(
     model: str,
     operation: str,
     stream: bool = False,
+    api_version: str = GEMINI_API_VERSION,
 ) -> str:
     clean_model = str(model or "").strip()
     if clean_model.startswith("models/"):
         clean_model = clean_model[len("models/") :]
     endpoint = (
-        f"{_gemini_models_endpoint(base_url)}/{quote(clean_model, safe='-._~')}"
+        f"{_gemini_models_endpoint(base_url, api_version=api_version)}/{quote(clean_model, safe='-._~')}"
         f":{operation}"
     )
     return f"{endpoint}?alt=sse" if stream else endpoint
@@ -279,12 +325,17 @@ def _request_with_retries(
     json_payload: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
     stream: bool = False,
+    extra_headers: dict[str, str] | None = None,
 ) -> requests.Response:
     headers = {
         "accept": "application/json",
         "content-type": "application/json",
         "x-goog-api-key": client.api_key,
     }
+    if isinstance(extra_headers, dict):
+        headers.update({str(key): str(value) for key, value in extra_headers.items()})
+    timeout_value = max(0.001, float(timeout))
+    request_timeout = (min(30.0, timeout_value), timeout_value)
     response: requests.Response | None = None
     for attempt in range(client.max_retries + 1):
         response = requests.request(
@@ -293,7 +344,7 @@ def _request_with_retries(
             headers=headers,
             json=json_payload,
             params=params,
-            timeout=timeout,
+            timeout=request_timeout,
             stream=stream,
         )
         response.encoding = "utf-8"
@@ -325,7 +376,7 @@ def _raise_gemini_status(response: requests.Response) -> None:
         message = str(response.text or "").strip()
     response.close()
     detail = " ".join(part for part in [code, message] if part).strip()
-    raise RuntimeError(detail or f"gemini_http_{response.status_code}")
+    raise requests.HTTPError(detail or f"gemini_http_{response.status_code}", response=response)
 
 
 def gemini_thinking_config(model: str, effort: str) -> dict[str, Any]:
@@ -345,6 +396,9 @@ def gemini_thinking_config(model: str, effort: str) -> dict[str, Any]:
                    "high": 8192, "xhigh": 16384, "max": 24576}
         if effort in budgets:
             return {"thinkingBudget": budgets[effort]}
+    elif "gemini-4" in name and effort in {"minimal", "low", "medium", "high"}:
+        # Gemini 4 uses thinking levels; minimal maps to its lowest supported level.
+        return {"thinkingLevel": "low" if effort == "minimal" else effort}
     elif "gemini-3" in name and effort in {"minimal", "low", "medium", "high"}:
         # Model-specific restrictions remain explicit provider errors.
         return {"thinkingLevel": effort}
@@ -699,13 +753,14 @@ def _build_openai_style_response(payload: dict[str, Any], *, model: str) -> Any:
     content = candidate.get("content") if isinstance(candidate, dict) else {}
     parts = content.get("parts") if isinstance(content, dict) else []
     text_parts: list[str] = []
+    reasoning_parts: list[str] = []
     tool_calls: list[dict[str, Any]] = []
     saved_parts = []
     for part in parts if isinstance(parts, list) else []:
         if not isinstance(part, dict):
             continue
-        if not bool(part.get("thought")) and part.get("text") is not None:
-            text_parts.append(str(part.get("text") or ""))
+        if part.get("text") is not None:
+            (reasoning_parts if part.get("thought") else text_parts).append(str(part.get("text") or ""))
         function_call = part.get("functionCall")
         saved_part = deepcopy(part)
         saved_parts.append(saved_part)
@@ -742,6 +797,7 @@ def _build_openai_style_response(payload: dict[str, Any], *, model: str) -> Any:
                 message=SimpleNamespace(
                     role="assistant",
                     content="".join(text_parts),
+                    reasoning_content="".join(reasoning_parts),
                     tool_calls=tool_calls,
                 ),
             )
@@ -758,6 +814,7 @@ def _build_stream_chunk(
     text: str,
     tool_calls: list[dict[str, Any]],
     finish_reason: str | None,
+    reasoning: str = "",
 ) -> Any:
     return SimpleNamespace(
         id=f"chatcmpl-gemini-{uuid.uuid4().hex}",
@@ -769,6 +826,7 @@ def _build_stream_chunk(
                 index=0,
                 delta=SimpleNamespace(
                     content=text or None,
+                    reasoning_content=reasoning or None,
                     tool_calls=tool_calls or None,
                 ),
                 finish_reason=finish_reason,
@@ -779,7 +837,17 @@ def _build_stream_chunk(
 
 def _iter_sse_payloads(response: requests.Response) -> Iterator[dict[str, Any]]:
     data_lines: list[str] = []
-    for raw_line in response.iter_lines(decode_unicode=False):
+    def parse(lines):
+        if current_internal_stream() is not None:
+            value = json.loads("\n".join(lines))
+            if not isinstance(value, dict) or value.get("error"):
+                raise ValueError("gemini_stream_invalid_event")
+            return value
+        return _json_object("\n".join(lines))
+
+    read_options = {"chunk_size": 1} if current_internal_stream() is not None else {}
+    for raw_line in response.iter_lines(decode_unicode=False, **read_options):
+        internal_stream_event("protocol")
         if raw_line is None:
             continue
         line = (
@@ -789,7 +857,7 @@ def _iter_sse_payloads(response: requests.Response) -> Iterator[dict[str, Any]]:
         ).strip()
         if not line:
             if data_lines:
-                payload = _json_object("\n".join(data_lines))
+                payload = parse(data_lines)
                 if payload:
                     yield payload
                 data_lines = []
@@ -798,8 +866,10 @@ def _iter_sse_payloads(response: requests.Response) -> Iterator[dict[str, Any]]:
             raw_data = line.split(":", 1)[1].strip()
             if raw_data and raw_data != "[DONE]":
                 data_lines.append(raw_data)
+        elif line.startswith(":"):
+            internal_stream_event("heartbeat")
     if data_lines:
-        payload = _json_object("\n".join(data_lines))
+        payload = parse(data_lines)
         if payload:
             yield payload
 
@@ -814,6 +884,7 @@ def _gemini_usage(value: Any) -> Any:
     return SimpleNamespace(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=value.get("thoughtsTokenCount")),
         total_tokens=total_tokens,
         prompt_tokens_details=SimpleNamespace(cached_tokens=cached_tokens),
         cache_read_input_tokens=cached_tokens,

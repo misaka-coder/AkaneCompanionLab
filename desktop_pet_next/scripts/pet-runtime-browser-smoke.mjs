@@ -19,13 +19,13 @@ const server = await createServer({ server: { host: "127.0.0.1", port: 0 }, plug
         setTimeout(() => {
           write({ type: "turn_start" });
           write({ type: "turn_progress", phase: "waiting_response", elapsed_ms: 5000 });
-        }, 400),
-        setTimeout(() => write({ type: "turn_progress", phase: "retrying_model" }), 800),
+        }, 1000),
+        setTimeout(() => write({ type: "turn_progress", phase: "retrying_model" }), 2200),
         setTimeout(() => {
           write({ type: "final", payload: { speech: "等待阶段完成。" } });
           write({ type: "stream_end" });
           response.end();
-        }, 1200),
+        }, 3000),
       ];
       response.on("close", () => timers.forEach(clearTimeout));
     });
@@ -76,7 +76,7 @@ try {
     };
   });
   const errors = [], requests = [];
-  let releaseAsr, stopRequested = false;
+  let releaseAsr, stopRequested = false, runActive = false;
   const asrReady = new Promise(resolve => { releaseAsr = resolve; });
   page.on("pageerror", error => errors.push(error.message));
   const json = body => ({ contentType: "application/json", body: JSON.stringify(body) });
@@ -91,10 +91,18 @@ try {
     if (url.pathname === "/api/bots") return route.fulfill(json({ defaultBotId: "local-default", bots: [{ botId: "local-default", available: true }] }));
     if (url.pathname.endsWith("/desktop-pet/health")) return route.fulfill(json({ status: "ok", tts: { enabled: false }, features: { care: { enabled: false } } }));
     if (url.pathname.endsWith("/resource-manifest")) return route.fulfill(json({ characters: { outfits: [{ id: "猫娘", emotions: [{ id: "正常", path: origin + "src/assets/characters/猫娘/正常.png" }] }] } }));
-    if (url.pathname.endsWith("/sessions/ensure")) return route.fulfill(json({ session: {} }));
+    if (url.pathname.endsWith("/workbench/bootstrap")) return route.fulfill(json({ session: {} }));
     if (url.pathname.endsWith("/workspace/summary")) return route.fulfill(json({ sections: { files: [], outputs: [] } }));
-    if (url.pathname.endsWith("/think/stop")) {
+    if (url.pathname.endsWith("/workbench/goal")) return route.fulfill(json({ ok: true, goal: {
+      goal_id: "browser-goal", objective: "同一角色目标：验证桌宠壳和完整工作台共用领域数据，不因长标题挤压输入区", status: "paused", revision: 1
+    }, execution: {available: true, armed: false, status: "disarmed"} }));
+    if (url.pathname.endsWith("/workbench/questions")) return route.fulfill(json({ ok: true, questions: [{ question_id: "q", status: "pending" }] }));
+    if (url.pathname.endsWith('/workbench/state')) return route.fulfill(json({ok:true,status:runActive?'running':'idle',run_id:runActive?'fixture-item':'',execution_epoch:1,state_revision:'fixture-revision',recovery:{}}));
+    if (url.pathname.endsWith("/think/steer")) return route.fulfill(json({ ok: true }));
+    if (url.pathname.endsWith("/workbench/stop")) {
+      assert.equal(body.run_id, 'fixture-item'); assert.equal(body.expected_execution_epoch, 1); assert.equal(body.expected_revision, 'fixture-revision');
       stopRequested = true;
+      runActive = false;
       return route.fulfill(json({ ok: true }));
     }
     if (url.pathname.endsWith("/asr")) {
@@ -105,13 +113,15 @@ try {
       if (body.message === "等待阶段") return route.continue({ url: origin + "__slow_chat" });
       if (body.message === "失败请求") return route.fulfill({ status: 503, ...json({ detail: "smoke backend failure" }) });
       if (body.message === "慢请求") {
+        runActive = true;
         stopRequested = false;
-        await new Promise(resolve => setTimeout(resolve, 500));
+        await new Promise(resolve => setTimeout(resolve, 1800));
         if (stopRequested) return route.fulfill({ contentType: "application/x-ndjson",
           body: [{ type: "turn_stopped" }, { type: "stream_end", status: "stopped" }]
             .map(event => JSON.stringify(event)).join("\n") + "\n" });
       }
       const text = body.message === "慢请求" ? "旧会话回复" : "模块连接正常。";
+      runActive = false;
       const events = [{ type: "turn_start" }, { type: "speech_segment", index: 0, text },
         { type: "speech_segment", index: 0, text }, { type: "final", payload: { speech: text } }, { type: "stream_end" }];
       return route.fulfill({ contentType: "application/x-ndjson", body: events.map(event => JSON.stringify(event)).join("\n") + "\n" }).catch(() => {});
@@ -136,26 +146,70 @@ try {
   await page.goto(origin);
   await ready();
   assert.equal(await page.locator("#chat-form").isVisible(), false);
+  await openInput();
+  assert.equal(await page.locator("#chat-goal, .chat-goal-row, #chat-stop-button").count(), 0);
+  assert.equal(requests.some(item => /\/workbench\/(goal|questions)$/.test(item.path)), false);
+  assert.equal(await page.locator("#chat-submit").isDisabled(), true);
+  const layout = await page.locator("#chat-form").evaluate(form => {
+    const outer = form.getBoundingClientRect();
+    return [...form.querySelectorAll("textarea,button")].every(node => {
+      const rect = node.getBoundingClientRect();
+      return rect.left >= outer.left - 1 && rect.right <= outer.right + 1 && rect.bottom <= outer.bottom + 1;
+    });
+  });
+  assert.equal(layout, true, "input/send controls remain within the shell");
   await send("验证流式回复");
   await page.waitForFunction(() => document.querySelector("#bubble-text").textContent === "模块连接正常。");
   assert.equal(requests.filter(item => item.path.endsWith("/think")).length, 1);
 
   await send("等待阶段");
-  await page.waitForFunction(() => document.querySelector("#bubble-text").textContent.includes("消息已收到"));
-  await page.waitForFunction(() => document.querySelector("#bubble-text").textContent.includes("等待模型回复")
-    && document.querySelector("#bubble-text").textContent.includes("5 秒"));
-  await page.waitForFunction(() => document.querySelector("#bubble-text").textContent.includes("正在重试"));
+  await page.locator('#bubble[data-waiting="true"]').waitFor({ state: "visible" });
+  assert.equal(await page.locator("#bubble-text").textContent(), "思考中");
+  assert.ok((await page.locator("#bubble").boundingBox()).width < 80);
+  const dots = page.locator(".thinking-dots > span");
+  assert.equal(await dots.count(), 3);
+  assert.equal(await dots.nth(1).evaluate(node => getComputedStyle(node).animationDelay), "0.16s");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  assert.equal(await dots.first().evaluate(node => getComputedStyle(node).animationName), "none");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.waitForFunction(() => document.querySelector("#runtime-status").textContent.includes("等待模型回复")
+    && document.querySelector("#runtime-status").textContent.includes("5 秒"));
+  assert.equal(await page.locator("#bubble-text").textContent(), "思考中");
+  if (process.env.AKANE_PET_SMOKE_OUTPUT) {
+    await mkdir(process.env.AKANE_PET_SMOKE_OUTPUT, { recursive: true });
+    await page.screenshot({ path: resolve(process.env.AKANE_PET_SMOKE_OUTPUT, "pet-waiting.png"), omitBackground: true });
+  }
+  await page.waitForFunction(() => document.querySelector("#runtime-status").textContent.includes("正在重试"));
+  assert.equal(await page.locator("#bubble-text").textContent(), "思考中");
   await page.waitForFunction(() => document.querySelector("#bubble-text").textContent === "等待阶段完成。");
+  assert.equal(await page.locator("#bubble").getAttribute("data-waiting"), "false");
 
   await send("失败请求");
   await page.waitForFunction(() => document.querySelector("#bubble-text").textContent.includes("smoke backend failure"));
+  assert.equal(await page.locator("#bubble").getAttribute("data-waiting"), "false");
   await send("慢请求");
   await page.waitForFunction(() => document.querySelector("#runtime-status").textContent.includes("正在发送消息"));
+  await page.locator("#quick-input").evaluate(element => element.click());
+  assert.equal(await page.locator("#chat-submit").getAttribute("data-mode"), "stop");
+  await page.locator("#chat-input").fill("追加验收约束");
+  assert.equal(await page.locator("#chat-submit").getAttribute("data-mode"), "send");
+  await page.locator("#chat-submit").click();
+  await page.waitForFunction(() => document.querySelector("#runtime-status").textContent.includes("已追加任务要求"));
+  assert.equal(requests.filter(item => item.path.endsWith("/think/steer") && item.body.message === "追加验收约束").length, 1);
+  await page.locator("#quick-input").evaluate(element => element.click());
+  await page.locator("#chat-input").fill("不能吞掉的草稿");
   // Stopping work keeps the continuous conversation and waits for the host stop receipt.
   await page.locator("#stop-reply").evaluate(element => element.click());
+  assert.equal(await page.locator("#chat-input").inputValue(), "不能吞掉的草稿");
   await page.waitForFunction(() => document.querySelector("#bubble-text").textContent.includes("已停止"));
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1900);
   assert.ok(!(await page.locator("#bubble-text").textContent()).includes("旧会话回复"));
+  await send("慢请求");
+  await page.locator("#quick-input").evaluate(element => element.click());
+  await page.locator('#chat-submit[data-mode="stop"]').click();
+  await page.waitForFunction(() => document.querySelector("#bubble-text").textContent.includes("已停止"));
+  await page.waitForTimeout(1900);
+  assert.equal(requests.filter(item => item.path.endsWith("/workbench/stop")).length, 2);
   const sessionIds = requests.filter(item => item.path.endsWith("/think")).map(item => item.body.user_id);
   assert.ok(sessionIds[0]);
   assert.equal(new Set(sessionIds).size, 1);
@@ -246,11 +300,13 @@ try {
     } };
     window.__petBackgroundSmoke.send(0, [{ type: "stream_start", phase: "resuming" }]);
   });
-  await page.waitForFunction(() => document.querySelector("#bubble-text").textContent.includes("恢复任务"));
+  await page.waitForFunction(() => document.querySelector("#runtime-status").textContent.includes("恢复任务"));
+  assert.equal(await page.locator("#bubble").getAttribute("data-waiting"), "true");
   await page.evaluate(() => window.__petBackgroundSmoke.send(1, [
     { type: "speech_segment", index: 0, text: "后台中途反馈已到达。" }
   ]));
   await page.waitForFunction(() => document.querySelector("#bubble-text").textContent === "后台中途反馈已到达。");
+  assert.equal(await page.locator("#bubble").getAttribute("data-waiting"), "false");
   assert.equal(await page.evaluate(() => window.__petBackgroundSmoke.app.controllers.chat.sending), true);
   await page.evaluate(() => window.__petBackgroundSmoke.send(2, [
     { type: "assistant_working", message: "工具仍在执行。" }
@@ -272,7 +328,7 @@ try {
     await mkdir(process.env.AKANE_PET_SMOKE_OUTPUT, { recursive: true });
     await page.screenshot({ path: resolve(process.env.AKANE_PET_SMOKE_OUTPUT, "pet-runtime.png") });
   }
-  console.log("pet runtime browser smoke: real main entry, resources, foreground input/stream/abort, microphone/ASR, background recovery/preface/tool state/final/late-frame rejection; 0 page errors");
+  console.log("pet runtime browser smoke: real main entry, no persistent goal row or goal/question polling and bounded layout, circular Send/Stop/steer and menu draft-preserving Stop, resources, foreground input/stream/abort, microphone/ASR, background recovery/preface/tool state/final/late-frame rejection; 0 page errors");
 } finally {
   await browser?.close();
   await server.close();

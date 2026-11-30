@@ -10,18 +10,20 @@ from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 from fastapi import FastAPI
 
-from companion_v01.capability_registry import CapabilityRegistry
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.desktop_pet_contract import (
+from companion_v01.tools.exposure.registry import CapabilityRegistry
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.channels.desktop.contracts import (
     DESKTOP_PET_CONTRACT_VERSION,
-    build_desktop_pet_diagnostics_payload,
     build_desktop_pet_error_payload,
-    build_desktop_pet_health_payload,
-    decorate_resource_manifest_for_desktop_pet,
 )
-from companion_v01.final_output_engine import normalize_final_output
-from companion_v01.output_adapters import OutputAdapterRegistry
-from companion_v01.resource_manifest import ResourceManifest
+from companion_v01.channels.desktop.views.status import (
+    build_desktop_pet_diagnostics_payload,
+    build_desktop_pet_health_payload,
+)
+from companion_v01.channels.desktop.views.resources import decorate_resource_manifest_for_desktop_pet
+from companion_v01.replies.normalization import normalize_reply_output
+from companion_v01.replies.client_projection import OutputAdapterRegistry
+from charpack_core.resource_manifest import ResourceManifest
 
 
 def write_bytes(path: Path, content: bytes = b"stub") -> None:
@@ -82,13 +84,6 @@ class FakeEngine:
     def _get_output_adapter_registry(self):
         return OutputAdapterRegistry()
 
-    def _get_user_runtime_projection(self, _profile_user_id):
-        return {
-            "extra_bgm_tracks": [],
-            "extra_scene_groups": [],
-            "extra_character_outfits": [],
-        }
-
 
 class DesktopPetBackendContractTests(unittest.TestCase):
     def test_health_payload_exposes_desktop_pet_routes_and_capabilities(self) -> None:
@@ -106,8 +101,8 @@ class DesktopPetBackendContractTests(unittest.TestCase):
         self.assertIn("speech_segments", payload["capabilities"])
         self.assertIn("desktop_context", payload["capabilities"])
         self.assertEqual(payload["endpoints"]["think"], "/think")
-        self.assertEqual(payload["endpoints"]["session_ensure"], "/sessions/ensure")
-        self.assertEqual(payload["endpoints"]["session_messages"], "/sessions/messages")
+        self.assertNotIn("session_ensure", payload["endpoints"])
+        self.assertNotIn("session_messages", payload["endpoints"])
         self.assertEqual(payload["tts"]["response_media_type"], "audio/mpeg")
         self.assertTrue(payload["features"]["care"]["enabled"])
 
@@ -371,7 +366,7 @@ class DesktopPetBackendContractTests(unittest.TestCase):
         )
         desktop_defaults = desktop_manifest.refresh()["defaults"]
 
-        normalized = normalize_final_output(
+        normalized = normalize_reply_output(
             FakeEngine(web_manifest),
             result={
                 "emotion": "thinking",
@@ -412,7 +407,7 @@ class DesktopPetBackendContractTests(unittest.TestCase):
             effective_mode=ClientMode.QQ_TEXT,
         )
 
-        normalized = normalize_final_output(
+        normalized = normalize_reply_output(
             FakeEngine(web_manifest),
             result={
                 "emotion": "开心",

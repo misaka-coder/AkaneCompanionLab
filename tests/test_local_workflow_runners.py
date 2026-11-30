@@ -4,17 +4,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from companion_v01.local_capability_config import save_provider_config, save_workflow_config
-from companion_v01.local_workflow_execution import WorkflowExecutionAsset, WorkflowExecutionRequest
-from companion_v01.local_workflow_runners.comfyui import (
+from companion_v01.capabilities.configuration.providers import save_provider_config
+from companion_v01.capabilities.configuration.workflows import save_workflow_config
+from capcore_adapter_comfyui.execution import WorkflowExecutionAsset, WorkflowExecutionRequest
+from capcore_adapter_comfyui import (
     ComfyUiClient,
     ComfyUiClientError,
     ComfyUiImageRef,
     ComfyUiSlotMappingError,
-    ComfyUiWorkflowRunner,
     apply_comfyui_input_slots,
     extract_comfyui_output_images,
 )
+from companion_v01.capabilities.adapters.comfyui import ComfyUiWorkflowRunner
 
 
 class FakeResponse:

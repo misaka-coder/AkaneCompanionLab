@@ -1,7 +1,7 @@
 {
   "fixture_schema": "akane.public_market.akshare_etf_shape.v1",
-  "fixture_kind": "minimal_live_observation",
-  "captured_at": "2026-07-11T11:31:25+08:00",
+  "fixture_kind": "synthetic_contract",
+  "captured_at": null,
   "library": {
     "name": "akshare",
     "version": "1.18.64",
@@ -16,7 +16,7 @@
     "spot_reference": "https://quote.eastmoney.com/center/gridlist.html#fund_etf"
   },
   "spot_shape": {
-    "row_count_observed": 1543,
+    "row_count_observed": null,
     "timezone": "Asia/Shanghai",
     "columns": [
       "代码",
@@ -70,22 +70,22 @@
     "volume_normalization_multiplier": 100,
     "samples": [
       {
-        "code": "513000",
-        "name": "日经225ETF易方达",
-        "last": 2.403,
-        "volume_lots": 1145308,
-        "amount_cny": 278431674,
-        "data_date": "2026-07-10",
-        "updated_at": "2026-07-10T16:11:36+08:00"
+        "code": "000001",
+        "name": "Synthetic ETF 1",
+        "last": 10.0,
+        "volume_lots": 3,
+        "amount_cny": 3000.0,
+        "data_date": "2000-01-03",
+        "updated_at": "2000-01-03T15:00:00+08:00"
       },
       {
-        "code": "513520",
-        "name": "日经ETF华夏",
-        "last": 2.343,
-        "volume_lots": 1907128,
-        "amount_cny": 451333607,
-        "data_date": "2026-07-10",
-        "updated_at": "2026-07-10T16:11:41+08:00"
+        "code": "000002",
+        "name": "Synthetic ETF 2",
+        "last": 20.0,
+        "volume_lots": 6,
+        "amount_cny": 12000.0,
+        "data_date": "2000-01-03",
+        "updated_at": "2000-01-03T15:00:00+08:00"
       }
     ]
   },
@@ -120,54 +120,49 @@
     "volume_normalization_multiplier": 100,
     "samples": [
       {
-        "code": "513000",
-        "trading_date": "2026-07-10",
-        "open": 2.42,
-        "close": 2.403,
-        "high": 2.458,
-        "low": 2.4,
-        "volume_lots": 1145308,
-        "amount_cny": 278431674
+        "code": "000001",
+        "trading_date": "2000-01-03",
+        "open": 9.5,
+        "close": 10.0,
+        "high": 11.0,
+        "low": 9.0,
+        "volume_lots": 3,
+        "amount_cny": 3000.0
       },
       {
-        "code": "513520",
-        "trading_date": "2026-07-10",
-        "open": 2.373,
-        "close": 2.343,
-        "high": 2.384,
-        "low": 2.343,
-        "volume_lots": 1907128,
-        "amount_cny": 451333607
+        "code": "000002",
+        "trading_date": "2000-01-03",
+        "open": 19.5,
+        "close": 20.0,
+        "high": 21.0,
+        "low": 19.0,
+        "volume_lots": 6,
+        "amount_cny": 12000.0
       }
     ]
   },
   "verified_instruments": [
     {
-      "canonical_code": "513000.SH",
-      "vendor_symbol": "513000",
-      "official_name": "易方达奥明日经225交易型开放式指数证券投资基金（QDII）",
-      "tracking_target": "日经225指数",
-      "exchange": "上海证券交易所",
-      "official_sources": [
-        "https://www.sse.com.cn/assortment/fund/list/etfinfo/basic/index.shtml?FUNDID=513000",
-        "https://www.efunds.com.cn/fund/513000.shtml"
-      ]
+      "canonical_code": "000001.SH",
+      "vendor_symbol": "000001",
+      "official_name": "Synthetic ETF 1",
+      "tracking_target": "Synthetic index 1",
+      "exchange": "Synthetic exchange",
+      "official_sources": []
     },
     {
-      "canonical_code": "513520.SH",
-      "vendor_symbol": "513520",
-      "official_name": "华夏野村日经225ETF",
-      "tracking_target": "日经225指数",
-      "exchange": "上海证券交易所",
-      "official_sources": [
-        "https://www.sse.com.cn/assortment/fund/list/etfinfo/basic/index.shtml?FUNDID=513520",
-        "https://www.chinaamc.com/fund/513520/index.shtml"
-      ]
+      "canonical_code": "000002.SH",
+      "vendor_symbol": "000002",
+      "official_name": "Synthetic ETF 2",
+      "tracking_target": "Synthetic index 2",
+      "exchange": "Synthetic exchange",
+      "official_sources": []
     }
   ],
   "safety": {
     "contains_credentials": false,
     "contains_response_headers": false,
-    "sample_scope": "two instruments and one observation per capability for offline contract tests"
+    "sample_scope": "Hand-authored examples only; symbols, instruments, prices, dates and volumes are invented for offline tests.",
+    "contains_live_rows": false
   }
 }

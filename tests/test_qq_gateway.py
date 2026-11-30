@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from channelcore_onebot import MentionRef
 
-from companion_v01.capability_approval import CapabilityApprovalStore
+from companion_v01.capabilities.authorization.requests import CapabilityApprovalStore
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
 from companion_v01.channels.qq.inbound.attachments import (
@@ -19,7 +19,7 @@ from companion_v01.channels.qq.inbound.attachments import (
     qq_pending_image_attachment_ids,
 )
 from companion_v01.channels.qq.resources import apply_qq_current_outfit_visual, qq_current_outfit_id_from_turn_payload
-from companion_v01.deployment_security import QQChannelRuntimeConfig
+from companion_v01.host.security.deployment import QQChannelRuntimeConfig
 
 QQ_BOT_FIXTURE_ID = 10001
 QQ_MASTER_FIXTURE_ID = 10002
@@ -760,8 +760,8 @@ class QQGatewayTests(unittest.TestCase):
         self.assertEqual(payload["qq_delivery_context"]["actor_stable_id"], f"qq:{QQ_USER_FIXTURE_ID}")
         self.assertEqual(payload["qq_delivery_context"]["actor_profile_user_id"], f"qq_{QQ_USER_FIXTURE_ID}")
         self.assertEqual(payload["qq_delivery_context"]["actor_display_name"], "休比")
-        self.assertIn("qq.reply_delivery: text", payload["extra_context"])
-        self.assertIn(f"qq.master_qq: {QQ_MASTER_FIXTURE_ID}", payload["extra_context"])
+        self.assertEqual(payload["extra_context"], "")
+        self.assertIn(f"qq.master_qq: {QQ_MASTER_FIXTURE_ID}", payload["stable_extra_context"])
         self.assertNotIn(str(QQ_USER_FIXTURE_ID), payload["extra_context"])
         self.assertNotIn(str(QQ_GROUP_FIXTURE_ID), payload["extra_context"])
 
@@ -782,8 +782,10 @@ class QQGatewayTests(unittest.TestCase):
             }
         )
 
-        self.assertIn(f"qq.master_qq: {QQ_MASTER_FIXTURE_ID}", context.extra_context)
+        self.assertEqual(context.extra_context, "")
+        self.assertIn(f"qq.master_qq: {QQ_MASTER_FIXTURE_ID}", context.stable_extra_context)
         self.assertNotIn("qq.current_actor_", context.extra_context)
+        self.assertNotIn("qq.current_actor_", context.stable_extra_context)
 
     def test_private_poke_notice_to_bot_becomes_normal_turn_payload(self) -> None:
         gateway = NapCatQQGateway()
@@ -1739,7 +1741,8 @@ class QQGatewayTests(unittest.TestCase):
         self.assertEqual(next_context.to_turn_payload()["qq_reply_mode"], "voice")
         self.assertEqual(next_context.to_delivery_context()["reply_mode"], "voice")
         self.assertIn("qq.reply_delivery: voice", next_context.extra_context)
-        self.assertIn(f"qq.master_qq: {QQ_MASTER_FIXTURE_ID}", next_context.extra_context)
+        self.assertIn(f"qq.master_qq: {QQ_MASTER_FIXTURE_ID}", next_context.stable_extra_context)
+        self.assertNotIn("qq.master_qq:", next_context.extra_context)
 
     def test_chat_model_command_switches_current_qq_session_for_master(self) -> None:
         gateway = NapCatQQGateway()
@@ -1765,7 +1768,7 @@ class QQGatewayTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["status"], "switched")
         self.assertEqual(result["chat_model"], "deepseek-v4-flash")
-        self.assertEqual(result["reply"], "已把当前 QQ 会话聊天模型切换为：deepseek-v4-flash。")
+        self.assertEqual(result["reply"], "已把当前 QQ 会话聊天与视觉模型切换为：deepseek-v4-flash。")
         self.assertEqual(gateway.resolve_chat_model_override(context.session_id), "deepseek-v4-flash")
 
         next_context = gateway.build_message_context(
@@ -2379,7 +2382,10 @@ class QQGatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             image_path = Path(temp_dir) / "happy.png"
             image_path.write_bytes(b"fake-png-bytes")
-            failed = FakeResponse({"status": "failed", "retcode": 200})
+            failed = FakeResponse({
+                "status": "failed", "retcode": 200,
+                "message": "ENOENT: no such file or directory, open '/unshared/happy.png'",
+            })
             succeeded = FakeResponse({"status": "ok", "retcode": 0, "data": {"message_id": 9}})
             with patch(
                 "companion_v01.channels.qq.onebot.transport.requests.Session.request",
@@ -2566,7 +2572,7 @@ class QQGatewayTests(unittest.TestCase):
         self.assertEqual(payload["group_id"], QQ_GROUP_FIXTURE_ID)
         self.assertEqual(next(item for item in payload["message"] if item["type"] == "image")["type"], "image")
 
-    def test_emotion_images_are_suppressed_during_generated_file_delivery(self) -> None:
+    def test_file_delivery_markers_do_not_suppress_emotion_mface_or_image_fallback(self) -> None:
         gateway = NapCatQQGateway()
         context = QQMessageContext(
             should_respond=True,
@@ -2578,20 +2584,59 @@ class QQGatewayTests(unittest.TestCase):
             profile_user_id=f"qq_{QQ_USER_FIXTURE_ID}",
         )
 
-        artifact_frame = {
-            "emotion": "happy",
-            "tool_events": [{"type": "generated_file_ready", "send_to_user": True}],
+        config = {
+            "emotion_mfaces": {
+                "enabled": True,
+                "min_interval_seconds": 0,
+                "map": {
+                    "happy": {
+                        "emoji_package_id": 123,
+                        "emoji_id": "happy-001",
+                        "key": "napcat-key",
+                        "summary": "开心",
+                    }
+                },
+            }
         }
 
-        mface_result = gateway.send_emotion_mface(
-            context,
-            artifact_frame,
-            qq_delivery_config={"emotion_mface": {"enabled": True}},
-        )
-        image_result = gateway.send_emotion_image(context, artifact_frame, image={})
+        class FakeResponse:
+            def raise_for_status(self) -> None:
+                return None
 
-        self.assertEqual(mface_result["reason"], "artifact_delivery_turn")
-        self.assertEqual(image_result["reason"], "artifact_delivery_turn")
+            def json(self):
+                return {"status": "ok", "retcode": 0}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image_path = Path(temp_dir) / "happy.png"
+            image_path.write_bytes(b"png")
+            for event_type in ("file_ready", "generated_file_ready"):
+                for send_flag in ({}, {"send_to_user": True}, {"send_to_user": False}):
+                    for outcome in ({}, {"ok": True}, {"ok": False, "status": "send_failed"}):
+                        event = {"type": event_type, **send_flag, **outcome}
+                        frame = {"emotion": "happy", "tool_events": [event]}
+                        with self.subTest(event=event), patch(
+                            "companion_v01.channels.qq.onebot.transport.requests.Session.request",
+                            return_value=FakeResponse(),
+                        ) as transport:
+                            mface_result = gateway.send_emotion_mface(
+                                context, frame, qq_delivery_config=config,
+                            )
+                            image_result = gateway.send_emotion_image(
+                                context, frame,
+                                image={"path": str(image_path), "emotion": "happy"},
+                                min_interval_seconds=0,
+                            )
+
+                            self.assertTrue(mface_result["ok"])
+                            self.assertEqual(mface_result["status"], "sent")
+                            self.assertTrue(image_result["ok"])
+                            self.assertEqual(image_result["status"], "sent")
+                            self.assertEqual(transport.call_count, 2)
+                            self.assertEqual(
+                                [call.kwargs["json"]["message"][0]["type"]
+                                 for call in transport.call_args_list],
+                                ["mface", "image"],
+                            )
 
     def test_current_outfit_id_is_read_from_turn_payload_for_emotion_image_fallback(self) -> None:
         self.assertEqual(
@@ -3232,7 +3277,10 @@ class QQGatewayTests(unittest.TestCase):
                 return self.body
 
         responses = [
-            FakeResponse({"status": "failed", "retcode": 1200, "data": {}}),
+            FakeResponse({
+                "status": "failed", "retcode": 1200, "data": {},
+                "message": "ENOENT: no such file or directory, open '/unshared/capability.txt'",
+            }),
             FakeResponse(
                 {
                     "status": "ok",

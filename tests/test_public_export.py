@@ -20,9 +20,10 @@ class PublicExportTests(unittest.TestCase):
         scripts = self.source / "scripts"
         scripts.mkdir()
         shutil.copyfile(ROOT / "scripts/export_public_alpha.ps1", scripts / "export_public_alpha.ps1")
+        shutil.copyfile(ROOT / "scripts/public_release_policy.ps1", scripts / "public_release_policy.ps1")
         # This fixture isolates selection and privacy behavior from the full audit.
         (scripts / "audit_public_release.ps1").write_text("param([string]$ReleaseRoot)\n", encoding="utf-8")
-        self.write("marker.txt", "committed")
+        self.write("config.py", "committed")
         self.write(".env", "PRIVATE=test-only\n")
         self.write(".env.saved", "PRIVATE=test-only\n")
         self.write("desktop_pet_creator_kit/characters/akane_v1/persona.md", "starter")
@@ -30,11 +31,23 @@ class PublicExportTests(unittest.TestCase):
         self.write("desktop_pet_creator_kit/characters/custom/persona.md", "private")
         self.write("scripts/relogin_cloud_bot.ps1", "private")
         self.write("deploy/recovery/akane-bot-recovery-root.sh", "private")
+        self.write("docs/akane_multi_bot_host_recovery_v1.md", "historical deployment record")
+        self.write("docs/archive/multi_bot_host_20260719/akane_multi_bot_host_recovery_v1.md",
+                   "archived deployment record")
+        self.private_paths = ("docs/plans/new.md", "documents/new.json", "maintenance/trace.py",
+                              "artifacts/run.log", "session-notes.md", "examples/cecilia-home/app.js",
+                              "scripts/cecilia_irodori_bundle/build.py", "tests/nested/.env.saved",
+                              "tests/imported-voice.onnx", "tests/credential.pem",
+                              "web/assets/stickers/akane_v1/new.png", "web/assets/scenes/家/new.png",
+                              "desktop_pet_creator_kit/characters/akane_v1/notes.md",
+                              "desktop_pet_creator_kit/characters/akane_v1/assets/characters/default/new.png")
+        for private in self.private_paths:
+            self.write(private, "excluded")
         self.git("init", "--initial-branch", "main")
         self.git("add", "--all")
         self.git("-c", "commit.gpgsign=false", "-c", "user.name=ReleaseFixture", "-c",
                  "user.email=release-fixture@example.invalid", "commit", "-m", "fixture")
-        self.write("marker.txt", "working-change")
+        self.write("config.py", "working-change")
         self.write("scratch.py", "private untracked scratch")
 
     def write(self, relative: str, content: str) -> None:
@@ -54,8 +67,10 @@ class PublicExportTests(unittest.TestCase):
         )
         self.assertFalse((output / ".git").exists())
         self.assertFalse((output / ".public-source.zip").exists())
-        for private in (".env", ".env.saved", "scratch.py", "scripts/relogin_cloud_bot.ps1",
+        for private in self.private_paths + (".env", ".env.saved", "scratch.py", "scripts/relogin_cloud_bot.ps1",
                         "deploy/recovery/akane-bot-recovery-root.sh",
+                        "docs/akane_multi_bot_host_recovery_v1.md",
+                        "docs/archive/multi_bot_host_20260719/akane_multi_bot_host_recovery_v1.md",
                         "desktop_pet_creator_kit/characters/custom",
                         "desktop_pet_creator_kit/characters/akane_v1/_local"):
             self.assertFalse((output / private).exists(), private)
@@ -64,8 +79,8 @@ class PublicExportTests(unittest.TestCase):
 
     def test_commit_export_ignores_working_changes_and_untracked_files(self) -> None:
         output = self.export("committed-export", "-SourceRef", "HEAD")
-        self.assertEqual((output / "marker.txt").read_text(), "committed")
+        self.assertEqual((output / "config.py").read_text(), "committed")
 
-    def test_working_export_includes_only_tracked_files(self) -> None:
+    def test_default_export_uses_committed_files(self) -> None:
         output = self.export("working-export")
-        self.assertEqual((output / "marker.txt").read_text(), "working-change")
+        self.assertEqual((output / "config.py").read_text(), "committed")

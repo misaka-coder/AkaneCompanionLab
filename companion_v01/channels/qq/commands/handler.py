@@ -10,7 +10,11 @@ from typing import Any
 
 from fastapi.responses import JSONResponse
 
+from companion_v01.channels.qq.commands.directed import build_directed_help
 from companion_v01.channels.qq.commands.card_results import QQCommandCards
+from companion_v01.channels.qq.commands.subagents import QQSubagentCommands
+from companion_v01.channels.qq.commands.model_presets import handle_model_preset_command
+from companion_v01.channels.qq.commands.models import model_route_reply_details
 from companion_v01.channels.qq.commands.parser import (
     QQCommandResolution,
     build_qq_help,
@@ -26,19 +30,16 @@ from companion_v01.channels.qq.identity import _qq_sender_role
 from companion_v01.channels.qq.resources import (
     build_qq_resource_manifest_builder as _build_qq_resource_manifest_builder,
 )
-from companion_v01.desktop_pet_character_resources import load_character_care_shop_items
-from companion_v01.local_capability_config import (
-    approval_mode_for_capability,
-    load_capability_config,
-    save_capability_approval_modes,
-)
-from companion_v01.model_service_config import (
-    effective_settings_from_config,
+from companion_v01.characters.pack_config import load_character_care_shop_items
+from companion_v01.capabilities.configuration.approval_policy import approval_mode_for_capability
+from companion_v01.capabilities.configuration.storage import load_capability_config
+from companion_v01.capabilities.configuration.approval import save_capability_approval_modes
+from companion_v01.configuration.models.mapping import (
     effective_settings_from_runtime_settings,
-    probe_model_ids,
-    redact_provider_error,
 )
-from companion_v01.workspace_management import clear_workspace_files
+from companion_v01.configuration.models.probes import probe_model_ids
+from companion_v01.configuration.models.views import redact_provider_error
+from companion_v01.materials.management import clear_workspace_files
 
 
 def _is_qq_stop_command(value: Any) -> bool:
@@ -71,6 +72,7 @@ class QQCommandHandler:
         self, *, engine, config_module, qq_gateway, runtime_metrics, log_event,
         dialogue_registry, plugin_command_broker_provider, plugin_conversation_ref_issuer,
         thinking_mode_setter, schedule_followup, send_reply, send_replies, resume_after_decision,
+        model_service_configuration=None,
     ):
         self.engine = engine
         self.config_module = config_module
@@ -85,9 +87,12 @@ class QQCommandHandler:
         self.send_reply = send_reply
         self.send_replies = send_replies
         self.resume_after_decision = resume_after_decision
+        self.model_service_configuration = model_service_configuration
 
         self.cards = QQCommandCards(engine=engine, config_module=config_module,
                                     qq_gateway=qq_gateway, send_reply=send_reply)
+        self.subagents = QQSubagentCommands(engine=engine, preferences=qq_gateway._preferences,
+            master_qq=qq_gateway.master_qq, log_event=self.log_event)
 
     def _local_command_response(self,
         context: Any, *, started_at: float, reason: str, command_status: str,
@@ -118,7 +123,7 @@ class QQCommandHandler:
             master_configured=bool(master_id), care_enabled=bool(getattr(care, "enabled", False)),
             plugin_commands=tuple(getattr(broker, "registered_commands", ()) or ()),
             character_pack_id=str(getattr(context, "character_pack_id", "") or ""),
-            directed_commands=self.dialogue_registry.help_commands(broker),
+            directed_commands=build_directed_help(self.dialogue_registry, broker),
         )
 
     async def handle_early(self, *, context, command_context, request, started_at,
@@ -417,6 +422,67 @@ class QQCommandHandler:
                 response_fields={'character_pack_id': str(mface_config_result.get('character_pack_id') or ''), 'emotion': str(mface_config_result.get('emotion') or ''), 'mface': mface_config_result.get('mface')},
             )
 
+    async def _handle_subagents(self, *, context, started_at, command=None, event=None,
+                               pre_resolved_quote=None, quiet=False):
+        """Direct child-agent talk: local admission, never a main-model turn."""
+
+        payload = command if isinstance(command, dict) else None
+        if payload is None:
+            return None
+        has_input = payload.get("action") in {"create", "talk"} and bool(payload.get("text"))
+        if has_input:
+            from companion_v01.channels.qq.inbound.references import prepare_message_references
+            context, reference_note = await prepare_message_references(context=context, event=event or {},
+                gateway=self.qq_gateway, pre_resolved_quote=pre_resolved_quote,
+                extra_context_note="", log_event=self.log_event)
+            turn_input = context.to_turn_payload()
+            content = turn_input["memory_message"] if quiet else payload["text"]
+            record = {"content": "\n\n".join(part for part in (content, reference_note) if part),
+                "timestamp": int((event or {}).get("time") or time.time()),
+                "source_message_id": context.source_message_id,
+                "actor_stable_id": turn_input.get("actor_stable_id", ""),
+                "actor_display_name": turn_input.get("actor_display_name", ""),
+                "channel": "qq_group" if context.is_group else "qq_private",
+                "message_addressing": turn_input.get("message_addressing", {}),
+                "forward_references": turn_input.get("forward_references", [])}
+            payload = {**payload, "input_record": record}
+        if has_input and context.attachments:
+            from companion_v01.channels.qq.inbound.attachment_context import _with_qq_sender_context
+            items = await asyncio.to_thread(self.engine.ingest_qq_attachments,
+                profile_user_id=context.profile_user_id, session_id=context.session_id,
+                attachments=_with_qq_sender_context(list(context.attachments), context),
+                character_pack_id=context.character_pack_id,
+                timestamp=int((event or {}).get("time") or time.time()), observe_images=False)
+            payload = {**payload, "artifacts": [{"handle": str(item["attachment_handle"]), "source": "qq"}
+                for item in items if item.get("attachment_handle")]}
+            payload["input_record"]["memory_metadata"] = {
+                "current_attachment_ids": [str(item["attachment_id"]) for item in items if item.get("attachment_id")]}
+        result = await asyncio.to_thread(
+            self.subagents.handle,
+            context=context,
+            payload=payload,
+            conversation_ref_issuer=self.plugin_conversation_ref_issuer,
+        )
+        if quiet and result.get("ok"):
+            return self._local_command_response(context, started_at=started_at, reason="qq_subagent_dialogue",
+                command_status=str(result["status"]), command_ok=True,
+                send_result={"ok": True, "status": "not_sent", "reason": "async_subagent_reply"},
+                subagent_agent_id=result.get("agent_id", ""), subagent_job_id=result.get("job_id", ""))
+        return await self._reply_to_result(
+            context, result, reason="qq_subagent_command", started_at=started_at,
+            log_fields={"subagent_action": str(payload.get("action") or "")},
+            response_fields={"subagent_agent_id": str(result.get("agent_id") or "")},
+        )
+
+    async def handle_selected_subagent(self, *, context, event, started_at, pre_resolved_quote):
+        """Route one ordinary addressed message using this actor's saved choice."""
+        agent_id = self.subagents.selected_agent(context)
+        if not agent_id:
+            return None
+        return await self._handle_subagents(context=context, event=event, started_at=started_at,
+            pre_resolved_quote=pre_resolved_quote, quiet=True,
+            command={"action": "talk", "target": agent_id, "text": context.clean_message})
+
     async def _handle_workspace(self, *, context, event, started_at, command=None):
         workspace_command = command if command is not None else _parse_qq_workspace_command(self.qq_gateway, context.clean_message)
         if isinstance(workspace_command, dict):
@@ -429,6 +495,12 @@ class QQCommandHandler:
                     profile_user_id=context.profile_user_id,
                     session_id=context.session_id,
                 )
+            elif action == "clear" and context.is_group and not (
+                self.qq_gateway.master_qq and str(context.user_id) == self.qq_gateway.master_qq
+            ):
+                command_ok = False
+                command_status = "forbidden"
+                reply = "只有主人可以清理或删除本群工作台材料；查看仍对所有人开放。"
             elif action == "clear":
                 clear_result = clear_workspace_files(
                     self.engine,
@@ -489,11 +561,12 @@ class QQCommandHandler:
                 }
             )
 
-    async def _handle_character(self, *, context, command_context, started_at, command=None):
+    async def _handle_character(self, *, context, command_context, event, started_at, command=None):
         character_command_result = self.qq_gateway.handle_character_command(
             command_context,
             command=command,
             character_resource_service=getattr(self.engine, "desktop_pet_character_resources", None),
+            sender_role=_qq_sender_role(event),
         )
         if isinstance(character_command_result, dict):
             return await self._reply_to_result(
@@ -502,11 +575,12 @@ class QQCommandHandler:
                 response_fields={'character_pack_id': str(character_command_result.get('character_pack_id') or ''), 'state_persisted': character_command_result.get('state_persisted')},
             )
 
-    async def _handle_outfit(self, *, context, command_context, started_at, outcome, command=None):
+    async def _handle_outfit(self, *, context, command_context, event, started_at, outcome, command=None):
         outfit_command_result = self.qq_gateway.handle_outfit_command(
             command_context,
             command=command,
             resource_manifest_builder=_build_qq_resource_manifest_builder(self.engine, context),
+            sender_role=_qq_sender_role(event),
         )
         if isinstance(outfit_command_result, dict):
             if outfit_command_result.get("_llm_passthrough"):
@@ -574,8 +648,9 @@ class QQCommandHandler:
             command_status="unexpected_result", command_ok=False, send_result=send_result,
         )
 
-    async def _handle_reply_mode(self, *, context, started_at, command=None):
-        reply_mode_command_result = self.qq_gateway.handle_reply_mode_command(context, command=command)
+    async def _handle_reply_mode(self, *, context, event, started_at, command=None):
+        reply_mode_command_result = self.qq_gateway.handle_reply_mode_command(
+            context, command=command, sender_role=_qq_sender_role(event))
         if isinstance(reply_mode_command_result, dict):
             return await self._reply_to_result(
                 context, reply_mode_command_result, reason='qq_reply_mode_command', started_at=started_at,
@@ -620,30 +695,28 @@ class QQCommandHandler:
         if isinstance(chat_model_command, dict):
             available_models: list[str] | None = None
             list_error = ""
+            list_api_key = ""
             if str(chat_model_command.get("action") or "") in {"list", "switch"}:
                 try:
-                    runtime_settings = getattr(self.engine, "settings", None)
-                    settings = (
-                        effective_settings_from_runtime_settings(runtime_settings)
-                        if runtime_settings is not None
-                        else effective_settings_from_config(self.config_module)
-                    )
+                    settings = effective_settings_from_runtime_settings(self.engine.llm._settings_view())
+                    list_api_key = settings.api_key
                     available_models = await asyncio.to_thread(probe_model_ids, settings)
                 except Exception as exc:
-                    list_error = redact_provider_error(exc)
+                    list_error = redact_provider_error(exc, api_key=list_api_key)
                     available_models = []
             chat_model_command_result = self.qq_gateway.handle_chat_model_command(
                 command_context,
                 command=chat_model_command,
-                default_model=str(
-                    getattr(getattr(self.engine, "settings", None), "chat_model_name", "")
-                    or getattr(self.config_module, "CHAT_MODEL_NAME", "")
-                    or ""
-                ),
+                default_model=self.engine.llm.resolve_turn_execution_target(has_real_images=False).model,
                 available_models=available_models,
                 list_error=list_error,
             )
             if isinstance(chat_model_command_result, dict):
+                if chat_model_command_result.get("ok") and chat_model_command_result.get("status") in {"current", "switched", "default"}:
+                    override = str(chat_model_command_result.get("chat_model_override") or "")
+                    target = self.engine.llm.resolve_turn_execution_target(has_real_images=False, chat_model_override=override)
+                    vision = self.engine.llm.vision_target_status(chat_model_override=override)
+                    chat_model_command_result["reply"] += model_route_reply_details(protocol=target.protocol, vision_status=vision)
                 if chat_model_command_result.get("ok") and chat_model_command_result.get("status") in {"switched", "default"}:
                     manager = getattr(self.engine, "memcore_manager", None)
                     update_model = getattr(manager, "set_compaction_chat_model_override", None)
@@ -659,6 +732,19 @@ class QQCommandHandler:
                     log_fields={'chat_model': str(chat_model_command_result.get('chat_model') or ''), 'has_model_override': bool(chat_model_command_result.get('chat_model_override'))},
                     response_fields={'chat_model': str(chat_model_command_result.get('chat_model') or ''), 'has_model_override': bool(chat_model_command_result.get('chat_model_override'))},
                 )
+
+    async def _handle_model_preset(self, *, context, command, started_at):
+        result = handle_model_preset_command(context=context, command=command,
+            master_qq=str(getattr(self.config_module, "MASTER_QQ", "") or "").strip(),
+            service=self.model_service_configuration, gateway=self.qq_gateway)
+        if result.get("ok") and result["status"] == "switched":
+            manager = getattr(self.engine, "memcore_manager", None)
+            if manager is not None:
+                manager.set_compaction_chat_model_override(profile_user_id=context.profile_user_id,
+                    session_id=context.session_id, character_pack_id=context.character_pack_id, chat_model_override="")
+        return await self._reply_to_result(context, result, reason="qq_model_preset_command", started_at=started_at,
+            metrics_require_command_ok=True, response_requires_command_ok=True,
+            response_fields={"preset_id": result.get("preset_id", ""), "chat_model": result.get("chat_model", "")})
 
     async def _handle_economy(self, *, context, command_context, event, started_at, outcome, command=None):
         _care_module_getter = getattr(self.engine, "get_care_module", None)
@@ -824,7 +910,7 @@ class QQCommandHandler:
 
     async def handle(self, *, context, command_context, event, request, started_at,
                      resolution: QQCommandResolution | None,
-                     action_note="", message_override="") -> QQCommandOutcome:
+                     action_note="", message_override="", pre_resolved_quote=None) -> QQCommandOutcome:
         outcome = QQCommandOutcome(action_note=action_note, message_override=message_override)
         command_input = str(command_context.clean_message or "").strip()
         res = resolution
@@ -863,18 +949,23 @@ class QQCommandHandler:
                     outcome.response = await self._handle_workspace(
                         context=context, event=event, started_at=started_at, command=payload,
                     )
+                case "子代理":
+                    outcome.response = await self._handle_subagents(
+                        context=context, started_at=started_at, command=payload,
+                        event=event, pre_resolved_quote=pre_resolved_quote,
+                    )
                 case "角色":
                     outcome.response = await self._handle_character(
-                        context=context, command_context=command_context, started_at=started_at, command=payload,
+                        context=context, command_context=command_context, event=event, started_at=started_at, command=payload,
                     )
                 case "服装":
                     outcome.response = await self._handle_outfit(
-                        context=context, command_context=command_context, started_at=started_at, outcome=outcome, command=payload,
+                        context=context, command_context=command_context, event=event, started_at=started_at, outcome=outcome, command=payload,
                     )
                     return outcome
                 case "回复":
                     outcome.response = await self._handle_reply_mode(
-                        context=context, started_at=started_at, command=payload,
+                        context=context, event=event, started_at=started_at, command=payload,
                     )
                 case "思考":
                     outcome.response = await self._handle_thinking_mode(
@@ -884,6 +975,8 @@ class QQCommandHandler:
                     outcome.response = await self._handle_chat_model(
                         context=context, command_context=command_context, started_at=started_at, command=payload,
                     )
+                case "预设":
+                    outcome.response = await self._handle_model_preset(context=context, command=payload, started_at=started_at)
                 case "签到" | "养成" | "商店" | "购买" | "背包" | "投喂" | "供奉" | "抽签" | "赛钱" | "赛钱箱" | "额度":
                     outcome.response = await self._handle_economy(
                         context=context, command_context=command_context, event=event, started_at=started_at, outcome=outcome, command=payload,

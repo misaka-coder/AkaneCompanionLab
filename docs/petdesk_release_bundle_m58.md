@@ -1,5 +1,7 @@
 # Petdesk Release Bundle M58
 
+历史实施记录（2026-07-08，M58含M59后继说明）；2026-11-08第108组独立全文核验后原位保全，真实测试及bundle导出/审计直接读取本路径。当时真实export和CheckOnly成绩与未开窗/未启后端分开，早期验证产物清单没有后继audit文件不抹平。导出是明确写文件的兼容制品操作，不是安装、用户交付或跨机器成功；拒绝既有输出不等于复制/写manifest失败后自动回滚。当前归属与边界见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)和[同组入口](archive/README.md#petdesk-操作与发布工具链)；不读取旧产物、不按历史命令重导出。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

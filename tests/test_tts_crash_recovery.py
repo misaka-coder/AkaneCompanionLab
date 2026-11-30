@@ -12,7 +12,7 @@ from pathlib import Path
 from tests.tts_service_benchmark import ROOT, wav_bytes
 from tests.tts_plugin_benchmark import prepare
 from tests.tts_crash_probe import plugins
-from companion_v01.local_capability_config import save_capability_approval_mode
+from companion_v01.capabilities.configuration.approval import save_capability_approval_mode
 
 
 class TTSCrashRecoveryTests(unittest.TestCase):
@@ -52,7 +52,7 @@ class TTSCrashRecoveryTests(unittest.TestCase):
                 asyncio.run(install_alternate())
                 save_capability_approval_mode(base_dir=root, profile_user_id="benchmark",
                     capability_id="example.tts-tone.service.tts.v1.synthesize", mode="trusted_auto_allow")
-                from companion_v01.extension_management import PluginSelectionStore
+                from companion_v01.plugins.management.selections import PluginSelectionStore
                 selection = PluginSelectionStore(root / "selections.json", defaults=(), instance_id="image-test")
                 def bind(plugin):
                     selection.save_service_binding(service_id="tts", version=1, plugin_id=plugin,

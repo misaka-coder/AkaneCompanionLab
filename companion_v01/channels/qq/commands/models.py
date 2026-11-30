@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 import config
+from companion_v01.channels.qq.commands.permissions import group_preference_denied, may_change_group_preferences
 from companion_v01.channels.qq.constants import QQ_REPLY_MODE_LABELS
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.preferences import QQSessionPreferences
@@ -13,6 +14,18 @@ from companion_v01.channels.qq.validation import (
     _safe_chat_model_id,
     _safe_reply_mode,
 )
+
+
+def model_route_reply_details(*, protocol: str, vision_status: dict[str, Any]) -> str:
+    """Describe the runtime's actual routes without exposing connection details."""
+    lines = [f"  聊天协议：{protocol or '未知'}"]
+    if vision_status["enabled"]:
+        source = "随本会话模型" if vision_status["source"] == "session_chat" else "独立视觉配置"
+        lines.append(f"  识图：{vision_status['model']}（{source}；{vision_status['protocol'] or '未知协议'}）")
+    else:
+        status = "已关闭" if vision_status["reason"] == "vision_disabled" else "未配置可用模型"
+        lines.append(f"  识图：{status}")
+    return "\n" + "\n".join(lines)
 
 
 class QQModelCommands:
@@ -108,7 +121,7 @@ class QQModelCommands:
         if action == "default":
             state_persisted = self.gateway.clear_session_chat_model_override(context.session_id)
             active_model = _safe_chat_model_id(default_model)
-            reply = f"已恢复 QQ 默认聊天模型：{active_model or '未配置'}。"
+            reply = f"已恢复 QQ 默认聊天模型：{active_model or '未配置'}。\n识图恢复按默认视觉配置选择。"
             return {
                 "handled": True,
                 "ok": True,
@@ -164,7 +177,7 @@ class QQModelCommands:
                     "chat_model_override": active_override,
                 }
             state_persisted = self.gateway.set_session_chat_model_override(context.session_id, model_id)
-            reply = f"已把当前 QQ 会话聊天模型切换为：{model_id}。"
+            reply = f"已把当前 QQ 会话聊天与视觉模型切换为：{model_id}。"
             return {
                 "handled": True,
                 "ok": True,
@@ -288,6 +301,7 @@ class QQModelCommands:
         context: QQMessageContext,
         *,
         command: dict[str, Any] | None = None,
+        sender_role: str = "",
     ) -> dict[str, Any] | None:
         if command is None:
             command = self.gateway.parse_reply_mode_command(context.clean_message)
@@ -295,6 +309,10 @@ class QQModelCommands:
             return None
 
         action = str(command.get("action") or "")
+        if action in {"switch", "default"} and not may_change_group_preferences(
+            context, master_qq=self.gateway.master_qq, sender_role=sender_role
+        ):
+            return group_preference_denied()
         if action == "current":
             active_mode = self.gateway.resolve_reply_mode(context.session_id)
             return {

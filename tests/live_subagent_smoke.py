@@ -10,18 +10,25 @@ import time
 
 import config
 from companion_v01.background_tasks import BackgroundTaskRunner
-from companion_v01.bot_runtime_components.completion import _host_job_completion_request
-from companion_v01.execution_local import TrustedLocalExecutor
-from companion_v01.host_jobs import HostJobOwner, HostJobStore
-from companion_v01.host_subagent_jobs import HostSubagentJobRuntime
-from companion_v01.host_tool_jobs import HostToolJobRuntime
-from companion_v01.llm_runtime import LLMRuntime
-from companion_v01.project_workspace import ProjectWorkspaceService
-from companion_v01.runtime_settings import BotSettingsView
+from companion_v01.conversation.job_completions import host_job_completion_request as _host_job_completion_request
+from companion_v01.execution.local.executor import TrustedLocalExecutor
+from companion_v01.jobs.contracts import HostJobOwner
+from companion_v01.jobs.store.service import HostJobStore
+from companion_v01.agent.subagents.jobs import HostSubagentJobRuntime
+from companion_v01.jobs.tools.runtime import HostToolJobRuntime
+from companion_v01.model_runtime.runtime import LLMRuntime
+from companion_v01.project_workspaces.service import ProjectWorkspaceService
+from companion_v01.configuration.runtime import BotSettingsView
 from companion_v01.store import MemoryStore
-from companion_v01.subagent_engine import model_route_fingerprint
-from companion_v01.subagent_runtime import InProcessSubagentProvider, SubagentProviderRegistry
-from companion_v01.tool_handlers.project_workspace import ProjectInspectToolHandler, WorkspaceWriteToolHandler
+from companion_v01.agent.subagents.model_route import model_route_fingerprint
+from companion_v01.agent.subagents.providers import (
+    InProcessSubagentProvider,
+    SubagentProviderRegistry,
+)
+from companion_v01.tools.handlers.project_workspace import (
+    ProjectInspectToolHandler,
+    WorkspaceWriteToolHandler,
+)
 from tests.test_subagent_engine import SubagentEngineTests
 
 
@@ -47,7 +54,7 @@ def main() -> int:
         engine.store, engine.execution_provider = store, executor
         engine.tool_handlers = {
             "project_inspect": ProjectInspectToolHandler(service=service, execution_provider=executor),
-            "workspace_write": WorkspaceWriteToolHandler(service=service, execution_provider=executor),
+            "write_file": WorkspaceWriteToolHandler(service=service, execution_provider=executor),
         }
         observed_calls = []
         execute = engine._execute_tool_call_with_hooks
@@ -71,7 +78,7 @@ def main() -> int:
         started_at = time.monotonic()
         started = runtime.submit(owner=owner, task=(
             "Work only inside the supplied sample directory. Read source.py with project_inspect, "
-            "then write audit.md with workspace_write. The report must describe what total does "
+            "then write audit.md with write_file. The report must describe what total does "
             "and its result for an empty list. Read audit.md back to verify the write. "
             "Do not claim tests were executed: you have only file tools. Return a short summary."),
             working_directory=str(project), allowed_tools=tuple(engine.tool_handlers),
@@ -93,7 +100,7 @@ def main() -> int:
         report = project / "audit.md"
         report_text = report.read_text(encoding="utf-8") if report.exists() else ""
         sequence = [(call["type"], call["path"]) for call in observed_calls]
-        expected = [("project_inspect", "source.py"), ("workspace_write", "audit.md"),
+        expected = [("project_inspect", "source.py"), ("write_file", "audit.md"),
                     ("project_inspect", "audit.md")]
         passed = (job.status == "succeeded" and bool(report_text.strip()) and len(delivered) == 1
                   and sequence == expected)

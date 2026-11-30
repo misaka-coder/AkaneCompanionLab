@@ -1,4 +1,4 @@
-import { mediaPosition, mediaKind } from "../media-awareness.js";
+import { mediaPosition, mediaKind, hasReliableMediaTimeline } from "../media-awareness.js";
 import { simpleHash, normalizeTimelineLyricSegments } from "../desktop-music-player.js";
 import { readJsonResponse } from "../desktop-voice-session.js";
 import { createMediaCommandQueue } from "../media-control.js";
@@ -31,12 +31,34 @@ export function createSystemMediaController({
 
   let systemMediaLyrics = emptySystemMediaLyricsSnapshot();
 
+  let systemMediaLyricsRevision = 0;
+
+  let systemMediaLyricsSeq = 0;
+
+  let systemMediaLyricsActiveSeq = 0;
 
   let systemMediaLyricsLastAttemptAt = 0;
 
   const systemMediaLyricsCache = new Map();
 
   const systemMediaLyricsRequests = new Map();
+
+  let systemMediaCover = emptySystemMediaCoverSnapshot();
+
+  let systemMediaCoverRevision = 0;
+
+  let systemMediaCoverSeq = 0;
+
+  let systemMediaCoverActiveSeq = 0;
+
+  const systemMediaCoverCache = new Map();
+
+  const systemMediaCoverRequests = new Map();
+
+  const LYRICS_CACHE_MAX_ENTRIES = 40;
+  const COVER_CACHE_MAX_ENTRIES = 12;
+  const LYRICS_NEGATIVE_CACHE_TTL_MS = 300_000;
+  const LYRICS_LOW_CONFIDENCE_CACHE_TTL_MS = 60_000;
 
   function scheduleSystemMediaPoll({ immediate = false } = {}) {
     lifecycle.clearTimeout(systemMediaPollTimer);
@@ -69,6 +91,9 @@ export function createSystemMediaController({
       systemMedia.playbackStatus !== previous.playbackStatus ||
       systemMedia.status !== previous.status ||
       systemMedia.isPlaying !== previous.isPlaying;
+    const coverChanged =
+      systemMedia.hasCover !== previous.hasCover ||
+      (Boolean(systemMedia.coverKey) && systemMedia.coverKey !== previous.coverKey);
     const progressChanged = Math.abs(safePositiveSeconds(systemMedia.positionSeconds) - safePositiveSeconds(previous.positionSeconds)) >= 1.2;
     const positionJumped = mediaPosition(previous) !== null && systemMedia.positionSeconds !== null
       && Math.abs(systemMedia.positionSeconds - mediaPosition(previous)) > 3;
@@ -81,18 +106,45 @@ export function createSystemMediaController({
     }
     if (trackChanged) {
       applySystemMediaLyricsForTrack(systemMedia);
+      applySystemMediaCoverForTrack(systemMedia);
       if (previous.title && previous.trackKey && mediaKind(previous) === "music") {
         panelPort.recordRecentTrack(previous.title, previous.artist);
       }
     }
-    if (isFreshSystemMedia(systemMedia) && mediaKind(systemMedia) === "music") {
+    const isMusicTrack = mediaKind(systemMedia) === "music";
+    if (isFreshSystemMedia(systemMedia) && isMusicTrack) {
       void ensureSystemMediaLyrics(systemMedia);
+    } else if (isControllableSystemMedia(systemMedia) && isMusicTrack) {
+      // Transient "stopped" state on the same controllable music track (for example
+      // at a single-track repeat boundary in QQ Music): preserve ready lyrics or
+      // restore them from memory cache instead of clobbering status to "not-found".
+      const trackKey = String(systemMedia.trackKey || "").trim();
+      const cached = trackKey ? readLyricsCache(trackKey) : null;
+      if (cached && cached.status === "ready") {
+        syncSystemMediaLyricsFromCache(trackKey, cached, { scheduleSnapshot: true });
+      }
     } else if (trackChanged || statusChanged) {
       systemMediaLyrics = emptySystemMediaLyricsSnapshot({
         trackKey: systemMedia.trackKey || "",
-        status: systemMedia.status === "unavailable" ? "unavailable" : "not-found",
+        status: "unavailable",
         reason: systemMedia.reason || "system_media_unavailable"
       });
+      systemMediaLyricsRevision += 1;
+    }
+    if (isFreshSystemMedia(systemMedia) && systemMedia.hasCover) {
+      if (trackChanged || coverChanged || systemMediaCover.status === "idle") {
+        void ensureSystemMediaCover(systemMedia);
+      }
+    } else if (!systemMedia.ok || !systemMedia.hasCover) {
+      if (systemMediaCover.ok || systemMediaCover.dataUrl || systemMediaCover.status !== "empty") {
+        systemMediaCover = emptySystemMediaCoverSnapshot({
+          trackKey: systemMedia.trackKey || "",
+          status: "empty",
+          reason: systemMedia.ok ? "no_thumbnail" : "no_active_track"
+        });
+        systemMediaCoverRevision += 1;
+        settingsPort.scheduleMusicSnapshot(120);
+      }
     }
     if (trackChanged || statusChanged) {
       if (isMusicEmotionSourceActive()) {
@@ -103,6 +155,12 @@ export function createSystemMediaController({
     }
     if (trackChanged || statusChanged) {
       settingsPort.scheduleMusicSnapshot(120);
+    } else if (systemMedia.ok && (progressChanged || positionJumped)) {
+      if (typeof settingsPort.scheduleMusicProgress === "function") {
+        settingsPort.scheduleMusicProgress(160);
+      } else {
+        settingsPort.scheduleMusicSnapshot(160);
+      }
     }
     if (
       trackChanged ||
@@ -127,8 +185,30 @@ export function createSystemMediaController({
       sourceApp: "",
       playbackStatus: "unknown",
       isPlaying: false,
-      positionSeconds: 0,
-      durationSeconds: 0
+      mediaType: "unknown",
+      playbackRate: 1,
+      timelineUpdatedAt: 0,
+      positionSeconds: null,
+      durationSeconds: 0,
+      hasTimeline: false,
+      hasCover: false,
+      coverKey: ""
+    };
+  }
+
+  function emptySystemMediaCoverSnapshot(overrides = {}) {
+    return {
+      ok: false,
+      status: "empty",
+      reason: "",
+      trackKey: "",
+      coverKey: "",
+      mimeType: "",
+      dataUrl: "",
+      bytes: 0,
+      cached: false,
+      updatedAt: 0,
+      ...overrides
     };
   }
 
@@ -143,8 +223,17 @@ export function createSystemMediaController({
       cleanSystemMediaText(value.trackKey || value.track_key, 220) ||
       simpleHash(`${sourceApp}|${title}|${artist}|${album}`);
     const capturedAt = Number(value.capturedAt || value.captured_at || Date.now());
+    const ok = Boolean(value.ok) && Boolean(title || artist) && !isOwnSystemMediaSource(sourceApp);
+    const timelineUpdatedAt = Number(value.timelineUpdatedAt ?? value.timeline_updated_at ?? 0) || 0;
+    const positionSeconds = value.positionSeconds == null && value.position_seconds == null
+      ? null
+      : safePositiveSeconds(value.positionSeconds ?? value.position_seconds);
+    const durationSeconds = safePositiveSeconds(value.durationSeconds ?? value.duration_seconds);
+    const hasTimeline = ok && hasReliableMediaTimeline({ positionSeconds, durationSeconds, timelineUpdatedAt });
+    const hasCover = Boolean(ok && (value.hasCover ?? value.has_cover ?? false));
+    const coverKey = hasCover ? cleanSystemMediaText(value.coverKey ?? value.cover_key, 120) : "";
     return {
-      ok: Boolean(value.ok) && Boolean(title || artist) && !isOwnSystemMediaSource(sourceApp),
+      ok,
       status: String(value.status || "").trim().toLowerCase() || (value.ok ? "ready" : "unavailable"),
       reason: cleanSystemMediaText(value.reason, 180),
       capturedAt: Number.isFinite(capturedAt) ? capturedAt : Date.now(),
@@ -158,9 +247,12 @@ export function createSystemMediaController({
       isPlaying: Boolean(value.isPlaying || value.is_playing || playbackStatus === "playing"),
       mediaType: mediaKind(value),
       playbackRate: Number.isFinite(Number(value.playbackRate)) && value.playbackRate != null ? Number(value.playbackRate) : 1,
-      timelineUpdatedAt: Number(value.timelineUpdatedAt || 0),
-      positionSeconds: value.positionSeconds == null && value.position_seconds == null ? null : safePositiveSeconds(value.positionSeconds ?? value.position_seconds),
-      durationSeconds: safePositiveSeconds(value.durationSeconds ?? value.duration_seconds)
+      timelineUpdatedAt,
+      positionSeconds,
+      durationSeconds,
+      hasTimeline,
+      hasCover,
+      coverKey
     };
   }
 
@@ -197,6 +289,7 @@ export function createSystemMediaController({
   }
 
   function summarizeSystemMedia(snapshot = systemMedia) {
+    const coverKey = snapshot?.coverKey || (snapshot?.trackKey && systemMediaCover.trackKey === snapshot.trackKey ? systemMediaCover.coverKey : "");
     return {
       ok: Boolean(snapshot?.ok),
       status: snapshot?.status || "unavailable",
@@ -213,9 +306,195 @@ export function createSystemMediaController({
       mediaType: mediaKind(snapshot),
       positionSeconds: mediaPosition(snapshot),
       durationSeconds: safePositiveSeconds(snapshot?.durationSeconds),
+      timelineUpdatedAt: Number(snapshot?.timelineUpdatedAt || 0),
+      playbackRate: Number.isFinite(Number(snapshot?.playbackRate)) ? Number(snapshot.playbackRate) : 1,
+      hasTimeline: Boolean(snapshot?.hasTimeline ?? hasReliableMediaTimeline(snapshot)),
+      hasCover: Boolean(snapshot?.hasCover),
+      coverKey: coverKey || "",
       fresh: isFreshSystemMedia(snapshot),
       controllable: isControllableSystemMedia(snapshot)
     };
+  }
+
+  function readCoverCache(trackKey) {
+    if (!trackKey || !systemMediaCoverCache.has(trackKey)) return null;
+    const entry = systemMediaCoverCache.get(trackKey);
+    systemMediaCoverCache.delete(trackKey);
+    systemMediaCoverCache.set(trackKey, entry);
+    return entry;
+  }
+
+  function writeCoverCache(trackKey, entry) {
+    if (!trackKey || !entry?.ok || !entry?.dataUrl) return;
+    systemMediaCoverCache.delete(trackKey);
+    systemMediaCoverCache.set(trackKey, entry);
+    while (systemMediaCoverCache.size > COVER_CACHE_MAX_ENTRIES) {
+      const oldest = systemMediaCoverCache.keys().next().value;
+      if (oldest === undefined) break;
+      systemMediaCoverCache.delete(oldest);
+    }
+  }
+
+  function applySystemMediaCoverForTrack(snapshot = systemMedia) {
+    const trackKey = String(snapshot?.trackKey || "").trim();
+    systemMediaCoverActiveSeq = ++systemMediaCoverSeq;
+    if (!snapshot?.ok || !trackKey || !snapshot?.hasCover) {
+      systemMediaCover = emptySystemMediaCoverSnapshot({
+        trackKey,
+        status: "empty",
+        reason: snapshot?.ok ? "no_thumbnail" : "no_active_track"
+      });
+      systemMediaCoverRevision += 1;
+      return;
+    }
+    const cached = readCoverCache(trackKey);
+    if (cached && (!snapshot.coverKey || !cached.coverKey || cached.coverKey === snapshot.coverKey)) {
+      systemMediaCover = { ...cached, cached: true };
+      systemMediaCoverRevision += 1;
+      return;
+    }
+    systemMediaCover = emptySystemMediaCoverSnapshot({ trackKey, status: "idle", reason: "" });
+    systemMediaCoverRevision += 1;
+  }
+
+  async function ensureSystemMediaCover(snapshot = systemMedia, { force = false } = {}) {
+    if (!platformPort.isTauriRuntime) return systemMediaCover;
+    if (!snapshot?.ok || !snapshot?.hasCover) return systemMediaCover;
+    const trackKey = String(snapshot.trackKey || "").trim();
+    if (!trackKey) return systemMediaCover;
+    if (!force) {
+      const cached = readCoverCache(trackKey);
+      if (cached && (!snapshot.coverKey || !cached.coverKey || cached.coverKey === snapshot.coverKey)) {
+        if (String(systemMedia.trackKey || "").trim() === trackKey && (!systemMediaCover.ok || systemMediaCover.trackKey !== trackKey || systemMediaCover.coverKey !== cached.coverKey)) {
+          systemMediaCover = { ...cached, cached: true };
+          systemMediaCoverRevision += 1;
+          settingsPort.scheduleMusicSnapshot(100);
+        }
+        return systemMediaCover;
+      }
+      const pending = systemMediaCoverRequests.get(trackKey);
+      if (pending) return pending;
+    }
+
+    const requestScope = runtimeScope.capture();
+    const requestSeq = ++systemMediaCoverSeq;
+    if (String(systemMedia.trackKey || "").trim() === trackKey) {
+      systemMediaCoverActiveSeq = requestSeq;
+      systemMediaCover = emptySystemMediaCoverSnapshot({ trackKey, status: "loading", reason: "" });
+    }
+
+    const request = (async () => {
+      try {
+        const raw = await platformPort.tauriCall("get_system_media_cover", { expectedTrackKey: trackKey }, { quiet: true });
+        if (!runtimeScope.isCurrent(requestScope)) return null;
+        const returnedTrackKey = cleanSystemMediaText(raw?.trackKey || raw?.track_key, 220);
+        if (returnedTrackKey && returnedTrackKey !== trackKey) return null;
+        const status = String(raw?.status || (raw?.ok ? "ready" : "empty")).trim().toLowerCase() || "empty";
+        const dataUrl = String(raw?.dataUrl || raw?.data_url || "").trim();
+        const ok = Boolean(raw?.ok && status === "ready" && dataUrl.startsWith("data:image/"));
+        const normalized = emptySystemMediaCoverSnapshot({
+          ok,
+          status: ok ? "ready" : status,
+          reason: cleanSystemMediaText(raw?.reason, 120),
+          trackKey,
+          coverKey: ok ? cleanSystemMediaText(raw?.coverKey || raw?.cover_key, 120) : "",
+          mimeType: ok ? cleanSystemMediaText(raw?.mimeType || raw?.mime_type, 64) : "",
+          dataUrl: ok ? dataUrl : "",
+          bytes: ok ? Number(raw?.bytes || 0) || 0 : 0,
+          cached: Boolean(raw?.cached),
+          updatedAt: Date.now()
+        });
+        if (ok) writeCoverCache(trackKey, normalized);
+        if (String(systemMedia.trackKey || "").trim() === trackKey && requestSeq === systemMediaCoverActiveSeq) {
+          systemMediaCover = normalized;
+          if (ok && normalized.coverKey && !systemMedia.coverKey) {
+            systemMedia = { ...systemMedia, coverKey: normalized.coverKey };
+          }
+          systemMediaCoverRevision += 1;
+          settingsPort.scheduleMusicSnapshot(100);
+        }
+        return normalized;
+      } catch {
+        if (!runtimeScope.isCurrent(requestScope)) return null;
+        const failed = emptySystemMediaCoverSnapshot({ trackKey, status: "unavailable", reason: "cover_read_failed", updatedAt: Date.now() });
+        if (String(systemMedia.trackKey || "").trim() === trackKey && requestSeq === systemMediaCoverActiveSeq) {
+          systemMediaCover = failed;
+          systemMediaCoverRevision += 1;
+          settingsPort.scheduleMusicSnapshot(120);
+        }
+        return failed;
+      } finally {
+        if (systemMediaCoverRequests.get(trackKey) === request) {
+          systemMediaCoverRequests.delete(trackKey);
+        }
+      }
+    })();
+    systemMediaCoverRequests.set(trackKey, request);
+    return request;
+  }
+
+  function summarizeSystemMediaCover() {
+    const currentTrackKey = String(systemMedia.trackKey || "").trim();
+    if (!systemMedia.ok || !currentTrackKey || systemMediaCover.trackKey !== currentTrackKey) {
+      return {
+        ok: false,
+        status: systemMedia.ok && systemMedia.hasCover ? "idle" : "empty",
+        reason: systemMedia.ok ? (systemMedia.hasCover ? "" : "no_thumbnail") : "no_active_track",
+        trackKey: currentTrackKey,
+        coverKey: "",
+        mimeType: "",
+        dataUrl: "",
+        bytes: 0,
+        cached: false,
+        revision: systemMediaCoverRevision
+      };
+    }
+    return {
+      ok: Boolean(systemMediaCover.ok),
+      status: systemMediaCover.status || "empty",
+      reason: systemMediaCover.reason || "",
+      trackKey: systemMediaCover.trackKey || currentTrackKey,
+      coverKey: systemMediaCover.coverKey || "",
+      mimeType: systemMediaCover.mimeType || "",
+      dataUrl: systemMediaCover.ok ? systemMediaCover.dataUrl || "" : "",
+      bytes: Number(systemMediaCover.bytes || 0) || 0,
+      cached: Boolean(systemMediaCover.cached),
+      revision: systemMediaCoverRevision
+    };
+  }
+
+  function readLyricsCache(trackKey) {
+    if (!trackKey || !systemMediaLyricsCache.has(trackKey)) return null;
+    const entry = systemMediaLyricsCache.get(trackKey);
+    if (!entry) {
+      systemMediaLyricsCache.delete(trackKey);
+      return null;
+    }
+    const status = String(entry.status || "").trim().toLowerCase();
+    if (status !== "ready") {
+      const ttl = status === "low-confidence"
+        ? LYRICS_LOW_CONFIDENCE_CACHE_TTL_MS
+        : LYRICS_NEGATIVE_CACHE_TTL_MS;
+      const age = Date.now() - Number(entry.updatedAt || 0);
+      if (!entry.updatedAt || age < 0 || age >= ttl) {
+        systemMediaLyricsCache.delete(trackKey);
+        return null;
+      }
+    }
+    systemMediaLyricsCache.delete(trackKey);
+    systemMediaLyricsCache.set(trackKey, entry);
+    return entry;
+  }
+
+  function writeLyricsCache(trackKey, entry) {
+    if (!trackKey || !entry) return;
+    systemMediaLyricsCache.delete(trackKey);
+    systemMediaLyricsCache.set(trackKey, entry);
+    while (systemMediaLyricsCache.size > LYRICS_CACHE_MAX_ENTRIES) {
+      const oldest = systemMediaLyricsCache.keys().next().value;
+      if (oldest === undefined) break;
+      systemMediaLyricsCache.delete(oldest);
+    }
   }
 
   function emptySystemMediaLyricsSnapshot(overrides = {}) {
@@ -236,14 +515,17 @@ export function createSystemMediaController({
 
   function applySystemMediaLyricsForTrack(snapshot = systemMedia) {
     systemMediaLyricsLastAttemptAt = 0;
+    systemMediaLyricsActiveSeq = ++systemMediaLyricsSeq;
     const trackKey = String(snapshot?.trackKey || "").trim();
     if (!trackKey) {
       systemMediaLyrics = emptySystemMediaLyricsSnapshot({ reason: "track_key_missing" });
+      systemMediaLyricsRevision += 1;
       return;
     }
-    const cached = systemMediaLyricsCache.get(trackKey);
+    const cached = readLyricsCache(trackKey);
     if (cached) {
       systemMediaLyrics = { ...cached, cached: true, segments: Array.isArray(cached.segments) ? [...cached.segments] : [] };
+      systemMediaLyricsRevision += 1;
       return;
     }
     systemMediaLyrics = emptySystemMediaLyricsSnapshot({
@@ -251,6 +533,25 @@ export function createSystemMediaController({
       reason: "lyrics_lookup_pending",
       trackKey
     });
+    systemMediaLyricsRevision += 1;
+  }
+
+  function syncSystemMediaLyricsFromCache(trackKey, cached, { scheduleSnapshot = true } = {}) {
+    if (!trackKey || !cached) return false;
+    const currentSegments = Array.isArray(systemMediaLyrics.segments) ? systemMediaLyrics.segments : [];
+    const cachedSegments = Array.isArray(cached.segments) ? cached.segments : [];
+    const needsSync =
+      systemMediaLyrics.trackKey !== trackKey ||
+      systemMediaLyrics.status !== cached.status ||
+      Boolean(systemMediaLyrics.ok) !== Boolean(cached.ok) ||
+      currentSegments.length !== cachedSegments.length ||
+      systemMediaLyrics.source !== cached.source ||
+      systemMediaLyrics.reason !== cached.reason;
+    if (!needsSync) return false;
+    systemMediaLyrics = { ...cached, cached: true, segments: [...cachedSegments] };
+    systemMediaLyricsRevision += 1;
+    if (scheduleSnapshot) settingsPort.scheduleMusicSnapshot(120);
+    return true;
   }
 
   async function ensureSystemMediaLyrics(snapshot = systemMedia, options = {}) {
@@ -258,40 +559,55 @@ export function createSystemMediaController({
     if (!isFreshSystemMedia(snapshot)) return;
     const trackKey = String(snapshot.trackKey || "").trim();
     if (!trackKey || !snapshot.title) return;
-    const cached = systemMediaLyricsCache.get(trackKey);
-    if (cached) {
-      if (systemMediaLyrics.trackKey !== trackKey || systemMediaLyrics.status === "pending") {
-        systemMediaLyrics = { ...cached, cached: true, segments: Array.isArray(cached.segments) ? [...cached.segments] : [] };
-        settingsPort.scheduleMusicSnapshot(120);
-      }
-      return;
-    }
-    const pendingRequest = systemMediaLyricsRequests.get(trackKey);
-    if (pendingRequest) return pendingRequest;
-    const now = Date.now();
     const force = Boolean(options.force);
-    if (!force && systemMediaLyricsLastAttemptAt && now - systemMediaLyricsLastAttemptAt < SYSTEM_MEDIA_LYRICS_RETRY_MS) return;
+    const forceRefresh = Boolean(options.forceRefresh);
+    const cached = !forceRefresh ? readLyricsCache(trackKey) : null;
+    if (cached) {
+      syncSystemMediaLyricsFromCache(trackKey, cached, { scheduleSnapshot: true });
+      return cached;
+    }
+    if (!forceRefresh) {
+      const pendingRequest = systemMediaLyricsRequests.get(trackKey);
+      if (pendingRequest) return pendingRequest;
+    } else {
+      systemMediaLyricsCache.delete(trackKey);
+    }
+    const now = Date.now();
+    if (!force && !forceRefresh && systemMediaLyricsLastAttemptAt && now - systemMediaLyricsLastAttemptAt < SYSTEM_MEDIA_LYRICS_RETRY_MS) return;
     if (resourceState.health !== "online") {
-      systemMediaLyrics = emptySystemMediaLyricsSnapshot({
+      const offline = emptySystemMediaLyricsSnapshot({
         status: "unavailable",
         reason: "backend_offline",
         trackKey
       });
-      settingsPort.scheduleMusicSnapshot(120);
-      return;
+      if (String(systemMedia.trackKey || "").trim() === trackKey) {
+        systemMediaLyrics = offline;
+        systemMediaLyricsRevision += 1;
+        settingsPort.scheduleMusicSnapshot(120);
+      }
+      return offline;
     }
 
     systemMediaLyricsLastAttemptAt = now;
+    const requestSeq = ++systemMediaLyricsSeq;
     const currentTrackKey = String(systemMedia.trackKey || "").trim();
-    if (currentTrackKey === trackKey || systemMediaLyrics.trackKey === trackKey) {
-      systemMediaLyrics = {
-        ...systemMediaLyrics,
-        trackKey,
-        status: systemMediaLyrics.status === "ready" ? systemMediaLyrics.status : "pending",
-        reason: "lyrics_lookup_pending"
-      };
+    const previousReady =
+      currentTrackKey === trackKey && systemMediaLyrics.trackKey === trackKey && systemMediaLyrics.status === "ready"
+        ? systemMediaLyrics
+        : null;
+    if (currentTrackKey === trackKey) {
+      systemMediaLyricsActiveSeq = requestSeq;
+      if (!forceRefresh || !previousReady) {
+        systemMediaLyrics = {
+          ...systemMediaLyrics,
+          trackKey,
+          status: systemMediaLyrics.status === "ready" ? systemMediaLyrics.status : "pending",
+          reason: "lyrics_lookup_pending"
+        };
+        systemMediaLyricsRevision += 1;
+        settingsPort.scheduleMusicSnapshot(120);
+      }
     }
-    settingsPort.scheduleMusicSnapshot(120);
 
     const request = (async () => {
       try {
@@ -317,7 +633,9 @@ export function createSystemMediaController({
               artist: snapshot.artist || "",
               album: snapshot.album || "",
               source: "system_media",
-              positionSeconds: safePositiveSeconds(snapshot.positionSeconds)
+              positionSeconds: safePositiveSeconds(snapshot.positionSeconds),
+              durationSeconds: safePositiveSeconds(snapshot.durationSeconds),
+              ...(forceRefresh ? { forceRefresh: true } : {})
             }),
             connectTimeout: 20_000
           }
@@ -325,15 +643,19 @@ export function createSystemMediaController({
         if (!runtimeScope.isCurrent(requestScope)) return null;
         const payload = await readJsonResponse(response);
         if (!runtimeScope.isCurrent(requestScope)) return null;
+        const returnedTrackKey = cleanSystemMediaText(payload?.trackKey || payload?.track_key, 220);
+        if (returnedTrackKey && returnedTrackKey !== trackKey) return null;
         const normalized = normalizeSystemMediaLyricsSnapshot(payload, trackKey);
-        if (normalized.status !== "pending" && normalized.status !== "unavailable") {
-          systemMediaLyricsCache.set(trackKey, normalized);
+        if (["ready", "not-found", "low-confidence", "disabled"].includes(normalized.status)) {
+          writeLyricsCache(trackKey, normalized);
         }
-        if (normalized.status === "disabled") {
-          systemMediaLyricsCache.set(trackKey, normalized);
-        }
-        if (String(systemMedia.trackKey || "").trim() === trackKey || systemMediaLyrics.trackKey === trackKey) {
+        if (String(systemMedia.trackKey || "").trim() === trackKey && requestSeq === systemMediaLyricsActiveSeq) {
+          if (forceRefresh && normalized.status === "unavailable" && previousReady) {
+            return normalized;
+          }
           systemMediaLyrics = normalized;
+          systemMediaLyricsRevision += 1;
+          settingsPort.scheduleMusicSnapshot(100);
         }
         return normalized;
       } catch {
@@ -343,18 +665,44 @@ export function createSystemMediaController({
           reason: "lyrics_request_failed",
           trackKey
         });
-        if (String(systemMedia.trackKey || "").trim() === trackKey || systemMediaLyrics.trackKey === trackKey) {
+        if (String(systemMedia.trackKey || "").trim() === trackKey && requestSeq === systemMediaLyricsActiveSeq) {
+          if (forceRefresh && previousReady) {
+            return failed;
+          }
           systemMediaLyrics = failed;
+          systemMediaLyricsRevision += 1;
+          settingsPort.scheduleMusicSnapshot(120);
         }
         return failed;
       } finally {
-        systemMediaLyricsRequests.delete(trackKey);
-
-        settingsPort.scheduleMusicSnapshot(120);
+        if (systemMediaLyricsRequests.get(trackKey) === request) {
+          systemMediaLyricsRequests.delete(trackKey);
+        }
       }
     })();
     systemMediaLyricsRequests.set(trackKey, request);
     return request;
+  }
+
+  async function refreshSystemMediaLyrics({ forceRefresh = true } = {}) {
+    if (!isFreshSystemMedia(systemMedia) || mediaKind(systemMedia) !== "music" || !systemMedia.title) {
+      return {
+        ok: false,
+        status: systemMedia.ok ? "not-supported" : "empty",
+        reason: systemMedia.ok ? "lyrics_not_applicable" : "no_active_track",
+        trackKey: systemMedia.trackKey || ""
+      };
+    }
+    const result = await ensureSystemMediaLyrics(systemMedia, { force: true, forceRefresh: Boolean(forceRefresh) });
+    return {
+      ok: Boolean(result?.ok && result?.status === "ready" && Array.isArray(result?.segments) && result.segments.length > 0),
+      status: result?.status || "unavailable",
+      reason: result?.reason || "",
+      source: result?.source || "",
+      lineCount: Number(result?.lineCount || 0) || 0,
+      cached: Boolean(result?.cached),
+      trackKey: result?.trackKey || systemMedia.trackKey || ""
+    };
   }
 
   function isLyricsFocusedTurnMessage(message) {
@@ -388,9 +736,10 @@ export function createSystemMediaController({
     if (!isFreshSystemMedia(systemMedia) || mediaKind(systemMedia) !== "music") return { waited: false, status: "unavailable" };
     const trackKey = String(systemMedia.trackKey || "").trim();
     if (!trackKey || !systemMedia.title) return { waited: false, status: "unavailable" };
-    const cached = systemMediaLyricsCache.get(trackKey);
+    const cached = readLyricsCache(trackKey);
     if (cached) {
       systemMediaLyrics = { ...cached, cached: true, segments: Array.isArray(cached.segments) ? [...cached.segments] : [] };
+      systemMediaLyricsRevision += 1;
       return { waited: false, status: "cached" };
     }
     if (
@@ -456,7 +805,7 @@ export function createSystemMediaController({
     });
   }
 
-  function buildSystemMediaLyricSnapshot(timeSeconds = safePositiveSeconds(systemMedia.positionSeconds)) {
+  function buildSystemMediaLyricSnapshot(timeSeconds = mediaPosition(systemMedia)) {
     const trackKey = String(systemMedia.trackKey || "").trim();
     if (!trackKey || systemMediaLyrics.trackKey !== trackKey) return null;
     const status = String(systemMediaLyrics.status || "unavailable").trim().toLowerCase();
@@ -475,8 +824,22 @@ export function createSystemMediaController({
         nextText: ""
       };
     }
+    if (timeSeconds === null || timeSeconds === undefined || !Number.isFinite(Number(timeSeconds))) {
+      return {
+        source: systemMediaLyrics.source ? `online:${systemMediaLyrics.source}` : "online",
+        status,
+        reason: systemMediaLyrics.reason || "",
+        confidence: systemMediaLyrics.confidence || "",
+        lineCount: lines.length,
+        index: -1,
+        timeSeconds: null,
+        text: "",
+        previousText: "",
+        nextText: ""
+      };
+    }
     let currentIndex = -1;
-    const currentTime = Number.isFinite(timeSeconds) ? Math.max(0, timeSeconds) : 0;
+    const currentTime = Math.max(0, Number(timeSeconds));
     for (let index = 0; index < lines.length; index += 1) {
       const start = safePositiveSeconds(lines[index].timeSeconds);
       const end = safePositiveSeconds(lines[index].endSeconds);
@@ -501,16 +864,34 @@ export function createSystemMediaController({
   }
 
   function summarizeSystemMediaLyrics() {
+    const currentTrackKey = String(systemMedia.trackKey || "").trim();
+    const matchesTrack = Boolean(currentTrackKey && systemMediaLyrics.trackKey === currentTrackKey);
     const lyric = buildSystemMediaLyricSnapshot();
-    if (!lyric) {
+    const readySegments =
+      matchesTrack &&
+      systemMediaLyrics.status === "ready" &&
+      systemMediaLyrics.confidence !== "low" &&
+      Array.isArray(systemMediaLyrics.segments)
+        ? systemMediaLyrics.segments.map((item) => ({
+            timeSeconds: Number(item.timeSeconds || 0),
+            endSeconds: item.endSeconds ?? null,
+            text: String(item.text || "")
+          }))
+        : [];
+    if (!lyric || !matchesTrack) {
       return {
         ok: false,
-        status: systemMediaLyrics.status || "unavailable",
-        reason: systemMediaLyrics.reason || "",
-        source: systemMediaLyrics.source || "",
-        confidence: systemMediaLyrics.confidence || "",
-        lineCount: Number(systemMediaLyrics.lineCount || 0),
-        cached: Boolean(systemMediaLyrics.cached),
+        status: matchesTrack ? (systemMediaLyrics.status || "unavailable") : "idle",
+        reason: matchesTrack ? (systemMediaLyrics.reason || "") : "",
+        source: matchesTrack ? (systemMediaLyrics.source || "") : "",
+        confidence: matchesTrack ? (systemMediaLyrics.confidence || "") : "",
+        trackKey: currentTrackKey,
+        lineCount: matchesTrack ? Number(systemMediaLyrics.lineCount || 0) : 0,
+        cached: matchesTrack ? Boolean(systemMediaLyrics.cached) : false,
+        revision: systemMediaLyricsRevision,
+        updatedAt: matchesTrack ? Number(systemMediaLyrics.updatedAt || 0) : 0,
+        hasLyrics: false,
+        segments: [],
         index: -1,
         current: "",
         previous: "",
@@ -518,13 +899,18 @@ export function createSystemMediaController({
       };
     }
     return {
-      ok: Boolean(lyric.text),
+      ok: readySegments.length > 0,
       status: lyric.status || "unavailable",
       reason: lyric.reason || "",
       source: lyric.source || "",
       confidence: lyric.confidence || "",
-      lineCount: Number(lyric.lineCount || 0),
+      trackKey: currentTrackKey,
+      lineCount: readySegments.length || Number(lyric.lineCount || 0),
       cached: Boolean(systemMediaLyrics.cached),
+      revision: systemMediaLyricsRevision,
+      updatedAt: Number(systemMediaLyrics.updatedAt || 0),
+      hasLyrics: readySegments.length > 0,
+      segments: readySegments,
       index: lyric.index ?? -1,
       current: lyric.text || "",
       previous: lyric.previousText || "",
@@ -638,16 +1024,28 @@ export function createSystemMediaController({
     }, { quiet: true });
     if (result?.ok) {
       const message = systemMediaControlMessage(normalized, result);
+      const nextPlaybackStatus = String(result.playbackStatus || result.playback_status || "").trim().toLowerCase();
+      if (nextPlaybackStatus && systemMedia?.ok) {
+        const nextPlaying = nextPlaybackStatus === "playing";
+        systemMedia = {
+          ...systemMedia,
+          playbackStatus: nextPlaybackStatus,
+          isPlaying: nextPlaying,
+          capturedAt: Number(result.capturedAt || result.captured_at) || Date.now()
+        };
+        settingsPort.scheduleMusicSnapshot(0);
+      }
       statusPort.setRuntimeStatus(message, { mode: normalized === "pause" || normalized === "stop" ? "music-paused" : "music" });
-      bubblePort.showBubbleText(message, { transient: true, durationMs: 2200, kind: "music" });
-      await refreshSystemMediaSnapshot().catch(() => {});
+      if (normalized === "stop") {
+        bubblePort.showBubbleText(message, { transient: true, durationMs: 1800, kind: "music" });
+      }
+      void refreshSystemMediaSnapshot().catch(() => {});
       return { ...result, action: normalized };
     }
     if (result?.status === "execution_unknown") {
       const message = `已向系统播放器发送${normalizeSystemMediaControlActionLabel(normalized)}指令，但还没有确认到播放状态变化。`;
       statusPort.setRuntimeStatus(message, { mode: "music" });
-      bubblePort.showBubbleText(message, { transient: true, durationMs: 2200, kind: "music" });
-      await refreshSystemMediaSnapshot().catch(() => {});
+      void refreshSystemMediaSnapshot().catch(() => {});
       return { ...result, ok: false, action: normalized };
     }
     const reason = String(result?.reason || "unavailable").trim();
@@ -666,6 +1064,9 @@ export function createSystemMediaController({
     get systemMediaPollTimer() { return systemMediaPollTimer; },
     get systemMedia() { return systemMedia; },
     get systemMediaLyrics() { return systemMediaLyrics; },
+    get systemMediaLyricsRevision() { return systemMediaLyricsRevision; },
+    get systemMediaCover() { return systemMediaCover; },
+    get systemMediaCoverRevision() { return systemMediaCoverRevision; },
     scheduleSystemMediaPoll,
     refreshSystemMediaSnapshot,
     safePositiveSeconds,
@@ -673,6 +1074,9 @@ export function createSystemMediaController({
     isControllableSystemMedia,
     isMusicEmotionSourceActive,
     summarizeSystemMedia,
+    ensureSystemMediaCover,
+    summarizeSystemMediaCover,
+    refreshSystemMediaLyrics,
     shouldWaitForSystemMediaLyricsForTurn,
     waitForSystemMediaLyrics,
     hydrateSystemMediaLyricsForTurn,

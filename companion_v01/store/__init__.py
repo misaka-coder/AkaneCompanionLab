@@ -1,5 +1,6 @@
-"""Store package — MemoryStore is exported from core for backward compatibility."""
+"""Host SQLite persistence; domain logic and MemCore keep their own owners."""
 
-from .core import MessageSourceIdCollisionError, MemoryStore, normalize_character_pack_id
+from .contracts import MessageSourceIdCollisionError, normalize_character_pack_id
+from .core import MemoryStore
 
 __all__ = ["MemoryStore", "MessageSourceIdCollisionError", "normalize_character_pack_id"]

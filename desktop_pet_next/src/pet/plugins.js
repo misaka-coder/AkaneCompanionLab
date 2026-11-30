@@ -64,7 +64,7 @@ export function createPluginsController({
       return;
     }
     const item = pluginAgentEventFrames.shift();
-    bubblePort.renderPayload(item.payload, { source: "live", force: true });
+    bubblePort.renderPayload(item.payload, { source: "live", force: true, browserRequestId: `delivery:${item.deliveryId}` });
     settingsPort.scheduleSettingsSnapshot();
     void platformPort.invoke("acknowledge_plugin_agent_event_frame", { deliveryId: item.deliveryId })
       .finally(() => queuedPluginAgentEventIds.delete(item.deliveryId));

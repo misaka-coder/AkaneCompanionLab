@@ -3,7 +3,7 @@ import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import {
   SETTINGS_COMMAND_EVENT,
   SETTINGS_SNAPSHOT_EVENT
-} from "./control-center/event-bridge.js";
+} from "./shared/settings-events.js";
 
 import "./shop.css";
 import dessertArt from "../../web/assets/shop/dessert.svg";

@@ -77,6 +77,8 @@ pub(crate) struct PetState {
     pub(crate) voice_input_enabled: bool,
     #[serde(default = "default_voice_volume")]
     pub(crate) voice_volume: f64,
+    #[serde(default = "default_music_volume")]
+    pub(crate) music_volume: f64,
     #[serde(default)]
     pub(crate) screen_vision_enabled: bool,
     // Frontend owns normalization; native persistence only preserves these values.
@@ -128,6 +130,7 @@ impl Default for PetState {
             voice_enabled: false,
             voice_input_enabled: true,
             voice_volume: 0.85,
+            music_volume: 0.85,
             screen_vision_enabled: false,
             screen_vision_sample_interval_sec: None,
             screen_vision_window_sec: None,
@@ -158,6 +161,10 @@ pub(crate) fn default_hit_test_enabled() -> bool {
 }
 
 pub(crate) fn default_voice_volume() -> f64 {
+    0.85
+}
+
+pub(crate) fn default_music_volume() -> f64 {
     0.85
 }
 

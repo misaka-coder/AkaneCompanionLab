@@ -4,7 +4,8 @@ import time
 import unittest
 from urllib.parse import quote
 
-from companion_v01.browser_page_runtime import ManagedBrowserPageRunner, ManagedBrowserSessionManager
+from companion_v01.browser.managed.runner import ManagedBrowserPageRunner
+from companion_v01.browser.managed.sessions import ManagedBrowserSessionManager
 
 
 class _Element:
@@ -187,7 +188,8 @@ class ManagedBrowserLiveBoundaryTests(unittest.TestCase):
         self.assertIn("Account", elements.text)
         self.assertNotIn("SYNTHETIC_PASS", elements.text)
         observation = runner.get_observation(elements.observation_id)
-        self.assertEqual(observation.element_candidates, [
+        self.assertEqual([{k: row[k] for k in ("title", "url", "kind", "source_index")}
+                          for row in observation.element_candidates], [
             {"title": "Docs", "url": "https://public.example/docs", "kind": "link", "source_index": 2},
         ])
 

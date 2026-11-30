@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from akane_audio_separation.remote import RemoteSeparation, RemoteSeparationError, unpack_stems
 from akane_audio_separation.plugin import AudioSeparation, CAPABILITY_ID
-from companion_v01.plugin_api import PluginResourceResult
+from akane_plugin import PluginResourceResult
 
 
 def fixture_zip():

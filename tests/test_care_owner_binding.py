@@ -1,29 +1,25 @@
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from companion_v01.care_runtime import CareModulePort, CareRuntimeStore
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.engine_services.desktop_care_pet import DesktopCareAndPetMixin
-from companion_v01.owner_private_session import OwnerPrivateSessionPolicy
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
+from companion_v01.care.runtime import CareModulePort, CareRuntimeStore
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.care.feature import CareFeature
+from companion_v01.engine import AkaneMemoryEngine
+from companion_v01.conversation.private.scope import current_private_scope
+from companion_v01.conversation.private.scope import OwnerPrivateSessionPolicy
+from companion_v01.conversation.references import ConversationReferenceAuthority
 
 
-class _CareHost(DesktopCareAndPetMixin):
+class _CareHost(AkaneMemoryEngine):
+    def __init__(self):
+        pass
     def _resolve_payload_character_pack_id(self, payload):
         return str(payload.get("character_pack_id") or "")
-
-    def _load_desktop_care_config(self, character_pack_id):
-        return {
-            "enabled": True,
-            "shop_items": [
-                {"id": "tea", "name": "茶", "price": 6, "effects": {"hunger": 20, "energy": 3, "affection": 2}}
-            ],
-        }
-
 
 class CareOwnerBindingTests(unittest.TestCase):
     def setUp(self):
@@ -31,9 +27,18 @@ class CareOwnerBindingTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         self.store = CareRuntimeStore(root / "care.json")
-        self.refs = PluginConversationReferenceAuthority(root / "refs.key", instance_id="care-test")
+        self.refs = ConversationReferenceAuthority(root / "refs.key", instance_id="care-test")
         self.host = _CareHost()
-        self.host.care_module = CareModulePort(enabled=True, _runtime=self.store)
+        config = {"enabled": True, "shop_items": [
+            {"id": "tea", "name": "茶", "price": 6,
+             "effects": {"hunger": 20, "energy": 3, "affection": 2}}]}
+        for character in ("cecilia", "reimu"):
+            directory = root / character
+            directory.mkdir()
+            (directory / "character.json").write_text(json.dumps({"care": config}), encoding="utf-8")
+        self.host.care_feature = CareFeature(
+            module=CareModulePort(enabled=True, _runtime=self.store),
+            resources=SimpleNamespace(characters_dir=root))
         self.policy = OwnerPrivateSessionPolicy(
             enabled=True,
             master_qq="12345",
@@ -83,10 +88,10 @@ class CareOwnerBindingTests(unittest.TestCase):
         )
         context = ClientProtocolContext(requested_mode=ClientMode.QQ_TEXT, effective_mode=ClientMode.QQ_TEXT)
         with self.policy.scope(payload):
-            return self.host._prepare_care_context_for_turn(
+            return self.host.care_feature.prepare_turn(
                 payload,
                 context,
-                profile_user_id=profile,
+                scope=current_private_scope(self.host), profile_user_id=profile,
                 character_pack_id="cecilia",
                 now_ts=1,
             )["desktop_care"]
@@ -153,10 +158,10 @@ class CareOwnerBindingTests(unittest.TestCase):
         for _ in range(2):
             output = {"speech": "hello", "state_request": {"affinity": 3}}
             with self.policy.scope(payload):
-                self.host._apply_care_state_request(
+                self.host.care_feature.settle_turn(
                     output,
                     context,
-                    profile_user_id="master",
+                    scope=current_private_scope(self.host), profile_user_id="master",
                     character_pack_id="cecilia",
                     payload=payload,
                     now_ts=1,

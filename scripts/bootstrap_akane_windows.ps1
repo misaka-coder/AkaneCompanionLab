@@ -13,6 +13,8 @@ param(
     [switch]$PrepareOnly,
     [switch]$CheckOnly,
     [switch]$RestartBackend,
+    [switch]$ForceRestart,
+    [switch]$OpenWorkbench,
     [switch]$ForcePythonInstall,
     [string]$PackageWheelhouse = "",
     [string]$PackageIndexUrl = "",
@@ -178,12 +180,12 @@ function Test-PythonImports {
             $PSNativeCommandUseErrorActionPreference = $false
         }
         if ($Mode -eq "Backend") {
-            & $PythonPath @PrefixArgs -c "import capcore, capcore_adapter_mcp, capcore_adapter_python, capcore_adapter_speech, capcore_adapter_comfyui, capcore_provider_native_tools, capcore_provider_openai, capcore_provider_anthropic, charpack_core, promptpack_core, memcore, voicecore, fastapi, uvicorn, openai, requests, pydantic_settings" 2>$null
+            & $PythonPath @PrefixArgs -c "import setuptools, wheel; import capcore, capcore_adapter_mcp, capcore_adapter_python, capcore_adapter_speech, capcore_adapter_comfyui, capcore_provider_native_tools, capcore_provider_openai, capcore_provider_anthropic, charpack_core, promptpack_core, memcore, voicecore, fastapi, uvicorn, openai, requests, pydantic_settings" 2>$null
         } else {
-            & $PythonPath @PrefixArgs -c "import capcore, capcore_adapter_mcp, capcore_adapter_python, capcore_adapter_speech, capcore_adapter_comfyui, capcore_provider_native_tools, capcore_provider_openai, capcore_provider_anthropic, charpack_core, promptpack_core, memcore, voicecore, fastapi, uvicorn, chromadb, openai, requests, pydantic_settings, edge_tts" 2>$null
+            & $PythonPath @PrefixArgs -c "import setuptools, wheel; import capcore, capcore_adapter_mcp, capcore_adapter_python, capcore_adapter_speech, capcore_adapter_comfyui, capcore_provider_native_tools, capcore_provider_openai, capcore_provider_anthropic, charpack_core, promptpack_core, memcore, voicecore, fastapi, uvicorn, openai, requests, pydantic_settings, edge_tts" 2>$null
         }
         $coreImportsReady = $LASTEXITCODE -eq 0
-        & $PythonPath @PrefixArgs -c "import channelcore_onebot" 2>$null
+        & $PythonPath @PrefixArgs -c "import channelcore_onebot, py_mini_racer" 2>$null
         return $coreImportsReady -and $LASTEXITCODE -eq 0
     } finally {
         if ($null -ne $hasNativeCommandPreference) {
@@ -272,10 +274,10 @@ function Resolve-PackageInstallSource {
     if (-not $configuredWheelhouse) {
         $configuredWheelhouse = ([string]$env:AKANE_PACKAGE_WHEELHOUSE).Trim()
     }
-    if (-not $configuredWheelhouse) {
-        $configuredWheelhouse = Join-Path $Root "package_wheels"
-    }
-    if (Test-Path -LiteralPath (Join-Path $configuredWheelhouse "akane-package-wheelhouse.json") -PathType Leaf) {
+    if ($configuredWheelhouse) {
+        if (-not (Test-Path -LiteralPath (Join-Path $configuredWheelhouse "akane-package-wheelhouse.json") -PathType Leaf)) {
+            return $null
+        }
         Assert-PackageWheelhouse -Root $Root -Wheelhouse $configuredWheelhouse
         return [pscustomobject]@{ Kind = "wheelhouse"; Value = $configuredWheelhouse }
     }
@@ -287,8 +289,17 @@ function Resolve-PackageInstallSource {
     if ($configuredIndex) {
         return [pscustomobject]@{ Kind = "index"; Value = $configuredIndex }
     }
-    if (([string]$PackageWheelhouse).Trim() -or ([string]$env:AKANE_PACKAGE_WHEELHOUSE).Trim()) {
-        return $null
+    $bundledWheelhouse = Join-Path $Root "package_wheels"
+    if (Test-Path -LiteralPath (Join-Path $bundledWheelhouse "akane-package-wheelhouse.json") -PathType Leaf) {
+        try {
+            Assert-PackageWheelhouse -Root $Root -Wheelhouse $bundledWheelhouse
+            return [pscustomobject]@{ Kind = "wheelhouse"; Value = $bundledWheelhouse }
+        } catch {
+            if ($_.Exception.Message -notlike "akane_package_wheelhouse_invalid:*") { throw }
+            # Developer builds can leave an internal-only or older bundle in
+            # this ignored directory. It is not an explicitly selected source.
+            Write-AkaneStep "WARN" "Bundled dependency cache is incomplete or outdated; using checksum-verified official release packages."
+        }
     }
     # A public source clone does not contain ignored package_wheels. Download
     # the exact official artifacts through the shared, checksum-verified installer.
@@ -372,6 +383,10 @@ function Ensure-PythonEnvironment {
         if ($installedHash -ne $requirementsHash) {
             Write-AkaneStep "WARN" "requirements.txt changed after the last bootstrap; run with -ForcePythonInstall to update dependencies."
         }
+        & $venvPython (Join-Path $Root "scripts\install_bundled_lyrics.py") --check
+        if ($LASTEXITCODE -ne 0) {
+            throw "bundled_lyrics_plugin_missing_run_prepare"
+        }
         return $venvPython
     }
 
@@ -382,17 +397,9 @@ function Ensure-PythonEnvironment {
             throw "akane_package_artifacts_unavailable: provide a complete package_wheels bundle or set AKANE_PACKAGE_INDEX_URL"
         }
         if ($packageSource.Kind -eq "wheelhouse") {
-            & $venvPython -m pip install --disable-pip-version-check --force-reinstall --no-deps --no-index --find-links $packageSource.Value -r $packageRequirementsPath
-            if ($LASTEXITCODE -ne 0) {
-                throw "packaged_core_install_failed"
-            }
-            & $venvPython -m pip install --disable-pip-version-check --no-index --find-links $packageSource.Value -r $requirementsPath
+            & $venvPython (Join-Path $Root "scripts\install_dependencies.py") --profile $dependencyProfile --wheelhouse $packageSource.Value
         } elseif ($packageSource.Kind -eq "index") {
-            & $venvPython -m pip install --disable-pip-version-check --force-reinstall --no-deps --index-url $packageSource.Value -r $packageRequirementsPath
-            if ($LASTEXITCODE -ne 0) {
-                throw "packaged_core_install_failed"
-            }
-            & $venvPython -m pip install --disable-pip-version-check --index-url $packageSource.Value -r $requirementsPath
+            & $venvPython (Join-Path $Root "scripts\install_dependencies.py") --profile $dependencyProfile --index-url $packageSource.Value
         } else {
             & $venvPython (Join-Path $Root "scripts\install_dependencies.py") --profile $dependencyProfile
         }
@@ -408,6 +415,16 @@ function Ensure-PythonEnvironment {
         Write-AkaneStep "WARN" "Python imports are usable, but requirements changed; run with -ForcePythonInstall to update dependencies."
     } else {
         Write-AkaneStep "OK" "Python dependencies are already up to date."
+    }
+    # Install the bundled provider wheel, never import it from the source directory.
+    # The local-only check also handles upgrades with otherwise usable Python imports.
+    $lyricsInstaller = Join-Path $Root "scripts\install_bundled_lyrics.py"
+    & $venvPython $lyricsInstaller --check
+    if ($LASTEXITCODE -ne 0) {
+        & $venvPython $lyricsInstaller
+        if ($LASTEXITCODE -ne 0) {
+            throw "bundled_lyrics_plugin_install_failed"
+        }
     }
     return $venvPython
 }
@@ -581,7 +598,8 @@ function Start-BackendMode {
         [string]$InstanceId,
         [string]$DataRoot,
         [string]$EnvFile,
-        [switch]$RestartBackend
+        [switch]$RestartBackend,
+        [switch]$ForceRestart
     )
 
     $arguments = @{
@@ -592,6 +610,7 @@ function Start-BackendMode {
         SkipDesktop = $true
     }
     if ($RestartBackend) { $arguments.RestartBackend = $true }
+    if ($ForceRestart) { $arguments.ForceRestart = $true }
     & (Join-Path $Root "start_akane_next.ps1") @arguments
     if (-not (Wait-BackendReady -Port $Port -ExpectedInstanceId $InstanceId)) {
         $dataRoot = if ($env:AKANE_DATA_ROOT) { $env:AKANE_DATA_ROOT } else { Join-Path $env:LOCALAPPDATA "Akane" }
@@ -620,7 +639,9 @@ function Start-DesktopMode {
         [switch]$CloudSatellite,
         [string]$BackendUrl,
         [switch]$OpenModelSettings,
-        [switch]$RestartBackend
+        [switch]$RestartBackend,
+        [switch]$ForceRestart,
+        [switch]$OpenWorkbench
     )
 
     $toolchain = Test-DesktopToolchain
@@ -636,6 +657,8 @@ function Start-DesktopMode {
         OpenSettings = [bool]$OpenModelSettings
     }
     if ($RestartBackend) { $launchParameters.RestartBackend = $true }
+    if ($ForceRestart) { $launchParameters.ForceRestart = $true }
+    if ($OpenWorkbench) { $launchParameters.OpenWorkbench = $true }
     if ($CloudSatellite) {
         $launchParameters.CloudSatellite = $true
         $launchParameters.BackendUrl = $BackendUrl
@@ -786,9 +809,9 @@ try {
     } elseif ($PrepareOnly) {
         Write-AkaneStep "OK" "Preparation completed. Nothing was launched."
     } elseif ($launchMode -eq "Desktop") {
-        Start-DesktopMode -Root $projectRoot -Port $BackendPort -InstanceId $resolvedInstanceId -DataRoot $dataStatus.Root -EnvFile $resolvedEnvFile -CloudSatellite:$CloudSatellite -BackendUrl $BackendUrl -OpenModelSettings:(-not $envStatus.LlmConfigured) -RestartBackend:$RestartBackend
+        Start-DesktopMode -Root $projectRoot -Port $BackendPort -InstanceId $resolvedInstanceId -DataRoot $dataStatus.Root -EnvFile $resolvedEnvFile -CloudSatellite:$CloudSatellite -BackendUrl $BackendUrl -OpenModelSettings:(-not $envStatus.LlmConfigured) -RestartBackend:$RestartBackend -ForceRestart:$ForceRestart -OpenWorkbench:$OpenWorkbench
     } else {
-        Start-BackendMode -Root $projectRoot -Port $BackendPort -InstanceId $resolvedInstanceId -DataRoot $dataStatus.Root -EnvFile $resolvedEnvFile -RestartBackend:$RestartBackend
+        Start-BackendMode -Root $projectRoot -Port $BackendPort -InstanceId $resolvedInstanceId -DataRoot $dataStatus.Root -EnvFile $resolvedEnvFile -RestartBackend:$RestartBackend -ForceRestart:$ForceRestart
     }
 
 } catch {

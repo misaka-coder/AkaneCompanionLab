@@ -19,13 +19,13 @@ from memcore import Actor, EntryOrigin, TimelineEntryInput, TurnRole
 from companion_v01.channels.qq.commands.parser import resolve_qq_command
 from companion_v01.channels.qq.context import QQMessageContext
 from companion_v01.channels.qq.gateway import NapCatQQGateway
-from companion_v01.memcore_integration.manager import MemcoreManager
-from companion_v01.owner_private_group_memory import OwnerPrivateGroupMemory
-from companion_v01.owner_private_session import OwnerPrivateSessionPolicy
-from companion_v01.plugin_conversation_refs import PluginConversationReferenceAuthority
+from companion_v01.memcore_integration.runtime import MemcoreManager
+from companion_v01.conversation.private.mirror import OwnerPrivateGroupMemory
+from companion_v01.conversation.private.scope import OwnerPrivateSessionPolicy
+from companion_v01.conversation.references import ConversationReferenceAuthority
 from companion_v01.store import MemoryStore
-from companion_v01.turn_coordination import TurnCoordinator
-from tests.test_memcore_integration import _FakeLLM
+from companion_v01.agent.controls.coordinator import TurnCoordinator
+from tests.support.memcore import _FakeLLM
 from tests.test_memory_conversation_selection import _Embedding
 
 
@@ -41,7 +41,7 @@ class OwnerPrivateGroupMemoryTests(unittest.TestCase):
         self.store = MemoryStore(root / "host")
         self.gateway = NapCatQQGateway(state_path=root / "qq.json", default_character_pack_id="cecilia")
         self.coordinator = TurnCoordinator()
-        refs = PluginConversationReferenceAuthority(root / "refs.key", instance_id="bot")
+        refs = ConversationReferenceAuthority(root / "refs.key", instance_id="bot")
         self.policy = OwnerPrivateSessionPolicy(enabled=True, master_qq="12345", references=refs,
                                                manager=self.manager, store=self.store)
         self.engine = SimpleNamespace(store=self.store, memcore_manager=self.manager, owner_private_policy=self.policy)

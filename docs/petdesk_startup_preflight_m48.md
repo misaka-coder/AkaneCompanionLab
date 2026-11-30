@@ -1,5 +1,7 @@
 # Petdesk Startup Preflight M48
 
+历史阶段记录（2026-07-08，M48）；2026-11-08第107组全文核验，因测试直接读取原位完整留存。这里的startup-before-window是当时门禁设计，不等资源GET链保证客户端像素已绘制；Validation Plan仍是计划。现脚本CheckOnly早退，但DryRun在可能启动后端和GET health后才退出，冲突flag也在该步骤之后检查，不能按本稿笼统视为全程只读或失败前零副作用。现行见[材料/Petdesk](../companion_v01/channels/desktop/docs/materials_and_petdesk.md#petdesk)；[同组历史](archive/README.md#petdesk-启动门禁与release-阶段记录)保留M46/47/48时序。
+
 Status: implemented in this slice.
 Date: 2026-07-08
 

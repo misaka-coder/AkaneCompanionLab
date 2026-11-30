@@ -1,6 +1,7 @@
 """Response preparation boundaries during compaction and consecutive requests."""
 
 from __future__ import annotations
+from companion_v01.prompts.contracts import ContextRequest
 
 from copy import deepcopy
 from types import SimpleNamespace
@@ -8,10 +9,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 import config
-from companion_v01.client_protocol import ClientMode, ClientProtocolContext
-from companion_v01.engine_services import response_builder
-from companion_v01.engine_services.final_response_request import FinalResponseRequestMixin
-from tests.test_memcore_integration import _PromptContextEngine, _PromptContextMemcoreManager
+from companion_v01.channels.protocol import ClientMode, ClientProtocolContext
+from companion_v01.prompts import assembly as response_builder
+from companion_v01.agent.generation.request import GenerationRequestMixin
+from tests.support.memcore import _PromptContextEngine, _PromptContextMemcoreManager
 
 
 def _record(content, source_id):
@@ -50,7 +51,8 @@ class _CompactingManager(_PromptContextMemcoreManager):
         return {"ok": True, "status": "completed"}
 
 
-class _RequestContextEngine(_PromptContextEngine, FinalResponseRequestMixin):
+class _RequestContextEngine(_PromptContextEngine, GenerationRequestMixin):
+    _prepare_generation_context = response_builder.prepare_context
     pass
 
 
@@ -70,13 +72,19 @@ class ResponseContextTests(unittest.TestCase):
                         patch.object(response_builder, "fit_context_budget",
                                      wraps=response_builder.fit_context_budget) as fit,
                     ):
-                        request = engine._prepare_final_response_request(
-                            session_id="session", profile_user_id="owner", character_pack_id="character",
-                            user_message="Current question", recent_raw=[], recent_episodic_summaries=[],
-                            recent_semantic_summaries=[], confirmed_snippets=[], now_ts=100,
-                            client_context=ClientProtocolContext(effective_mode=client_mode),
-                            request_projection_state={"current_user_source_id": "current"},
-                            user_images=images,
+                        request = engine._prepare_generation_request(
+                            inputs=ContextRequest(
+                                session_id="session",
+                                profile_user_id="owner",
+                                character_pack_id="character",
+                                user_message="Current question",
+                                recent_raw=[],
+                                confirmed_snippets=[],
+                                now_ts=100,
+                                client_context=ClientProtocolContext(effective_mode=client_mode),
+                                request_projection_state={"current_user_source_id": "current"},
+                                native_user_images=images,
+                            ),
                         )
                     self.assertIsNone(request.failure_output)
                     self.assertIs(request.user_images, images)
@@ -94,13 +102,16 @@ class ResponseContextTests(unittest.TestCase):
             user_message="Current question",
             current_user_source_id="current",
             recent_raw=[],
-            recent_episodic_summaries=[],
-            recent_semantic_summaries=[],
             confirmed_snippets=[],
             now_ts=100,
         )
         values.update(overrides)
-        return response_builder.prepare_context(engine, **values)
+        return response_builder.prepare_context(
+            engine,
+            request=ContextRequest(
+                **values,
+            ),
+        )
 
     def test_shared_catalog_without_writer_keeps_client_scope_after_compaction(self):
         for mode, own, other in ((ClientMode.DESKTOP_PET, "Desktop", "QQ"), (ClientMode.QQ_TEXT, "QQ", "Desktop")):
@@ -112,7 +123,7 @@ class ResponseContextTests(unittest.TestCase):
                     patch.object(config, "MEMORY_BACKEND", "memcore"),
                     patch.object(config, "LLM_AUTO_COMPACT_TOKEN_LIMIT", 100),
                     patch(
-                        "companion_v01.owner_private_session.current_private_scope",
+                        "companion_v01.conversation.private.scope.current_private_scope",
                         return_value=SimpleNamespace(shared=True),
                     ),
                 ):
@@ -156,8 +167,6 @@ class ResponseContextTests(unittest.TestCase):
             result = self.prepare(
                 engine,
                 recent_raw=raw,
-                recent_episodic_summaries=[{"summary": "Unused legacy diary"}],
-                recent_semantic_summaries=[{"summary": "Unused legacy semantic layer"}],
             )
         self.assertEqual(manager.compact_calls, 0)
         self.assertEqual(result["prompt_budget"]["trimmed_layers"], ["raw"])

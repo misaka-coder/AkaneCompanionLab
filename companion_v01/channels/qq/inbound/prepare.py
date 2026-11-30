@@ -173,6 +173,14 @@ class QQContentPreparation:
                             skipped_count=len(list(native_result.get("skipped") or [])),
                             native_status=str(native_result.get("status") or "ready"),
                         )
+                        # The note names exactly which images reached the model
+                        # and why the rest did not, so the reply cannot assume
+                        # it saw a picture that was actually dropped.
+                        native_notice = str(native_result.get("notice") or "").strip()
+                        if native_notice:
+                            extra_context_note = "\n".join(
+                                part for part in (extra_context_note, native_notice) if part
+                            )
                     elif has_image_attachment:
                         self.plugin_inputs.schedule_followup(
                             self.followups.vision_followup(
