@@ -189,8 +189,28 @@ try {
   await latestMemBubble.locator('.user-memory-tags').waitFor();
   assert.equal(await latestMemBubble.locator('.user-memory-tag').count(), 2);
 
+  // 8. Alias tokens and canonical IDs select the same skill; both modes can accompany one message.
+  for (const [query, canonical] of [['子代理','subagent-delegation'], ['subagent-delegation','subagent-delegation'], ['协作群','agent-room']]) {
+    await textbox.fill('/' + query);
+    const option = popover.getByRole('option');
+    await option.waitFor();
+    assert.ok((await option.innerText()).includes(canonical));
+    assert.equal(await option.locator('mark').innerText(), query);
+    await textbox.press('Enter');
+    assert.equal(await textbox.inputValue(), '');
+  }
+  const aliases = ['子代理','协作群'];
+  assert.deepEqual(await page.locator('.composer-skill-tag-name').allInnerTexts(), aliases);
+  await textbox.fill('一起复核这份计划');
+  await textbox.press('Enter');
+  const sent = page.locator('.user-message-bubble').filter({hasText:'一起复核这份计划'});
+  await sent.waitFor();
+  assert.equal(await sent.locator('.user-plain-text').innerText(), '一起复核这份计划');
+  assert.deepEqual(await sent.locator('.user-skill-tag').allInnerTexts(), aliases);
+  assert.deepEqual(await sent.locator('.user-skill-tag').evaluateAll(tags => tags.map(t => t.title)), ['subagent-delegation','agent-room']);
+
   assert.deepEqual(errors, []);
-  console.log('PASS workbench slash skills & @ memory picker smoke: trigger bounds, filtering, Enter select, Backspace delete, tab switch, toolbar toggle, sent message badges, and 480-1280px layout.');
+  console.log('PASS workbench slash skills & @ memory picker smoke: trigger bounds, filtering, Chinese aliases, combined canonical skills, clean message body, Enter select, Backspace delete, tab switch, toolbar toggle, sent message badges, and 480-1280px layout.');
 } finally {
   await browser?.close();
   await server.close();

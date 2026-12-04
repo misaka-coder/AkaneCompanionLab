@@ -1,11 +1,10 @@
 import type { MessageView, RunStatus, SessionView, ToolView } from '../app/models';
+import { shownToolStatus } from '../trace/tool-outcome';
 
 const activeStates = new Set(['running', 'queued']);
 const attentionStates = new Set(['failed', 'stopped', 'paused', 'approval', 'unknown']);
 export function toolNeedsAttention(tool: ToolView) {
-  return attentionStates.has(tool.status) || (!!tool.processStatus && attentionStates.has(tool.processStatus)) ||
-    !!tool.error || !!tool.processError || (tool.exitCode !== undefined && tool.exitCode !== 0) ||
-    (tool.processExitCode !== undefined && tool.processExitCode !== 0);
+  return attentionStates.has(tool.status) || attentionStates.has(shownToolStatus(tool)) || !!tool.error || !!tool.processError;
 }
 export function hasTrace(message: MessageView) {
   return !message.isFinal || !!(message.reasoning || message.timing || message.usage || message.tools?.length || message.edit);

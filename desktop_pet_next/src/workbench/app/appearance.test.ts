@@ -9,6 +9,7 @@ import {
   backgroundImages,
   backgroundLayerPresets,
   createWorkbenchAppearance,
+  diffPalettes,
   matchBackgroundLayerPreset,
   normalizeAppearance,
   validateBackground,
@@ -141,13 +142,13 @@ describe('workbench appearance: sole theme ref, safe session-local and persisten
   });
 
   it('normalizes invalid preferences while preserving local as a valid mode', () => {
-    expect(normalizeAppearance({ palette: 'invalid', background: 'local', strength: 99, blur: -5, mask: NaN, focus: 'bogus' })).toEqual({ palette: 'character', background: 'local', strength: 1, blur: 0, mask: .78, focus: 'center' });
+    expect(normalizeAppearance({ palette: 'invalid', diffPalette: 'invalid', background: 'local', strength: 99, blur: -5, mask: NaN, focus: 'bogus' })).toEqual({ palette: 'character', diffPalette: 'theme', background: 'local', strength: 1, blur: 0, mask: .78, focus: 'center' });
     expect(normalizeAppearance({ background: 'unknown' }).background).toBe('warm');
     expect(normalizeAppearance(null).background).toBe('warm');
   });
 
   it('uses V10 defaults only for unset preferences, preserving earlier explicit values', () => {
-    expect(normalizeAppearance(null)).toEqual({ palette: 'character', background: 'warm', strength: .8, blur: 1, mask: .78, focus: 'center' });
+    expect(normalizeAppearance(null)).toEqual({ palette: 'character', diffPalette: 'theme', background: 'warm', strength: .8, blur: 1, mask: .78, focus: 'center' });
     expect(normalizeAppearance({strength:.38, blur:0, mask:.45})).toMatchObject({strength:.38, blur:0, mask:.45, focus:'center'});
     expect(normalizeAppearance({ focus: 'top' })).toMatchObject({ focus: 'top' });
   });
@@ -177,7 +178,18 @@ describe('workbench appearance: sole theme ref, safe session-local and persisten
     expect(c.values.get('--desk-background-image')).toContain(backgroundImages.warm.dark);
     for (const [key, data] of c.storage.setItem.mock.calls) {
       expect(key).toBe(APPEARANCE_KEY);
-      expect(Object.keys(JSON.parse(data))).toEqual(['palette', 'background', 'strength', 'blur', 'mask', 'focus']);
+      expect(Object.keys(JSON.parse(data))).toEqual(['palette', 'diffPalette', 'background', 'strength', 'blur', 'mask', 'focus']);
+    }
+  });
+
+  it('restores known diff choices without resetting earlier desk preferences', () => {
+    const c = harness({ palette: 'rose', strength: .4 });
+    expect(c.root.dataset.diffPalette).toBe('theme');
+    for (const { id } of diffPalettes) {
+      c.state.diffPalette = id;
+      expect(c.root.dataset.diffPalette).toBe(id);
+      const saved = JSON.parse(c.storage.setItem.mock.lastCall![1]);
+      expect(normalizeAppearance(saved)).toMatchObject({ palette: 'rose', diffPalette: id, strength: .4 });
     }
   });
 

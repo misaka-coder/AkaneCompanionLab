@@ -52,7 +52,7 @@ Expressions, outfits, scenes, and BGM are driven by an authoritative runtime man
 | Computer Use & Browser Synergy | Alpha | Windows native controlled device, managed browser & personal Chrome bridge |
 | Character Workshop | Alpha | Create, calibrate, import, and switch custom character packs |
 | Plugins (SDK) / Skills / MCP | Alpha | Isolated plugin runtime with artifact auditing, hot-reload skills, MCP |
-| QQ / NapCat Channel | Optional (off by default) | Shares backend & memory; toggle in "Her Desk" Settings |
+| QQ / NapCat Channel | Ready to set up in new Windows portable installs | Enter the bot's QQ number in Her Desk → Settings → Messages, then sign in with an existing local NapCat installation. No `.env` edit needed. The initial `v2026.11.30-alpha.1` binary predates this wizard. |
 | TTS / ASR / Vision / Image Gen | Optional | Supports Edge-TTS, GPT-SoVITS, Irodori, ComfyUI, and compatible endpoints |
 | Windows One-Click Bootstrap | Ready | Auto-creates `.venv`, installs dependencies, opens first-run model setup |
 | Windows x64 distribution | See the Assets on [GitHub Releases](https://github.com/misaka-coder/AkaneCompanionLab/releases) | The desktop archive and the source archive are separate downloads; no native Linux/macOS desktop installer |

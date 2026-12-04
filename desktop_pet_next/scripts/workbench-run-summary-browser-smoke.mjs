@@ -72,7 +72,7 @@ try {
   assert.equal(await page.locator('.tool-target').innerText(),'读取任务输出');
   await page.locator('.run-edits-note > summary').click();
   assert.equal(await page.locator('.run-edit-row').count(),4);
-  assert.equal(await page.locator('.run-edits-totals').count(),0,'partial diff never claims complete totals');
+  assert.match(await page.locator('.run-edits-totals').innerText(),/已统计\s*\+4\s*-4/,'keep known counts while a legacy preview is incomplete');
   await page.getByRole('button',{name:'还有 1 个文件'}).click();
   assert.equal(await page.locator('.run-edit-row').count(),5);
   const first=page.locator('.run-edit-row').first();

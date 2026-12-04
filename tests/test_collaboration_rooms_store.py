@@ -106,10 +106,12 @@ class RoomsStoreTests(unittest.TestCase):
         self.assertEqual(self.service.ack_room_deltas(self.role, offered), 0)
         self._call_error(404, "room_not_found", self.service.read_messages, self.role, room)
         gap = self.service.post_message(self.human, room, request_id="gap", body="离群期间绝不透露")
+        self.assertEqual(gap['wakes'], [])
         self.service.invite_members(self.human, room, request_id="rejoin", expected_revision=gap["revision"],
                                     participants=["parent_model"])
         self.assertNotEqual(member, self._member(room))
         after = self.service.post_message(self.human, room, request_id="new-a", body="再次加入后")
+        self.assertEqual([w['membership_id'] for w in after['wakes']], [self._member(room)])
         self._call_error(409, "room_membership_changed", self.service.read_messages, self.role, room, cursor=old_cursor)
         self._call_error(404, "room_reply_target_not_found", self.service.post_message, self.role, room,
                          request_id="bad-quote", body="引用离群正文", reply_to_seq=gap["seq"])
@@ -124,6 +126,17 @@ class RoomsStoreTests(unittest.TestCase):
         self.assertEqual(self.service.ack_room_deltas(self.role, deltas), 2)
         self.assertEqual(self.service.ack_room_deltas(self.role, deltas), 0)
         self.assertEqual(self.service.collect_room_deltas(self.role), [])
+
+    def test_sync_retains_later_delivery_and_failed_broadcast_does_not_append(self):
+        room = self._create()['room_id']
+        sent = self.service.post_message(self.human, room, request_id='note', body='收工后再看', wake_policy='sync')
+        self.assertEqual(sent['wakes'], [])
+        self._call_error(404, 'room_member_not_found', self.service.post_message, self.human, room,
+                         request_id='missing', body='错误点名不可退回全组', mentions=['missing'], wake_policy='all')
+        later, = self.service.collect_room_deltas(self.role)
+        self.assertEqual([e['body'] for e in later.events if e['kind']=='message'], ['收工后再看'])
+        self.assertEqual(later.through_seq, sent['seq'])
+        self.assertEqual(self.service.list_wakes(self.human, room)['wakes'], [])
 
     def test_quote_attribution_uses_viewer_epoch_not_page_start_or_authors_epoch(self):
         from companion_v01.collaboration.presentation import model_room_event

@@ -38,7 +38,7 @@
 .source-code .hljs-number, .source-code .hljs-symbol, .source-code .hljs-variable, .source-code .hljs-meta { color: var(--syntax-number); }
 .source-code .hljs-comment, .source-code .hljs-quote { color: var(--syntax-comment); font-style: italic; }
 .source-code .hljs-tag, .source-code .hljs-name, .source-code .hljs-attribute { color: var(--syntax-tag); }
-.source-code .hljs-addition { color: inherit; background: var(--add-bg); }
-.source-code .hljs-deletion { color: inherit; background: var(--del-bg, var(--remove-bg)); }
+.source-code .hljs-addition { color: inherit; background: var(--diff-add-bg); }
+.source-code .hljs-deletion { color: inherit; background: var(--diff-del-bg); }
 .source-code .hljs-emphasis { font-style: italic; }
 .source-code .hljs-strong { font-weight: 600; }

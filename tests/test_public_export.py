@@ -24,6 +24,7 @@ class PublicExportTests(unittest.TestCase):
         # This fixture isolates selection and privacy behavior from the full audit.
         (scripts / "audit_public_release.ps1").write_text("param([string]$ReleaseRoot)\n", encoding="utf-8")
         self.write("config.py", "committed")
+        self.write("companion_v01/prompts/harness/agents.md", "shipped prompt")
         self.write(".env", "PRIVATE=test-only\n")
         self.write(".env.saved", "PRIVATE=test-only\n")
         self.write("desktop_pet_creator_kit/characters/akane_v1/persona.md", "starter")
@@ -37,7 +38,8 @@ class PublicExportTests(unittest.TestCase):
         self.private_paths = ("docs/plans/new.md", "documents/new.json", "maintenance/trace.py",
                               "artifacts/run.log", "session-notes.md", "examples/cecilia-home/app.js",
                               "scripts/cecilia_irodori_bundle/build.py", "tests/nested/.env.saved",
-                              "tests/imported-voice.onnx", "tests/credential.pem",
+                              "tests/imported-voice.onnx", "tests/credential.pem", "AGENTS.md",
+                              "companion_v01/prompts/AGENTS.md", "tests/nested/agents.md",
                               "web/assets/stickers/akane_v1/new.png", "web/assets/scenes/家/new.png",
                               "desktop_pet_creator_kit/characters/akane_v1/notes.md",
                               "desktop_pet_creator_kit/characters/akane_v1/assets/characters/default/new.png")
@@ -66,6 +68,7 @@ class PublicExportTests(unittest.TestCase):
             check=True, capture_output=True, timeout=120,
         )
         self.assertFalse((output / ".git").exists())
+        self.assertEqual((output / "companion_v01/prompts/harness/agents.md").read_text(), "shipped prompt")
         self.assertFalse((output / ".public-source.zip").exists())
         for private in self.private_paths + (".env", ".env.saved", "scratch.py", "scripts/relogin_cloud_bot.ps1",
                         "deploy/recovery/akane-bot-recovery-root.sh",

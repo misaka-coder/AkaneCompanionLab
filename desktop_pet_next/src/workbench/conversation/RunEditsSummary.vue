@@ -51,7 +51,8 @@ watch(() => visibleFiles.value.map(entry => {
     <summary @click.prevent="open = !open">
       <Icon name="file" :size="14" class="run-edits-icon" />
       <span class="run-edits-title">修改了 {{ digest.files.length }} 个文件</span>
-      <span v-if="digest.statsComplete && (digest.totalAdded || digest.totalRemoved)" class="run-edits-totals" title="本次各次编辑的累计行数，不是工作区净差异">
+      <span v-if="digest.totalAdded || digest.totalRemoved" class="run-edits-totals" title="有记录的各次编辑累计行数，不是工作区净差异">
+        <span v-if="!digest.statsComplete">已统计</span>
         <span v-if="digest.totalAdded" class="diff-stat-add">+{{ digest.totalAdded }}</span>
         <span v-if="digest.totalRemoved" class="diff-stat-del">-{{ digest.totalRemoved }}</span>
       </span>
@@ -72,7 +73,8 @@ watch(() => visibleFiles.value.map(entry => {
           </span>
           <span v-if="entry.editCount > 1" class="run-edit-repeat" :title="`本次共修改 ${entry.editCount} 次`">×{{ entry.editCount }}</span>
           <span class="run-edit-metrics" title="各次编辑累计行数；展开显示最近一次差异">
-            <template v-if="entry.statsComplete && (entry.added || entry.removed)">
+            <template v-if="entry.added || entry.removed">
+              <span v-if="!entry.statsComplete">已统计</span>
               <span v-if="entry.added" class="diff-stat-add">+{{ entry.added }}</span>
               <span v-if="entry.removed" class="diff-stat-del">-{{ entry.removed }}</span>
             </template>

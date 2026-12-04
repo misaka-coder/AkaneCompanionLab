@@ -60,6 +60,10 @@ class _ActiveTurn:
     activation_epoch: int = 0
 
 
+class TurnAlreadyOccupied(RuntimeError):
+    """An optional idle-only turn lost its race to a real caller."""
+
+
 class TurnCoordinator:
     """One runtime-wide registry shared by desktop, QQ, and the engine.
 
@@ -255,6 +259,20 @@ class TurnCoordinator:
         with self._state_lock:
             return key in self._active
 
+    def idle_admission_reason(self, profile_user_id, session_id) -> str:
+        """Sample direct turns inside the inbox admission transaction. Never invert
+        the stop-listener lock order (coordinator -> database); contention skips."""
+        if not self._state_lock.acquire(blocking=False):
+            return 'control_state_unavailable'
+        try:
+            key = _identity_key(profile_user_id, session_id)
+            active = self._active.get(key)
+            if active and (active.paused or active.stop_requested):
+                return 'target_stopped'
+            return 'target_busy' if self._restart_paused or key in self._async_locks else ''
+        finally:
+            self._state_lock.release()
+
     def mark_tool_activity(self, token: Any) -> bool:
         """Keep a turn steerable between tool batches until finalization."""
         normalized = str(token or "").strip()
@@ -443,12 +461,15 @@ class TurnCoordinator:
         turn_kind: Any = "",
         memory_domain: Any = None,
         accepts_steering: bool = True,
+        only_if_idle: bool = False,
     ):
         key = _identity_key(profile_user_id, session_id)
         with self._state_lock:
             if self._restart_paused:
                 raise RuntimeError("backend_restart_pending")
             entry = self._async_locks.get(key)
+            if only_if_idle and entry is not None:
+                raise TurnAlreadyOccupied('target_busy')
             lock = entry[0] if entry is not None else asyncio.Lock()
             self._async_locks[key] = (lock, (entry[1] if entry is not None else 0) + 1)
         token = ""

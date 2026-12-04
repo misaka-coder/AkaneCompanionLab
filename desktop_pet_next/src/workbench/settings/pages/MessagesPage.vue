@@ -6,10 +6,12 @@
   群聊内容不搬进设置页。
 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref } from "vue";
 import type { SettingsData } from "../data";
 import { maskAccount, readMessagesSettings, runSelfCheck, type MessagesView, type SelfCheckOutcome } from "../messages";
 import QqGroupsSection from "./QqGroupsSection.vue";
+import QqProfileForm from './QqProfileForm.vue';
+import { readQqProfile, qqProfileReason, type QqProfile, type QqProfileInput } from '../qq-profile';
 import {
   QQ_SETUP_ACTIONS,
   describeQqFailure,
@@ -20,6 +22,7 @@ import {
   qqSetupTone,
   readQqNative,
   type QqNativeState,
+  type QqProfileAction,
   type QqSetupAction,
   type QqSetupPort,
 } from "../qq";
@@ -38,21 +41,32 @@ const checking = ref(false);
 const check = ref<SelfCheckOutcome | null>(null);
 const checkError = ref("");
 const qq = ref<QqNativeState | null>(null);
-const qqBusy = ref<QqSetupAction | "">("");
+const qqBusy = ref<QqSetupAction | QqProfileAction | "">("");
+const profile = ref<QqProfile | null>(null);
+const legacy = ref(false);
+const canLaunch = computed(() => legacy.value || (!!profile.value?.enabled && !!profile.value.botQq && !profile.value.requiresRestart));
+let disposed = false;
+onBeforeUnmount(() => { disposed = true; });
 const qqNotice = ref("");
 const qqError = ref("");
 const groupsSectionRef = ref<InstanceType<typeof QqGroupsSection> | null>(null);
 
 // The folder picker stays open as long as the owner takes, so the page names
 // what it is waiting for instead of showing an unexplained spinner.
-const QQ_BUSY_LABEL: Record<QqSetupAction, string> = {
+const QQ_BUSY_LABEL: Record<QqSetupAction | QqProfileAction, string> = {
+  profileStatus: '读取便携配置…', profileSave: '正在保存…', profileDisable: '正在关闭桥接…',
   detect: "检查中…",
   select: "等你在选择框里选目录…",
   start: "正在启动 NapCat…",
   openLogin: "正在启动 NapCat 并等登录页…",
 };
 const busyLabel = computed(() => (qqBusy.value ? QQ_BUSY_LABEL[qqBusy.value] : "本机 NapCat"));
-const qqSteps = computed(() => qqSetupSteps(qq.value));
+const awaitingProfile = computed(() => !!profile.value && !canLaunch.value);
+const qqSteps = computed(() => awaitingProfile.value ? qqSetupSteps(qq.value).slice(0, 1) : qqSetupSteps(qq.value));
+const loginHeadline = computed(() => {
+  if (!awaitingProfile.value || !qq.value?.ok || !qq.value.installed) return qqSetupHeadline(qq.value);
+  return profile.value?.requiresRestart ? '已找到 NapCat，整份实例重启后才会应用新配置。' : '已找到 NapCat；先保存并启用机器人账号，再扫码。';
+});
 
 const ready = computed(() => props.connected && props.data !== null);
 const live = computed(() => view.value);
@@ -84,7 +98,7 @@ async function selfCheck() {
   checkError.value = "";
   check.value = null;
   try {
-    check.value = await runSelfCheck(props.data);
+    check.value = await runSelfCheck(props.data, profile.value?.botQq || live.value?.channel?.botAccount);
   } catch (failure) {
     checkError.value = failure instanceof Error ? failure.message : String(failure ?? "");
   } finally {
@@ -98,12 +112,13 @@ async function selfCheck() {
  */
 async function runQq(action: QqSetupAction) {
   if (!props.qqPort || qqBusy.value) return;
+  if ((action === 'start' || action === 'openLogin') && !canLaunch.value) return;
   qqBusy.value = action;
   qqNotice.value = "";
   qqError.value = "";
   try {
     const native = readQqNative(await props.qqPort.run(action));
-    qq.value = native;
+    if (native.status !== 'cancelled') qq.value = native;
     qqNotice.value = qqActionNotice(action, native);
   } catch (failure) {
     const reason = failure instanceof Error ? failure.message : String(failure ?? "");
@@ -113,10 +128,43 @@ async function runQq(action: QqSetupAction) {
   }
 }
 
+async function readProfileAndDetect() {
+  if (!props.qqPort || qqBusy.value) return;
+  qqBusy.value = 'profileStatus';
+  qqError.value = ''; qqNotice.value = '';
+  try {
+    const raw = await props.qqPort.run('profileStatus');
+    const result = readQqProfile(raw);
+    const reason = qqProfileReason(raw);
+    legacy.value = !result && (reason === 'local_qq_profile_not_managed' || reason === 'local_qq_unknown_action');
+    profile.value = result;
+    if (!result && !legacy.value) { qqError.value = describeQqFailure(reason); return; }
+  } catch {
+    legacy.value = false; profile.value = null;
+    qqError.value = '读不到当前实例的 QQ 配置，请重新检查。'; return;
+  } finally { qqBusy.value = ''; }
+  if (!disposed) await runQq('detect');
+}
+
+async function changeProfile(action: 'profileSave' | 'profileDisable', input?: QqProfileInput) {
+  if (!props.qqPort || !profile.value || qqBusy.value) return;
+  qqBusy.value = action; qqError.value = ''; qqNotice.value = ''; check.value = null;
+  try {
+    const raw = await props.qqPort.run(action, input);
+    const result = readQqProfile(raw);
+    if (!result) { qqError.value = describeQqFailure(qqProfileReason(raw)); return; }
+    profile.value = result;
+    qqNotice.value = action === 'profileDisable' ? '已保存关闭设置。' : '已保存这份便携实例的 QQ 配置。';
+  } catch {
+    profile.value = null;
+    qqError.value = '未收到保存回执，请先点「重新检查」确认当前配置。';
+  } finally { qqBusy.value = ''; }
+}
+
 onMounted(() => {
   load();
   // No connection means no binding to hand the native command, so nothing is asked.
-  if (props.connected && props.qqPort) runQq(QQ_SETUP_ACTIONS.detect);
+  if (props.connected && props.qqPort) void readProfileAndDetect();
 });
 </script>
 
@@ -127,7 +175,7 @@ onMounted(() => {
     <template v-else>
       <div class="summary" :data-tone="live?.tone ?? 'neutral'">
         <div class="summary-head">
-          <h2>她能收到消息吗</h2>
+          <h2>当前运行实例的 QQ 通道配置</h2>
           <button type="button" class="text-button" :disabled="loading" @click="reloadAll">
             {{ loading ? "读取中…" : "重新读取" }}
           </button>
@@ -139,21 +187,17 @@ onMounted(() => {
         <p v-if="error" class="note error" role="alert">{{ error }}</p>
       </div>
 
-      <QqGroupsSection
-        v-if="props.data"
-        ref="groupsSectionRef"
-        :data="props.data"
-        @changed="handleGroupsChanged"
-      />
-
       <section v-if="qqPort" class="block">
         <header class="block-head">
           <h2>QQ 扫码登录</h2>
           <span class="block-meta">{{ busyLabel }}</span>
         </header>
+        <QqProfileForm v-if="profile" :profile="profile" :busy="!!qqBusy || checking" :backend-port="qq?.backendPort ?? null"
+          @save="changeProfile('profileSave', $event)" @disable="changeProfile('profileDisable')" />
+        <strong v-if="profile">② 选择 NapCat 并扫码</strong>
         <p class="verdict">
           <span class="verdict-dot" :data-tone="qqSetupTone(qq)" aria-hidden="true"></span>
-          <strong>{{ qqSetupHeadline(qq) }}</strong>
+          <strong>{{ loginHeadline }}</strong>
         </p>
         <ul v-if="qqSteps.length" class="rows">
           <li v-for="step in qqSteps" :key="step.label" class="list-row">
@@ -165,13 +209,13 @@ onMounted(() => {
           </li>
         </ul>
         <div class="qq-actions">
-          <button type="button" class="text-button" :disabled="!!qqBusy" @click="runQq(QQ_SETUP_ACTIONS.detect)">
+          <button type="button" class="text-button" :disabled="!!qqBusy" @click="readProfileAndDetect">
             重新检查
           </button>
-          <button type="button" class="text-button" :disabled="!!qqBusy" @click="runQq(QQ_SETUP_ACTIONS.select)">
+          <button type="button" class="text-button" :disabled="!!qqBusy || (!profile && !legacy)" @click="runQq(QQ_SETUP_ACTIONS.select)">
             选择 NapCat 目录
           </button>
-          <button type="button" class="text-button" :disabled="!!qqBusy" @click="runQq(QQ_SETUP_ACTIONS.start)">
+          <button type="button" class="text-button" :disabled="!!qqBusy || !canLaunch || !qqLoginEnabled(qq)" @click="runQq(QQ_SETUP_ACTIONS.start)">
             只配置并启动
           </button>
           <!-- Enabled whenever a shell is known: clicking it starts NapCat if
@@ -179,7 +223,7 @@ onMounted(() => {
           <button
             type="button"
             class="primary-button"
-            :disabled="!!qqBusy || !qqLoginEnabled(qq)"
+            :disabled="!!qqBusy || !canLaunch || !qqLoginEnabled(qq)"
             @click="runQq(QQ_SETUP_ACTIONS.openLogin)"
           >
             扫码登录
@@ -193,7 +237,7 @@ onMounted(() => {
         <p class="note">
           这里会先备份、再改 Akane 自己那两项连接；不下载软件，也不会去关你正在用的 QQ。扫码由你完成，不会自动发测试消息。
         </p>
-        <p class="note">拉起脚本和打开登录页都不等于登录成功——扫完码回来「重新检查」，才说明这台 QQ 真的连上了。</p>
+        <p class="note">拉起脚本和打开登录页都不等于登录成功。扫码后点「重新检查」核对连接配置；若仍不匹配，请先退出这份 NapCat，再点「只配置并启动」。然后做下面的通道自检。</p>
       </section>
       <p v-else class="note">
         这个客户端的窗口没有本机 QQ 接入通道，这里只报告后端读到的通道状态。
@@ -233,16 +277,17 @@ onMounted(() => {
 
       <section v-if="live" class="block">
         <header class="block-head">
-          <h2>测一下</h2>
-          <span v-if="check" class="block-meta">{{ check.status }}</span>
+          <h2>{{ profile ? '③ ' : '' }}通道自检</h2>
+          <span class="block-meta">{{ check ? (check.ok ? '自检通过' : '自检未通过') : '尚未自检' }}</span>
         </header>
         <p class="note">
-          会真的去问一次 OneBot，看地址通不通、账号在不在线。不点就不会发任何请求。
+          点击后询问 OneBot 的登录信息和在线状态，不向 QQ 发消息。{{ profile?.requiresRestart ? '先重启整份便携实例，再测新配置。' : '' }}
         </p>
-        <button type="button" class="primary-button" :disabled="checking" @click="selfCheck">
-          {{ checking ? "正在测…" : "现在就测" }}
+        <button type="button" class="primary-button" :disabled="checking || !!qqBusy || (!!profile && !canLaunch) || !live.channel?.enabled" @click="selfCheck">
+          {{ checking ? "正在测…" : "运行通道自检" }}
         </button>
         <p v-if="checkError" class="note error" role="alert">{{ checkError }}</p>
+        <p v-if="check && !check.ok" class="note error" role="alert">{{ check.reason || check.status || '没有读到有效诊断结果。' }}</p>
         <ul v-if="check" class="rows">
           <li v-for="item in check.checks" :key="item.label" class="list-row">
             <span class="list-main">{{ item.label }}</span>
@@ -256,7 +301,10 @@ onMounted(() => {
             <span class="list-meta">{{ check.nickname }}</span>
           </li>
         </ul>
+        <p class="note">真实消息收发：未验证。即使自检通过，也不代表她收到了你的消息或成功回复；请从另一个 QQ 手动发一条私聊并核对回复。</p>
       </section>
+
+      <QqGroupsSection v-if="props.data" ref="groupsSectionRef" :data="props.data" @changed="handleGroupsChanged" />
 
       <section v-if="live && live.overrides.length" class="block">
         <header class="block-head">

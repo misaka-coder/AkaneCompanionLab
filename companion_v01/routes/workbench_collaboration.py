@@ -96,6 +96,7 @@ class _InviteMembers(_RevisionMutation):
 
 class _PostMessage(_Mutation):
     body: StrictStr
+    wake_policy: Literal["all", "sync"] = "all"
     mentions: tuple[StrictStr, ...] = ()
     reply_to_seq: Annotated[int, Field(strict=True, ge=1, le=MAX_JS_INT)] | None = None
     artifact_handles: list[StrictStr] = Field(default_factory=list)
@@ -235,6 +236,7 @@ def build_workbench_collaboration_router(
             request_id=data.request_id,
             body=data.body,
             mentions=data.mentions,
+            wake_policy=data.wake_policy,
             reply_to_seq=data.reply_to_seq,
             artifact_handles=data.artifact_handles,
             conversation_ref=scope.conversation_ref,

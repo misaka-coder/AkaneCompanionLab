@@ -10,12 +10,14 @@ import time
 from typing import Any
 
 from ...conversation.private.scope import memory_scope
+from ...skills.requested import normalize_requested_skills
 from ..contracts import _PROMPT_CONTEXT_KIND_PREFIX
 
 PREFIX = "prompt-context:tool-instructions:"
 BOOKMARK_PREFIX = "prompt-context:memory-bookmark:"
 OUTPUT_PROTOCOL_PREFIX = "prompt-context:output-protocol:"
 GOAL_SNAPSHOT_PREFIX = "prompt-context:goal:"
+CUSTOM_PROMPT_PREFIX = "prompt-context:workbench-preferences:"
 KIND = f"{_PROMPT_CONTEXT_KIND_PREFIX}.tool_instructions"
 BOOKMARK_KIND = f"{_PROMPT_CONTEXT_KIND_PREFIX}.memory_bookmark"
 OUTPUT_PROTOCOL_KIND = f"{_PROMPT_CONTEXT_KIND_PREFIX}.output_protocol"
@@ -32,10 +34,17 @@ def bookmark_scope_key(namespace) -> str:
                                     separators=(",", ":")).encode()).hexdigest()[:24]
 
 
-def instructions_visible(source_ids, *, generation: int, client_mode: str = "", bookmark_scope: str = "") -> bool:
+def instructions_visible(source_ids, *, generation: int, client_mode: str = "", bookmark_scope: str = "",
+                         custom_prompt_scope: str = "") -> bool:
     """Only current-generation runtime context instructions; other evidence is untouched."""
     for source in source_ids:
         source = str(source)
+        if source.startswith(CUSTOM_PROMPT_PREFIX):
+            parts = source[len(CUSTOM_PROMPT_PREFIX):].split(":")
+            if (client_mode != "desktop_pet" or not custom_prompt_scope or not bookmark_scope
+                    or len(parts) != 4 or parts[:3] != [str(generation), bookmark_scope, custom_prompt_scope]):
+                return False
+            continue
         prefix = next(
             (
                 value
@@ -68,6 +77,12 @@ def _instruction_body(document: dict[str, Any]) -> str | None:
     Their final text is already rendered and budgeted; do not JSON-wrap it again.
     Legacy per-tool documents retain their existing representation.
     """
+    if document.get("kind") == "workbench_skill_choice":
+        try:
+            skills = normalize_requested_skills(document.get("skills"))
+        except ValueError:
+            return None
+        return "本次任务请使用所选技能：" + "、".join(skills) + "。" if skills else None
     if document.get("kind") == "capability_bundle":
         members = document.get("members")
         content = document.get("content")

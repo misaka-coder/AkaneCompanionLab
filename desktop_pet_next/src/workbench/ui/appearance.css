@@ -1,3 +1,5 @@
+@import './diff-palettes.css';
+
 /* V10 palette source: archived palettes-v10.css, declarations retained.
    Scope moved from body to :root for teleported dialogs; --shadow renamed because
    legacy production dialogs consume a shadow COLOR rather than a full shadow. */

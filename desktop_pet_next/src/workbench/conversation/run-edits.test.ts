@@ -85,4 +85,13 @@ describe("summarizeRunEdits", () => {
     expect(digest?.files[1].statsComplete).toBe(false);
     expect(digest?.files[2].statsComplete).toBe(false);
   });
+
+  it('accumulates event counts for repeated edits even when previews are truncated or still paged', () => {
+    const events = [ [40, 10], [3, 7] ].map(([add, del], i) => ({sequence:i+1, run_id:'r', type:'file_change', at:1000,
+      content_length:9000, data:{path:'a.ts', operation:'update', truncated:!!i, text:'--- a/', added_lines:add, removed_lines:del}}));
+    const {messages} = projectEvents(events, {id:'s', name:'test', speaker:'test', kind:'agent', archived:false, status:'completed', model:''});
+    expect(summarizeRunEdits(messages)).toMatchObject({totalAdded:43,totalRemoved:17,statsComplete:true, files:[{editCount:2}]});
+    const mixed = [...messages,editMsg('e3','a.ts','',{},{previewUnavailable:'binary'})];
+    expect(summarizeRunEdits(mixed)).toMatchObject({totalAdded:43,totalRemoved:17,statsComplete:false, files:[{editCount:3}]});
+  });
 });

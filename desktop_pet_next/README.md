@@ -65,6 +65,8 @@ npm run tauri -- dev
 
 ### 原生命令与角色文件
 
+书桌「另存为」：`src/workbench/transport/file-actions.ts` → Rust `workspace_files/downloads.rs`，沿当前书桌身份和鉴权下载，拒绝重定向，核对实例、大小、MIME 与 SHA-256 后进入 `workspace_files/saved_files.rs`。Windows 阻塞线程显示原生保存框、使用系统同名覆盖确认，取消不写文件；成功回执提供实际路径。「保存到桌面」保留原导出与自动避重名逻辑。「打开所在位置」只接受书桌近期已成功保存的路径，不重新下载或定位临时缓存。定向测试：`cargo test workspace_files::`（在 `src-tauri` 中运行）与 `npx vitest run src/workbench/transport/file-actions.test.ts`；原生弹窗外观与 Explorer 仍需 Windows 手工验收。
+
 `src-tauri/src/main.rs` 注册命令，`startup.rs` 管界面初始化，`desktop_connection/device_runtime.rs` 管无界面设备运行。运行目录/配置在 `runtime/`；状态持久化与角色激活在 `pet_state/persistence.rs`；HTTP 实例验证与管理请求在 `backend/`。工作区上传/下载在 `workspace_files/{imports,downloads}.rs`，导出发布及命名冲突在 `local_files/exports.rs`；系统媒体执行/结果确认在 `native_system/media/`，窗口位置在 `pet_windows/placement.rs`。设备握手、会话和准入在 `desktop_connection/{handshake,session,validation}.rs`，协议声明在 `contracts.rs`。
 
 角色包文件状态归 `character_packs/`：`paths.rs` 校验安全相对路径，`storage.rs` 独占创建本次临时文件，写入完成后替换，失败只清理本次文件，旧格式在成功替换后清理。归档读/校验/安装/导出在 `archive_*.rs`，身份与设定在 `authoring.rs`、`profile.rs`，资料库在 `context_libraries.rs`，立绘读写、编辑和校准在 `portrait_*.rs`、`appearance.rs`。这些原生命令由工坊调用；真实目录、平台动作及设备效果的验收独立于浏览器 fixture。

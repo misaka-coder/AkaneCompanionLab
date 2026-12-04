@@ -123,7 +123,7 @@ class BranchCompactionTests(unittest.TestCase):
         self.assertNotIn('EDIT-EXCLUDED', str(rows))
         self.assertNotIn('FUTURE-EXCLUDED', str(rows))
         context = child.build_context_projection(provider_profile='openai_chat')
-        self.assertIn('actual rendered task', str(context.payloads))
+        self.assertIn('Please develop fixture', str(context.payloads))
         self.assertNotIn('EDIT-EXCLUDED', str(context.payloads))
         self.assertNotIn('FUTURE-EXCLUDED', str(context.payloads))
         self.assertTrue(all(entry['seq_no'] < snapshot['before_seq'] for entry in rows))
@@ -131,14 +131,12 @@ class BranchCompactionTests(unittest.TestCase):
     def test_completed_working_compaction_preserves_strict_raw_branch_prefix(self):
         self.tools(body='verified raw evidence ' * 2000)
         context, payloads = self.context()
-        self.capture(context, payloads)
-        self.llm._create_completion.return_value = prefix_fixture.CompletionStream(
-            '{"summary":"SUMMARY-ONLY-SENTINEL"}')
+        prefix_fixture.measure_main(self, context, payloads, tokens=self.system.config.tool_card_input_token_trigger)
         result = self.manager.compact_due_sync(provider_profile='openai_chat', **self.scope)
         self.assertTrue(result['ok'], result)
-        self.assertEqual(result['stats']['working_status'], 'committed', result)
+        self.assertEqual(result['stats']['compaction_stage'], 'tool_cards', result)
         self.assertIs(self.llm._create_completion.call_args.kwargs['payload']['stream'], True)
-        self.assertIn('SUMMARY-ONLY-SENTINEL', str(self.manager.build_context_surface(
+        self.assertIn('compact_reloadable', str(self.manager.build_context_surface(
             provider_profile='openai_chat',current_source_id='input',**self.scope)))
         self.close_input('input','past answer')
         self.next_input('edit','EDIT-EXCLUDED')
@@ -153,8 +151,8 @@ class BranchCompactionTests(unittest.TestCase):
         self.assert_raw_prefix(snapshot)
 
     def test_completed_ordinary_compaction_cannot_lend_future_summary_to_branch(self):
-        self.system.config.working_token_trigger = 999999
-        self.tools(body='verified raw evidence ' * 2000)
+        # Short evidence stays verbatim: history (not the large-tool-card stage) is due.
+        self.tools(body='verified raw evidence')
         context, payloads = self.context()
         self.capture(context, payloads)
         self.close_input('input','past answer')
@@ -169,7 +167,9 @@ class BranchCompactionTests(unittest.TestCase):
         before = capture_branch_prefix(self.manager,coordinates=self.scope,source_id='edit')
         self.llm._create_completion.return_value = prefix_fixture.CompletionStream(
             '{"diary_summary":"SUMMARY-ONLY-SENTINEL FUTURE-EXCLUDED"}')
-        self.system.config.raw_token_trigger = 100
+        prefix_fixture.seed_closed_history(self,current_source_id=prefix_fixture.open_dialogue(
+            self,source_id='later',text='new measured turn',timestamp=110))
+        prefix_fixture.measure_history_fixture(self)
         result = self.manager.compact_due_sync(provider_profile='openai_chat', **self.scope)
         self.assertTrue(result['ok'], result)
         self.assertIs(self.llm._create_completion.call_args.kwargs['payload']['stream'], True)
@@ -258,6 +258,87 @@ class WorkbenchBranchTests(unittest.IsolatedAsyncioTestCase):
         seq=self.workbench.record(self.scope,'','run','assistant','final',{'text':'not user'},'not user')['sequence']
         self.assertEqual((await self.post('/branches',event_id=f'event:{seq}',text='new',request_id='not-human')).status_code,400)
 
+    async def test_fork_after_is_inclusive_idle_idempotent_and_no_future_notes(self):
+        # Display/admission order need not match the original memory commit order.
+        early=self.workbench.record(self.scope,'','run-future','queued','input',{'message_id':'future','text':'EARLY_FUTURE'},'EARLY_FUTURE')['sequence']
+        process=self.workbench.record(self.scope,'','run-future','preview','speech_segment',{'text':'LATE_PREVIEW'},'LATE_PREVIEW')['sequence']
+        seq=self.source(); system=self.manager._get_system(**self.coords,warm_index=False)
+        system.update_turn_metadata('edit-me', {'topic_terms':['LATER_TAG']})
+        future=self.workbench.record(self.scope,'','run-next','input:future','input',{'message_id':'future'},'future')['sequence']
+        body=dict(mode='fork_after',event_id=f'event:{seq}',request_id='inclusive')
+        response=await self.post('/branches',**body); self.assertEqual(response.status_code,200,response.text)
+        result=response.json(); agent=result['agent_id']; self.assertFalse(result['duplicate']); self.assertNotIn('run_id',result)
+        self.assertTrue((await self.post('/branches',**body)).json()['duplicate'])
+        self.assertEqual(self.agent_inputs,[])
+        visible=(await self.get('/events',agent_id=agent,after=0,limit=200)).json()['events']
+        self.assertIn(seq,[e['sequence'] for e in visible]); self.assertNotIn(future,[e['sequence'] for e in visible])
+        for hidden in (early,process):
+            self.assertNotIn(hidden,[e['sequence'] for e in visible])
+            self.assertEqual((await self.get(f'/content/{hidden}',agent_id=agent)).status_code,400)
+        nested=await self.post('/branches',mode='fork_after',agent_id=agent,event_id=f'event:{seq}',request_id='ancestor-cut')
+        self.assertEqual(nested.status_code,409,nested.text)
+        child=self.manager._get_system(profile_user_id=agent,session_id=agent,character_pack_id='',warm_index=False)
+        rows=child.store.get_messages_by_time_range(namespace=child.namespace)
+        self.assertEqual(len(rows),3); self.assertEqual(rows[-1]['source_id'],'edit-me'); self.assertNotIn('LATER_TAG',str(rows))
+        wrong=await self.post('/branches',**{**body,'event_id':f'event:{future}'}); self.assertEqual(wrong.status_code,400)
+        missing=self.workbench.record(self.scope,'','run-next','final','final',{'text':'no anchor'},'no anchor')['sequence']
+        self.assertEqual((await self.post('/branches',mode='fork_after',event_id=f'event:{missing}',request_id='missing')).status_code,409)
+        self.assertEqual((await self.post('/branches',**body,text='must not send')).status_code,400)
+
+    async def test_fork_after_final_keeps_native_final_and_not_next_input(self):
+        self.source(); system=self.manager._get_system(**self.coords,warm_index=False)
+        raw=system.store.get_messages_by_time_range(namespace=system.namespace)
+        event=self.workbench.record(self.scope,'','run-old','display-final','final',{
+            'status':'completed','text':'输出 编辑前正文','fork_after_source_id':raw[3]['source_id']},'输出 编辑前正文')['sequence']
+        response=await self.post('/branches',mode='fork_after',event_id=f'event:{event}',request_id='final-cut')
+        self.assertEqual(response.status_code,200,response.text)
+        agent=response.json()['agent_id']; child=self.manager._get_system(profile_user_id=agent,session_id=agent,character_pack_id='',warm_index=False)
+        self.assertEqual([r['source_id'] for r in child.store.get_messages_by_time_range(namespace=child.namespace)],
+                         [r['source_id'] for r in raw[:4]])
+        self.assertIn(event,[e['sequence'] for e in (await self.get('/events',agent_id=agent,after=0)).json()['events']])
+
+    async def test_prefix_projects_only_desktop_dialogue_and_the_attested_cut_final(self):
+        import json
+        import sqlite3
+        system = self.manager._get_system(**self.coords, warm_index=False)
+        core = self.manager._memcore_module
+        for name, kind, actor, channel in [
+            ('desktop','message.user',self.scope.actor,'desktop'),
+            ('qq','message.user',self.scope.actor,'qq_private'),
+            ('other','message.user','desktop:another','desktop'),
+            ('host','event.host_turn',None,None),
+            ('selected-host','event.host_turn',None,None),
+            ('future','message.user',self.scope.actor,'desktop')]:
+            handle = system.begin_turn(stimuli=[core.TimelineEntryInput(source_id=name, kind=kind,
+                origin='user' if actor else 'environment',turn_role='stimulus',semantic_text='input:'+name,
+                actor=core.Actor(stable_id=actor, display_name='actor') if actor else None,
+                payload={'channel':channel,'message_id': name, 'private_blob':'NOT DISPLAYABLE'},timestamp=100)])
+            result = system.complete_turn(turn_id=handle.turn_id,semantic_text='final:'+name,
+                provider_output_raw='<line say="reading">RAW-WIRE-ONLY</line>',timestamp=100)
+            self.assertTrue(result.completed)
+            if name=='selected-host':
+                cut = result.final_entry.source_id
+        event = self.workbench.record(self.scope,'','host-selected','final','final',{
+            'status':'completed','fork_after_source_id':cut,'text':'final:selected-host'},'final:selected-host')
+        receipt = await self.post('/branches', mode='fork_after', event_id=f"event:{event['sequence']}",request_id='prefix-projection')
+        self.assertEqual(receipt.status_code,200,receipt.text)
+        child = receipt.json()['agent_id']
+        async def history(**params):
+            return await self.get('/history',agent_id=child,view='fork_prefix',**params)
+        page = (await history()).json()
+        self.assertEqual([r['content'] for r in page['messages']], ['input:desktop','final:desktop','final:selected-host'])
+        self.assertNotIn('RAW-WIRE',str(page)); self.assertNotIn('NOT DISPLAYABLE',str(page))
+        self.assertFalse(page['has_more'])
+        # A child rewrite or a corrupted/mismatched manifest cannot lend post-cut text to the frozen page.
+        manifest, database = self.manager._branch_paths((child,child,''))
+        from contextlib import closing
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE messages SET content='rewritten' WHERE source_id=?",(cut,))
+        self.assertEqual([r['content'] for r in (await history()).json()['messages']], ['input:desktop','final:desktop'])
+        saved = json.loads(manifest.read_text())
+        manifest.write_text(json.dumps({**saved,'through_seq':saved['through_seq']+1}),encoding='utf-8')
+        self.assertEqual((await history()).status_code,400)
+
     async def test_display_and_content_follow_exact_prefix_including_nested_edits(self):
         past = self.workbench.record(self.scope, '', 'past-run', 'old', 'input',
             {'message_id': 'old', 'text': '此前事实'}, '此前事实')['sequence']
@@ -294,13 +375,15 @@ class WorkbenchBranchTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_human_input_can_restart_with_its_earlier_history(self):
         self.source()
         rows = [self.engine.store.add_message(**self.coords, role='user', content=text, source_id=sid)
-            for sid, text in [('old', '更早正文'), ('edit-me', '历史正文'), ('future', '不应继承')]]
-        response = await self.post('/branches', event_id=f"history:{rows[1]['seq_no']}",
+            for sid, text in [('old', '更早正文'), ('missing1','host only'), ('missing2','host only'),
+                              ('edit-me', '历史正文'), ('future', '不应继承')]]
+        response = await self.post('/branches', event_id=f"history:{rows[3]['seq_no']}",
             text='改写历史正文', request_id='legacy-edit')
         self.assertEqual(response.status_code, 202, response.text)
         agent = response.json()['agent_id']
-        history = (await self.get('/history', agent_id=agent)).json()['messages']
-        self.assertEqual([row['source_id'] for row in history], ['old'])
+        page = (await self.get('/history', agent_id=agent,limit=1)).json()
+        self.assertFalse(page['has_more']); self.assertIsNone(page['next_before_seq'])
+        self.assertEqual([row['source_id'] for row in page['messages']], ['old'])
         visible = (await self.get('/events', agent_id=agent, after=0)).json()['events']
         self.assertNotIn('编辑前正文', str(visible))
 

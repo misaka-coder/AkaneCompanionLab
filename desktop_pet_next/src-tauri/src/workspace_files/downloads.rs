@@ -15,6 +15,7 @@ use crate::workspace_files::routes::{is_safe_artifact_handle, verified_workspace
 #[tauri::command]
 pub(crate) async fn open_workspace_item(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     backend_url: String,
     bot_id: String,
     handle: String,
@@ -40,9 +41,13 @@ pub(crate) async fn open_workspace_item(
     }
     if !matches!(
         action.as_str(),
-        "open" | "reveal" | "save_desktop" | "stage" | "copy_path"
+        "open" | "reveal" | "save_desktop" | "save_as" | "stage" | "copy_path"
     ) {
         return Err("unknown_workspace_action".to_string());
+    }
+    let desk = workbench.unwrap_or(false) && window.label() == "workbench";
+    if action == "save_as" && !desk {
+        return Err("workbench_required".into());
     }
     let mut content_url = verified_workspace_base_url(&app, &backend_url, &bot_id).await?;
     {
@@ -66,6 +71,7 @@ pub(crate) async fn open_workspace_item(
             .append_pair("agent_id", agent_id.as_deref().unwrap_or(""));
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| format!("reqwest_build: {}", e))?;
@@ -151,9 +157,20 @@ pub(crate) async fn open_workspace_item(
     if actual_hash != expected_hash {
         return Err("artifact_hash_mismatch".to_string());
     }
+    if action == "save_as" {
+        // Only a native dialog can supply this path. Write the verified bytes, not a shared cache file.
+        return tauri::async_runtime::spawn_blocking(move || {
+            super::saved_files::save_as(&bytes, || {
+                super::saved_files::choose_target(&window, &actual_name)
+            })
+        })
+        .await
+        .map_err(|_| "save_task_failed".to_string())?;
+    }
     let cache_dir = desktop_runtime_cache_dir("workspace_items")?;
     let safe_seg = sanitize_file_name(&handle);
-    let item_dir = cache_dir.join(&safe_seg);
+    // Handle names repeat across sessions. Isolate staged versions by their verified contents.
+    let item_dir = cache_dir.join(&safe_seg).join(&actual_hash);
     fs::create_dir_all(&item_dir).map_err(|e| e.to_string())?;
     let staged_path = item_dir.join(&actual_name);
     write_bytes_atomic_with_cleanup(&staged_path, &bytes, &[])?;
@@ -176,6 +193,9 @@ pub(crate) async fn open_workspace_item(
             })
             .await
             .map_err(|e| format!("export_task: {}", e))??;
+            if desk {
+                super::saved_files::remember_saved(&result.path);
+            }
             Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
         }
         "stage" => Ok(serde_json::json!({

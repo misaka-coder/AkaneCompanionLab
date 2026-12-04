@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from companion_v01.jobs.contracts import HostJobOwner
+from .branch_projects import agent_selections, catalog_root
 
 
 @dataclass(frozen=True)
@@ -73,22 +74,21 @@ class WorkbenchSessions:
         project_scope = service.scope_for(profile_user_id=scope.profile, session_id=scope.session,
             client_mode="desktop_pet", actor_stable_id=scope.actor, actor_profile_user_id=scope.profile,
             working_agent=True)
-        keys = {item["agent_id"]: project_scope.for_agent(item["agent_id"]).selection_key for item in agents}
-        selections = service.store.get_project_workspace_selections(selection_keys=list(keys.values()))
         records = {row["workspace_id"]: row for row in service.store.list_project_workspaces(
             owner_kind=project_scope.owner_kind, owner_id=project_scope.owner_id,
             actor_scope=project_scope.actor_scope, include_archived=True)}
+        selections = agent_selections(service, scope, project_scope,
+            {item['agent_id']: item['project_binding']['working_directory'] for item in agents}, records=records.values())
         for item in agents:
             binding = item.pop("project_binding")
-            selection_known = keys[item["agent_id"]] in selections
+            selection_known = item['agent_id'] in selections
             # No row is legacy/unknown, not proof of an explicit close. An empty
             # row is authoritative and must never revive a Jobs project ID.
-            project_id = selections.get(keys[item["agent_id"]], "")
+            project_id = selections.get(item['agent_id'], "")
             record = records.get(project_id)
             directory = binding["working_directory"]
             if record:
-                directory = (str(record["host_root_path"]) if record["root_kind"] == "host_bound"
-                    else str(Path(service.execution_workspace_root) / record["root_relpath"]))
+                directory = str(catalog_root(service, record))
             running = binding["running_directory"]
             item["project_summary"] = {
                 "available": selection_known and (not project_id or bool(record and record["state"] == "active")),

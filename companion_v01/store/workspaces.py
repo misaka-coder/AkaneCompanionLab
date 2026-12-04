@@ -176,6 +176,13 @@ class WorkspaceStoreMixin:
                 + ",".join("?" for _ in keys) + ")", keys).fetchall()
         return {str(row["selection_key"]): str(row["workspace_id"]) for row in rows}
 
+    def initialize_project_workspace_selections(self, selections: dict[str, str]) -> None:
+        """An inherited choice can initialize, never replace, a child's selection."""
+        with self._connect() as conn:
+            conn.executemany("""INSERT INTO project_workspace_selections (selection_key, workspace_id, updated_at)
+                VALUES (?, ?, ?) ON CONFLICT(selection_key) DO NOTHING""",
+                [(key, workspace_id, int(time.time())) for key, workspace_id in selections.items()])
+
     def get_project_workspace_selection(self, *, selection_key: str) -> str:
         with self._connect() as conn:
             row = conn.execute(

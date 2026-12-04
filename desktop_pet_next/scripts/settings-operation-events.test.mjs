@@ -20,6 +20,17 @@ function fixture(t) {
   return { app, events, byOperation, platform: env.platform };
 }
 
+test("only an explicit boolean grants screen observation", async t => {
+  const { app, byOperation } = fixture(t);
+  const normalize = value => app.controllers.persistence.normalizeState({ screenVisionEnabled: value }).screenVisionEnabled;
+  for (const value of [undefined, false, "false", "true", 1]) assert.equal(normalize(value), false);
+  assert.equal(normalize(true), true);
+  const result = await app.controllers.settings.handleSettingsCommand({ command: "setScreenVisionEnabled", operationId: "invalid", value: "false" });
+  assert.equal(result.ok, false);
+  assert.match(byOperation.get("invalid").settingsCommandResult.reason, /screen_vision_boolean_required/);
+  assert.equal(app.state.screenVisionEnabled, false);
+});
+
 test("real main-window commands each emit their own result before a coalesced snapshot", async t => {
   const { app, events, byOperation } = fixture(t);
   const requests = [

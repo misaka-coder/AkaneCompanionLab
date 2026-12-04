@@ -34,6 +34,7 @@ class InboxSettlementMixin:
             connection.execute(
                 "UPDATE session_inbox_items SET status='cancelled',last_error='user_stop',"
                 "updated_at=?,completed_at=? WHERE item_id=?", (now, now, item.item_id))
+            self._fence_auto_wakes(connection, item.session_key)
             cancelled = connection.execute("SELECT * FROM session_inbox_items WHERE item_id=?",
                 (item.item_id,)).fetchone()
         return {"ok": True, "status": "cancelled", "reason": "desktop_input_cancelled",

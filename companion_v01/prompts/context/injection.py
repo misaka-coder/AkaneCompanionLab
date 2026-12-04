@@ -118,6 +118,11 @@ def _capability_reload_hint(context: InjectionContext) -> dict[str, Any] | None:
     return prepare_capability_reload_hint(context.projection, context.exposure)
 
 
+def _custom_prompt_tail(context: InjectionContext) -> dict[str, Any] | None:
+    text = context.projection.provider_projection.get('custom_prompt_tail')
+    return {'role': 'user', 'content': text, '_placement': 'tail'} if text else None
+
+
 def _tool_card_handoff(context: InjectionContext) -> dict[str, Any] | None:
     if not (context.include_tool_card_handoff and context.projection.projection_authoritative):
         return None
@@ -130,6 +135,8 @@ def _tool_card_handoff(context: InjectionContext) -> dict[str, Any] | None:
 
 
 CONTEXT_INJECTIONS: tuple[ContextInjection, ...] = (
+    ContextInjection(key="custom_prompt_tail", lifecycle="live_tail", placement="tail", producer=_custom_prompt_tail,
+                     invalidation="只在无可写回合锚点的本次请求展示偏好变更"),
     ContextInjection(
         key="workspace_notice",
         lifecycle="live_tail",

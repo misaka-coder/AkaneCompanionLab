@@ -33,6 +33,8 @@ def is_desktop_conversation_path(path: str, method: str) -> bool:
     collaboration = _COLLABORATION_PATHS.get(method)
     if collaboration is not None and collaboration.fullmatch(path):
         return True
+    if path == "/workbench/custom-prompts" and method in {"GET", "POST"}:
+        return True
     if method == "GET" and path in {"/workbench/memory/conversations", "/workbench/memory/cards",
                                     "/workbench/memory/card", "/workbench/memory/sources"}:
         return True

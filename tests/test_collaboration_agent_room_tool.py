@@ -218,6 +218,23 @@ class AgentRoomToolAndExposureTests(unittest.TestCase):
                 self.assertEqual("reply_to_seq" in normalized, "reply_to_seq" in extra)
         self.assertIsNotNone(self.handler.argument_error({**call, "reply_to_seq": None}))
 
+    def test_member_posts_broadcast_without_synthetic_mentions(self):
+        def call(action, key, **args):
+            result = self.handler.execute(call={"type": "agent_room", "action": action, **args}, context=self._role_ctx(key)).capability_result
+            self.assertFalse(result.is_error, result.reason)
+            return result.value
+        room = call("create", "group", title="handoff", participants=["human", self.agent_id])["room_id"]
+        members = call("info", "members", room_id=room)["members"]
+        human = next(m['membership_id'] for m in members if m['participant_ref']=='human')
+        child = next(m['membership_id'] for m in members if m['participant_ref']==self.agent_id)
+        def send(key, **args):
+            return call('post', key, room_id=room, body='note', **args).get('wakes', [])
+        self.assertEqual(send('default'), [])
+        self.assertEqual([w['membership_id'] for w in send('broadcast', wake_policy='all')], [child])
+        self.assertEqual([(w['membership_id'], w['status']) for w in send('mention', wake_policy='all', mentions=[human])], [(human,'not_requested')])
+        self.assertEqual([w['membership_id'] for w in send('mention-wins', wake_policy='sync', mentions=[child])], [child])
+        self.assertIsNotNone(self.handler.argument_error({'type':'agent_room','action':'post','body':'hi','wake_policy':'wrong'}))
+
     def test_all_11_actions_validation_finish_turn_and_qq_fail_closed(self):
         # Argument validation checks
         self.assertTrue(self.handler.argument_error({"type": "agent_room", "action": "read", "room_id": "r1",

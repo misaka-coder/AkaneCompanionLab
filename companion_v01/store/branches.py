@@ -61,3 +61,19 @@ class BranchStoreMixin:
             data['data'] = json.loads(data.pop('data_json'))
             result.append(data)
         return result
+
+    def legacy_fork_directories(self, *, profile_user_id, session_id, character_pack_id, agent_ids):
+        """Only a ready, directory-only node fork is evidence of an inherited root."""
+        if not agent_ids:
+            return {}
+        if len(agent_ids) > 50:
+            raise ValueError('branch_metadata_batch_too_large')
+        with self._connect() as conn:
+            rows = conn.execute("""SELECT agent_id, json_extract(snapshot_json,'$.directory') AS directory
+                FROM conversation_branches WHERE profile=? AND session=? AND character=? AND status='ready'
+                AND agent_id IN (""" + ','.join('?' for _ in agent_ids) + """)
+                AND json_extract(data_json,'$.mode')='fork_after'
+                AND json_extract(snapshot_json,'$.mode')='fork_after'
+                AND json_type(snapshot_json,'$.project_id') IS NULL""",
+                (profile_user_id, session_id, character_pack_id, *agent_ids)).fetchall()
+        return {row['agent_id']: row['directory'] for row in rows if isinstance(row['directory'], str)}

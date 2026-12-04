@@ -24,6 +24,10 @@ try {
   });
   await page.goto(`${server.resolvedUrls.local[0]}workbench.html?demo=1`, { waitUntil: 'domcontentloaded', timeout: 60000 });
   const open = page.getByRole('button', { name: '外观设置', exact: true });
+  // Leave a real resource diff mounted behind the dialog to compare its rendered styles.
+  await page.locator('.tool-entry summary').filter({ hasText: '修改文件' }).click();
+  await page.getByRole('button', { name: '查看差异' }).click();
+  await page.locator('.diff-row.added').first().waitFor();
   await open.click();
   const dialog = page.getByRole('dialog', { name: '书桌外观' });
   await dialog.waitFor();
@@ -34,6 +38,8 @@ try {
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '关闭外观设置');
   const matrix = [], palettes = { character: '暖米金', sage: '雾白鼠尾草', blue: '月白雾蓝', rose: '浅砂灰玫瑰' };
+  const diffChoice = dialog.getByRole('combobox', { name: '差异配色' });
+  assert.equal(await diffChoice.inputValue(), 'theme');
   for (const theme of ['light', 'dark']) {
     await dialog.getByLabel('日夜模式').selectOption(theme);
     for (const [palette, name] of Object.entries(palettes)) {
@@ -47,6 +53,24 @@ try {
       assert.ok(Object.values(result.tokens).every(Boolean));
       assert.equal(result.tokens['md-aside'], theme === 'light' ? '#77506c' : '#d6b3d0');
       matrix.push(result);
+      const pairs = new Set();
+      for (const diff of ['theme', 'coast', 'orchid', 'berry', 'graphite']) {
+        await diffChoice.selectOption(diff);
+        const colors = await page.evaluate(() => {
+          const style = sel => getComputedStyle(document.querySelector(sel));
+          const rows = ['added', 'removed'].map(k => style('.diff-row.' + k).backgroundColor);
+          const previews = ['add', 'del'].map(k => style('.diff-preview-' + k));
+          return { rows, preview: previews.map(s => s.backgroundColor), inks: previews.map(s => s.color),
+            counts: ['add', 'remove'].map(k => style('.diff-' + k + '-count').color),
+            status: ['success', 'danger'].map(k => style(':root').getPropertyValue('--' + k).trim()) };
+        });
+        assert.deepEqual(colors.rows, colors.preview);
+        assert.deepEqual(colors.counts, colors.inks);
+        assert.deepEqual(colors.status, [result.tokens.success, result.tokens.danger]);
+        assert.notEqual(colors.rows[0], colors.rows[1]);
+        pairs.add(colors.rows.join('/'));
+      }
+      assert.equal(pairs.size, 5, `${theme}/${palette}: five distinct diff palettes`);
     }
   }
   for (const theme of ['light', 'dark']) {
@@ -102,7 +126,8 @@ try {
   assert.ok(!/blob:|data:|day-custom|night-custom/.test(saved));
   const parsedSaved = JSON.parse(saved);
   assert.equal(parsedSaved.background, 'local');
-  assert.deepEqual(Object.keys(parsedSaved).sort(), ['background', 'blur', 'focus', 'mask', 'palette', 'strength']);
+  assert.deepEqual(Object.keys(parsedSaved).sort(), ['background', 'blur', 'diffPalette', 'focus', 'mask', 'palette', 'strength']);
+  assert.equal(parsedSaved.diffPalette, 'graphite');
   await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' });
   assert.equal(await open.evaluate(el => document.activeElement === el), true);
   // Closing/reopening keeps both wallpapers; full page reload restores them from IndexedDB.
@@ -111,6 +136,7 @@ try {
   await page.reload();
   await page.waitForFunction(() => document.documentElement.dataset.deskBackground === 'local');
   await open.click();
+  assert.equal(await diffChoice.inputValue(), 'graphite');
   assert.equal(await dialog.getByLabel('日夜模式').inputValue(), 'dark');
   assert.equal(await page.evaluate(() => document.documentElement.dataset.palette), 'rose');
   await dialog.locator('.appearance-slot-card[data-slot="light"]').getByText('day-custom.png', { exact: true }).waitFor();

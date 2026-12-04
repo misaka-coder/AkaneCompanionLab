@@ -12,9 +12,10 @@ import yaml from "highlight.js/lib/languages/yaml";
 import rust from "highlight.js/lib/languages/rust";
 import go from "highlight.js/lib/languages/go";
 import cpp from "highlight.js/lib/languages/cpp";
+import diff from "highlight.js/lib/languages/diff";
 
 for (const [name, language] of Object.entries({ python, javascript, typescript, json, xml, css, bash,
-  powershell, sql, yaml, rust, go, cpp })) hljs.registerLanguage(name, language);
+  powershell, sql, yaml, rust, go, cpp, diff })) hljs.registerLanguage(name, language);
 
 const extensions: Record<string, string> = {py: "python", js: "javascript", mjs: "javascript", cjs: "javascript",
   jsx: "javascript", ts: "typescript", tsx: "typescript", html: "xml", htm: "xml", svg: "xml", vue: "xml",

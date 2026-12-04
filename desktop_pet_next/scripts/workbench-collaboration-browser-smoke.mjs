@@ -177,6 +177,14 @@ const api = {
   },
   async postMessage(roomId, body) {
     calls.push({ op: 'postMessage', roomId, body });
+    if (window.__holdNextPost) {
+      window.__holdNextPost = false;
+      await new Promise(resolve => { window.__releasePost = resolve; });
+    }
+    if (window.__failNextPost) {
+      window.__failNextPost = false;
+      throw Error('未收到确认');
+    }
     const room = rooms.get(roomId);
     const evs = eventsByRoom.get(roomId);
     room.last_seq += 1;
@@ -295,9 +303,12 @@ const shellHost = `(() => {
   window.appendPeer('收到');
   window.__WORKBENCH_TEST_HOST__ = {
     load: async () => ({backendUrl:'http://fixture.invalid', instanceId:'test', boundBotId:'one', profileUserId:'owner', sessionId:'desktop', characterPackId:'cecilia'}),
-    fetch: async input => {
+    fetch: async (input, init) => {
       const url = new URL(input), path = url.pathname.split('/workbench/')[1];
       const query = Object.fromEntries(url.searchParams);
+      if (init?.method === 'POST' && path === 'collaboration/rooms/' + rid + '/messages') {
+        return Response.json(await api.postMessage(rid, JSON.parse(init.body)));
+      }
       const reads = {
         sessions: () => ({character:{name:'塞西莉亚'}, sessions:[]}),
         state: () => ({status:'idle', recovery:{}}), events: () => ({events:[], cursor:0}),
@@ -443,6 +454,17 @@ try {
   await page.goto(`${baseUrl}workbench.html?test=1&rooms=1`, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.locator('.workbench.is-rooms-mode .desk-navigation-rail').waitFor();
   await verifyShellLayout(page);
+  // Real live-state and HTTP JSON projection, including the quoted message.
+  await page.locator('.wake-policy').focus();
+  await page.keyboard.press('Space');
+  await page.locator('.room-composer textarea').fill('只记下这条结论');
+  await page.locator('.send-btn').click();
+  await page.locator('.msg-body').filter({hasText:'只记下这条结论'}).waitFor();
+  const lastPost = () => page.evaluate(() => window.__collabCalls.filter(c => c.op === 'postMessage').at(-1));
+  const wire = (await lastPost()).body;
+  assert.equal(wire.wake_policy, 'sync');
+  assert.equal(wire.user_id, 'desktop');
+  assert.ok(wire.reply_to_seq > 0 && !('mentions' in wire));
   await page.goto(`${baseUrl}__collaboration_smoke`, { waitUntil: "domcontentloaded", timeout: 60000 });
 
   // 1. Seeded room loads with announcement and message.
@@ -466,11 +488,74 @@ try {
 
   // 4. Reply quote + @mention autocomplete + send message.
   const textarea = page.locator(".room-composer textarea");
+  const policy = page.locator('.wake-policy');
+  assert.equal(await policy.innerText(), '唤醒全员');
+  await policy.click();
+  assert.equal(await policy.getAttribute('aria-pressed'), 'true');
+  await textarea.fill('先记录');
+  const selectRoom = async title => {
+    await page.locator('.room-row').filter({hasText:title}).click();
+    await page.getByRole('heading', {name:title}).waitFor();
+  };
+  await selectRoom('架构讨论群');
+  assert.equal(await policy.innerText(), '唤醒全员');
+  assert.equal(await textarea.inputValue(), '');
+  await textarea.fill('大家来讨论');
+  await textarea.press('Enter');
+  await page.locator('.msg-body').filter({hasText:'大家来讨论'}).waitFor();
+  const broadcast = (await lastPost()).body;
+  assert.equal(broadcast.wake_policy, 'all');
+  assert.ok(!('mentions' in broadcast));
+  await selectRoom('6人狼人杀大厅');
+  assert.equal(await textarea.inputValue(), '先记录');
+  assert.equal(await policy.innerText(), '只同步');
+  await page.evaluate(() => { window.__failNextPost = true; });
+  await textarea.press('Enter');
+  await page.getByRole('alert').filter({hasText:'草稿已保留'}).waitFor();
+  const failed = await lastPost();
+  assert.equal(failed.body.wake_policy, 'sync');
+  assert.equal(await textarea.inputValue(), '先记录');
+  assert.equal(await policy.innerText(), '只同步');
+  // Let the retry finish after we've begun a new draft in another room.
+  await page.evaluate(() => { window.__holdNextPost = true; });
+  await textarea.press('Enter');
+  await page.waitForFunction(() => typeof window.__releasePost === 'function');
+  assert.ok(await policy.isDisabled());
+  assert.deepEqual(await lastPost(), failed);
+  await selectRoom('架构讨论群');
+  await textarea.fill('另一个群的草稿');
+  await policy.click();
+  await page.evaluate(() => window.__releasePost());
+  assert.equal(await textarea.inputValue(), '另一个群的草稿');
+  assert.equal(await policy.innerText(), '只同步');
+  await selectRoom('6人狼人杀大厅');
+  await page.locator('.msg-body').filter({hasText:'先记录'}).waitFor();
+  assert.equal(await textarea.inputValue(), '');
+  assert.equal(await policy.innerText(), '唤醒全员');
+  await policy.click();
   await textarea.fill("白天开始 @塞西");
   await page.locator(".mention-option").filter({ hasText: "@塞西莉亚" }).waitFor();
   await textarea.press("Enter");
+  assert.ok(await policy.isDisabled());
+  assert.equal(await policy.innerText(), '仅唤醒 @');
   await textarea.press("Enter");
   await page.locator(".msg-bubble").filter({ hasText: "白天开始 @塞西莉亚" }).waitFor();
+  const named = await lastPost();
+  assert.deepEqual(named.body.mentions, ['rm_parent_model_' + named.roomId]);
+  assert.ok(!('wake_policy' in named.body));
+  assert.equal(await policy.innerText(), '唤醒全员');
+
+  // A 480px room composer (not merely the P2P pane) keeps the switch and send action usable.
+  await page.getByRole('button', {name:'收起成员', exact:true}).click();
+  await page.setViewportSize({width:480,height:860});
+  assert.ok(await policy.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) && document.documentElement.scrollWidth <= innerWidth + 1;
+  }));
+  await policy.click();
+  assert.equal(await policy.innerText(), '只同步');
+  await page.setViewportSize({width:1280,height:860});
+  await page.getByRole('button', {name:'成员与公告'}).click();
 
   // 5. Trigger serial turn-taking wake popover -> shows live wake indicator.
   await page.getByRole("button", { name: "轮流发言" }).click();
@@ -488,6 +573,7 @@ try {
   await page.getByRole("button", { name: "归档为只读" }).click();
   await page.getByRole("button", { name: "确认归档" }).click();
   await page.getByText(/当前为只读模式/).waitFor();
+  assert.equal(await policy.count(), 0);
 
   // 8. Switch to P2P overview, expand message detail (verifies real-time job refresh) and click jump.
   await page.getByRole("button", { name: /私聊往来总览/ }).click();
@@ -505,6 +591,10 @@ try {
   await page.setViewportSize({ width: 1280, height: 860 });
 
   // 10. Legacy backend 405 graceful degradation.
+  await page.evaluate(() => window.__resetScope('scope-2'));
+  await selectRoom('架构讨论群');
+  assert.equal(await textarea.inputValue(), '');
+  assert.equal(await policy.innerText(), '唤醒全员');
   await page.evaluate(() => {
     window.__setLegacy405(true);
     window.__resetScope("scope-legacy");

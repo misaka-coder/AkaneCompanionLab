@@ -141,10 +141,11 @@ SPAWN_SUBAGENT_SPEC = CapabilityToolSpec(
                                 "description": "可选：创建或续接后立即异步派发的初始任务内容（不阻塞等待完成）。"},
                        "label": {"type": "string", "maxLength": 80,
                                  "description": "可选，仅新建会话（省略 agent_id）时生效：新工作会话名称，省略默认为「工作助手」；传入 agent_id 时忽略。"},
+                       "inherit_context": {"type": "boolean", "default": False, "description": "仅新建：复制本次原生工具批次前的会话记忆，不复制权限或后续消息。默认空上下文；不能确认独立桌面会话或准确切点时拒绝创建。不能与 agent_id 同用为 true。"},
                        "agent_id": {"type": "string", "maxLength": 200, "description": "已有工作会话的稳定 ID 或唯一名称。只有省略才创建新会话；传入的名称查不到时直接失败（subagent_not_found），不会顺手新建。多个会话同名时只返回候选，此时改用稳定 ID。"}}},
     risk="medium", confirm="never", effects=("background_task",), visible_in=("desktop", "qq"),
     output_schema=SPAWN_SUBAGENT_OUTPUT_SCHEMA,
-    spec_version="1.2.0", schema_version=3, execution_class="sync", idempotency="effectful", max_result_bytes=4096,
+    spec_version="1.3.0", schema_version=4, execution_class="sync", idempotency="effectful", max_result_bytes=4096,
 )
 
 class SpawnSubagentToolHandler(BaseToolHandler):
@@ -185,7 +186,11 @@ class SpawnSubagentToolHandler(BaseToolHandler):
         agent_id = value.get("agent_id", "")
         if not isinstance(agent_id, str) or (len(agent_id) > 200 or "\x00" in agent_id):
             return None
-        return {"type": self.tool_type, "task": task.strip(), "label": label.strip(), "agent_id": agent_id}
+        inherit = value.get("inherit_context", False)
+        if not isinstance(inherit, bool):
+            return None
+        return {"type": self.tool_type, "task": task.strip(), "label": label.strip(), "agent_id": agent_id,
+                **({"inherit_context": True} if inherit else {})}
 
     def execute(self, *, call: dict[str, Any], context: ToolExecutionContext) -> ToolExecutionResult:
         from companion_v01.conversation.agent_messages import AgentMessageRequest, message_id_for
@@ -194,6 +199,17 @@ class SpawnSubagentToolHandler(BaseToolHandler):
             return self._failed("subagent_task_invalid")
         if not context.invocation_id:
             return self._failed("subagent_admission_context_required")
+        snapshot_options = {}
+        if normalized.get("inherit_context"):
+            if "agent_id" in call and normalized["agent_id"]:
+                return self._failed("subagent_snapshot_requires_new_agent")
+            from ...memcore_integration.dispatch_snapshot import DispatchSnapshot, UnavailableSnapshot, publish_dispatch_snapshot
+            snapshot = context.request_context.get("_host_dispatch_snapshot")
+            if not isinstance(snapshot, DispatchSnapshot):
+                return self._failed(snapshot.reason if isinstance(snapshot, UnavailableSnapshot) else "subagent_snapshot_boundary_unavailable")
+            snapshot_options = {"snapshot_id": snapshot.identity,
+                "initialize_snapshot": lambda agent_id, existing: publish_dispatch_snapshot(
+                    self.engine.memcore_manager, agent_id=agent_id, snapshot=snapshot, existing=existing)}
         service = self.engine.agent_messages
         scope = service.context_scope(context)
         owner = HostJobOwner(context.profile_user_id, context.session_id)
@@ -218,7 +234,7 @@ class SpawnSubagentToolHandler(BaseToolHandler):
                 character_pack_id=context.character_pack_id, channel=context.client_mode,
                 actor_id=scope.actor_stable_id, idempotency_key=registration_key,
                 conversation_ref=scope.conversation_ref,
-                working_directory=register_directory)
+                working_directory=register_directory, **snapshot_options)
             if registered.get("ok") and not registered.get("duplicate") and project_service is not None:
                 self._inherit_child_project_selection(
                     project_service,

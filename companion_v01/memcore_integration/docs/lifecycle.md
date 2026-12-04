@@ -33,6 +33,8 @@ adapter 的取消 predicate 读取 manager shutdown、当前 namespace 删除状
 <a id="branches"></a>
 ## 编辑分支的原生前缀继承
 
+书桌纯分支是另一种显式操作。`fork_memory_after_message` 调用内核原生 `fork_after_message`，在独立存储还原新消息提交时的历史，不解析时间戳，不拿下一个输入冒充边界。新输入/助手终局的 `resolve_message_checkpoint` 以原文身份和事务序核验；旧库原有节点没有锚，不追授。原生索引重建，不复制父路线的短引用映射、当前 goals/jobs 或发送权限。首次快照准备成功才发布空闲工作会话；书桌 lineage 对纯分支的选择点为包含，对编辑仍为排他。详见[书桌 HTTP 契约](../../channels/desktop/workbench/CONTRACT.md#编辑旧输入的历史分支)。
+
 [桌面分支](../../channels/desktop/docs/workbench.md#编辑分支)先调用 `capture_branch_prefix`，由 `MemorySystem.resolve_human_input` 按源 namespace 的 message/source 身份选持久人类输入，得到不含正文的 `native_prefix` 切点及材料 IDs；随后 `import_branch_prefix` 调 `fork_memory_before_input`，再由原消息服务提交编辑后的真实输入。
 
 内核 `fork_before_input` 向独立数据库继承切点前原始记录、冻结表示和有效压缩，保留作者与 source IDs、排除切点后事实，并负责跨切点摘要的恢复。目标已初始化却不是分支库时明确拒绝。历史非 `native_prefix` 快照返回 `branch_legacy_snapshot_requires_recreate`，不伪造等价导入。

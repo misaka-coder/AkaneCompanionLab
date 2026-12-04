@@ -54,18 +54,26 @@ def _observe_file_change(*, path, original, updated, operation, source_path=""):
             observe("file_change", {**data, "preview_unavailable": "source_not_utf8"})
             return
         lines, length, truncated = [], 0, False
-        for line in difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
+        added = removed = 0
+        diff = difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
                 fromfile="/dev/null" if operation == "create" else "a/" + (source_path or path),
-                tofile="/dev/null" if operation == "delete" else "b/" + path):
-            if length + len(line) > 128 * 1024:
-                truncated = True
-                break
+                tofile="/dev/null" if operation == "delete" else "b/" + path)
+        for index, line in enumerate(diff):
+            if index >= 2:  # Only the first two records are file headers.
+                added += line.startswith("+")
+                removed += line.startswith("-")
+            if truncated:
+                continue
             # difflib preserves unterminated source lines; unified diff needs a marker.
             line = line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+            if length + len(line) > 128 * 1024:
+                truncated = True
+                continue
             lines.append(line)
             length += len(line)
         content = "".join(lines)
-        observe("file_change", {**data, "text": content[:2500], "truncated": truncated}, content)
+        observe("file_change", {**data, "text": content[:2500], "truncated": truncated,
+                                "added_lines": added, "removed_lines": removed}, content)
     except Exception:
         # Display projection must never turn a successful write into a retry.
         logging.getLogger("akane.observations").exception("committed file observation could not be projected")

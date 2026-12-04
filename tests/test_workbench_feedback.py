@@ -149,9 +149,16 @@ class WorkbenchFeedbackTests(unittest.TestCase):
             self.assertEqual(len(observed),3)
             self.assertIn("@@ -1,2 +1,2 @@",observed[1][2])
             self.assertIn("-old\n+new\n",observed[1][2])
+            self.assertEqual([(d['added_lines'],d['removed_lines']) for _,d,*_ in observed[:2]],[(2,0),(1,1)])
+            self.assertNotIn('added_lines',observed[2][1])
             self.assertEqual(observed[2][1]["preview_unavailable"],"sensitive_configuration")
             self.assertNotIn("private",repr(observed))
             self.assertEqual((root/"main.py").read_text(),"new\ntail\n")
+            with observation_scope(lambda *e:observed.append(e)):
+                service.write(scope=None,operation_root=root,path='main.py',content='+' * 132_000 + '\nend')
+            data = observed[-1][1]
+            self.assertTrue(data['truncated'])
+            self.assertEqual((data['added_lines'],data['removed_lines']), (2,2))
             # A broken display sink cannot make a committed operation look failed.
             with observation_scope(lambda *_:(_ for _ in ()).throw(RuntimeError("sink unavailable"))):
                 with self.assertLogs("akane.observations",level="ERROR"):

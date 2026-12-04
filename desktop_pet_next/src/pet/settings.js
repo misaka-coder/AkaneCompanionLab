@@ -162,12 +162,13 @@ export function createSettingsController({
         voicePort.setVoiceVolume(Number(payload.value));
         break;
       case "setScreenVisionEnabled":
-        await perceptionPort.setScreenVisionEnabled(Boolean(payload.value));
+        if (typeof payload.value !== "boolean") throw new Error("screen_vision_boolean_required");
+        await perceptionPort.setScreenVisionEnabled(payload.value);
         commandResult = {
           command,
-          ok: state.screenVisionEnabled === Boolean(payload.value),
-          status: state.screenVisionEnabled === Boolean(payload.value) ? "completed" : "failed",
-          reason: state.screenVisionEnabled === Boolean(payload.value) ? "" : perceptionPort.screenVisionError || "screen_capture_unavailable",
+          ok: state.screenVisionEnabled === payload.value,
+          status: state.screenVisionEnabled === payload.value ? "completed" : "failed",
+          reason: state.screenVisionEnabled === payload.value ? "" : perceptionPort.screenVisionError || "screen_capture_unavailable",
           operationId,
           at: Date.now()
         };

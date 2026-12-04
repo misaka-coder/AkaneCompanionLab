@@ -24,10 +24,12 @@ pub struct SetupRequest {
     action: String,
     backend_url: String,
     bot_id: String,
+    bot_qq: Option<String>,
+    master_qq: Option<String>,
+    onebot_port: Option<u16>,
 }
 
 struct Binding {
-    root: PathBuf,
     backend: reqwest::Url,
     qq: String,
     api: reqwest::Url,
@@ -37,6 +39,102 @@ struct Binding {
 
 fn failure(reason: &str) -> Value {
     json!({"ok": false, "status": "unavailable", "reason": reason})
+}
+
+// Only the portable launcher owns instance.toml and its persisted credentials.
+// The webview supplies account fields, never an executable, directory, or token.
+fn portable_profile(
+    req: &SetupRequest,
+    instance: &str,
+    data: &Path,
+    backend: &reqwest::Url,
+) -> Value {
+    let Some(pkg) = std::env::var_os("AKANE_PORTABLE_ROOT").map(PathBuf::from) else {
+        return failure("local_qq_profile_not_managed");
+    };
+    portable_profile_at(&pkg, req, instance, data, backend)
+}
+
+fn portable_profile_at(
+    pkg: &Path,
+    req: &SetupRequest,
+    instance: &str,
+    data: &Path,
+    backend: &reqwest::Url,
+) -> Value {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if !pkg.is_absolute()
+        || canonical_same(&pkg.join("user-data"), data) != Some(true)
+        || !fs::read_to_string(data.join("instance-id"))
+            .map(|id| id.trim() == instance)
+            .unwrap_or(false)
+    {
+        return failure("local_qq_binding_changed");
+    }
+    let Ok(pkg) = pkg.canonicalize() else {
+        return failure("local_qq_profile_not_managed");
+    };
+    let (Ok(python), Ok(helper)) = (
+        child_path(&pkg, "python/python.exe"),
+        child_path(&pkg, "portable.py"),
+    ) else {
+        return failure("local_qq_profile_not_managed");
+    };
+    let action = match req.action.as_str() {
+        "profileSave" => "QQProfileSave",
+        "profileDisable" => "QQProfileDisable",
+        "profileStatus" => "QQProfileStatus",
+        _ => return failure("local_qq_unknown_action"),
+    };
+    let mut cmd = Command::new(python);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.arg("-I")
+        .arg(helper)
+        .arg(action)
+        .arg("--instance-id")
+        .arg(instance)
+        .arg("--port")
+        .arg(backend.port_or_known_default().unwrap_or(80).to_string())
+        .current_dir(pkg)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return failure("local_qq_profile_failed");
+    };
+    if let Some(mut pipe) = child.stdin.take() {
+        if action == "QQProfileSave" {
+            let input = json!({"botQq":req.bot_qq.as_deref().unwrap_or(""),"masterQq":req.master_qq.as_deref().unwrap_or(""),"onebotPort":req.onebot_port.unwrap_or(3003)});
+            if pipe.write_all(input.to_string().as_bytes()).is_err() {
+                drop(pipe);
+                let _ = child.wait();
+                return failure("local_qq_profile_failed");
+            }
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return failure("local_qq_profile_failed");
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return failure("local_qq_profile_failed");
+    };
+    if !out.status.success() || v["ok"] != true {
+        let reason = v["reason"]
+            .as_str()
+            .filter(|s| s.len() < 80 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            .unwrap_or("local_qq_profile_failed");
+        return json!({"ok":false,"reason":reason});
+    }
+    json!({"ok":true,"enabled":v["enabled"],"botQq":v["botQq"],"masterQq":v["masterQq"],"onebotPort":v["onebotPort"],"requiresRestart":v["requiresRestart"]})
+}
+
+fn canonical_same(a: &Path, b: &Path) -> Option<bool> {
+    Some(a.canonicalize().ok()? == b.canonicalize().ok()?)
 }
 
 fn loopback_url(raw: &str) -> Result<reqwest::Url, &'static str> {
@@ -54,7 +152,10 @@ fn loopback_url(raw: &str) -> Result<reqwest::Url, &'static str> {
     Ok(url)
 }
 
-fn binding(app: &AppHandle, request: &SetupRequest) -> Result<Binding, &'static str> {
+fn local_host(
+    app: &AppHandle,
+    request: &SetupRequest,
+) -> Result<(String, PathBuf, reqwest::Url), &'static str> {
     let state = crate::pet_state::persistence::load_pet_state(app.clone())
         .map_err(|_| "local_qq_binding_unavailable")?;
     let instance = crate::runtime::config::runtime_instance_id()
@@ -73,6 +174,14 @@ fn binding(app: &AppHandle, request: &SetupRequest) -> Result<Binding, &'static 
     {
         return Err("local_qq_binding_changed");
     }
+    Ok((
+        instance,
+        crate::runtime::paths::akane_data_root().map_err(|_| "local_qq_binding_unavailable")?,
+        backend,
+    ))
+}
+
+fn binding(backend: reqwest::Url) -> Result<Binding, &'static str> {
     let qq = std::env::var("QQ_BOT_QQ").unwrap_or_default();
     if !(5..=20).contains(&qq.len()) || !qq.bytes().all(|c| c.is_ascii_digit()) {
         return Err("local_qq_launch_profile_missing");
@@ -87,8 +196,6 @@ fn binding(app: &AppHandle, request: &SetupRequest) -> Result<Binding, &'static 
         return Err("local_qq_launch_profile_missing");
     }
     Ok(Binding {
-        root: crate::runtime::paths::akane_data_root()
-            .map_err(|_| "local_qq_binding_unavailable")?,
         backend,
         qq,
         api,
@@ -138,12 +245,12 @@ fn validate_root(path: &Path) -> Result<PathBuf, &'static str> {
     Ok(root)
 }
 
-fn selection_path(binding: &Binding) -> PathBuf {
-    binding.root.join("state").join("desktop-qq-setup.json")
+fn selection_path(data: &Path) -> PathBuf {
+    data.join("state").join("desktop-qq-setup.json")
 }
 
-fn discover(binding: &Binding) -> Result<PathBuf, &'static str> {
-    let saved = selection_path(binding);
+fn discover(data: &Path) -> Result<PathBuf, &'static str> {
+    let saved = selection_path(data);
     if saved.exists() {
         let data = read_json(&saved)?;
         let path = data["directory"]
@@ -154,7 +261,7 @@ fn discover(binding: &Binding) -> Result<PathBuf, &'static str> {
     if let Some(path) = std::env::var_os("AKANE_NAPCAT_ROOT").filter(|v| !v.is_empty()) {
         return validate_root(Path::new(&path));
     }
-    let parent = binding.root.join("napcat");
+    let parent = data.join("napcat");
     if let Ok(root) = validate_root(&parent) {
         return Ok(root);
     }
@@ -366,23 +473,22 @@ fn spawn(root: &Path, qq: &str) -> Result<Launch, &'static str> {
         if last.is_some_and(|at| at.elapsed() < RELAUNCH_GRACE) {
             return Ok(Launch::Recent);
         }
-        let launcher = root.join("launcher-user.bat");
+        // cmd.exe cannot use a verbatim path as its working directory. NapCat's
+        // batch locates its binaries via %CD%, not relative to the script.
+        let directory_path = PathBuf::from(display_path(root));
+        if !matches!(directory_path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        {
+            return Err("napcat_local_drive_required");
+        }
+        let launcher = directory_path.join("launcher-user.bat");
         let verb = HSTRING::from("open");
         let file = HSTRING::from(launcher.as_os_str());
         // The account is 5-20 ASCII digits (checked in `binding`), so it cannot
         // smuggle extra shell syntax into the batch arguments.
         let params = HSTRING::from(format!("-q {qq}"));
-        let directory = HSTRING::from(root.as_os_str());
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                &verb,
-                &file,
-                &params,
-                &directory,
-                SW_SHOWNORMAL,
-            )
-        };
+        let directory = HSTRING::from(directory_path.as_os_str());
+        let result =
+            unsafe { ShellExecuteW(None, &verb, &file, &params, &directory, SW_SHOWNORMAL) };
         // ShellExecute returns a value <= 32 as an error code.
         if result.0 as isize <= 32 {
             return Err("napcat_start_failed");
@@ -464,10 +570,20 @@ pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: Setu
     if !cfg!(windows) {
         return failure("local_qq_windows_only");
     }
-    let binding = match binding(&app, &request) {
+    let (instance, data, backend) = match local_host(&app, &request) {
         Ok(v) => v,
         Err(e) => return failure(e),
     };
+    if matches!(
+        request.action.as_str(),
+        "profileStatus" | "profileSave" | "profileDisable"
+    ) {
+        return tauri::async_runtime::spawn_blocking(move || {
+            portable_profile(&request, &instance, &data, &backend)
+        })
+        .await
+        .unwrap_or_else(|_| failure("local_qq_profile_failed"));
+    }
     if !matches!(
         request.action.as_str(),
         "detect" | "select" | "start" | "openLogin" | "openFolder"
@@ -486,7 +602,7 @@ pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: Setu
             Err(_) => return failure("napcat_selection_failed"),
         };
         // Re-check binding after the user has spent time in the native picker.
-        if let Err(e) = self::binding(&app, &request) {
+        if let Err(e) = local_host(&app, &request) {
             return failure(e);
         }
         let root = match selected
@@ -497,12 +613,19 @@ pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: Setu
             Some(root) => root,
             None => return failure("napcat_installation_incomplete"),
         };
-        if let Err(e) = atomic_json(&selection_path(&binding), &json!({"directory":root})) {
+        if let Err(e) = atomic_json(&selection_path(&data), &json!({"directory":root})) {
             return failure(e);
         }
     }
-    let root = match discover(&binding) {
+    let root = match discover(&data) {
         Ok(v) => v,
+        Err(e) => return failure(e),
+    };
+    let binding = match binding(backend) {
+        Ok(v) => v,
+        Err(_) if matches!(request.action.as_str(), "detect" | "select") => {
+            return json!({"ok":true,"status":"available","installed":true,"directory":display_path(&root),"configured":false,"webuiReady":false})
+        }
         Err(e) => return failure(e),
     };
     // Recovery must still work when the WebUI config is broken or its port is occupied.
@@ -523,7 +646,7 @@ pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: Setu
             return result;
         }
     };
-    if let Err(e) = self::binding(&app, &request) {
+    if let Err(e) = local_host(&app, &request) {
         return failure(e);
     }
     match request.action.as_str() {
@@ -567,11 +690,11 @@ pub async fn local_qq_setup(app: AppHandle, window: tauri::Window, request: Setu
                 }
             }
             if let Some(mut url) = login_url.clone() {
-                let data = match read_json(&child_path(&root, "config/webui.json").unwrap_or_default())
-                {
-                    Ok(v) => v,
-                    Err(e) => return failure(e),
-                };
+                let data =
+                    match read_json(&child_path(&root, "config/webui.json").unwrap_or_default()) {
+                        Ok(v) => v,
+                        Err(e) => return failure(e),
+                    };
                 let token = data["token"].as_str().unwrap_or_default();
                 if token.is_empty() {
                     return failure("napcat_webui_token_missing");
@@ -633,7 +756,6 @@ mod tests {
         }
         fn binding(&self) -> Binding {
             Binding {
-                root: self.0.clone(),
                 backend: loopback_url("http://127.0.0.1:12001").unwrap(),
                 qq: "123456789".into(),
                 api: loopback_url("http://127.0.0.1:3003").unwrap(),
@@ -766,7 +888,10 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(shown, display_path(&root));
-        assert!(!shown.starts_with(r"\\?\"), "verbatim prefix leaked: {shown}");
+        assert!(
+            !shown.starts_with(r"\\?\"),
+            "verbatim prefix leaked: {shown}"
+        );
     }
 
     #[test]
@@ -840,5 +965,79 @@ mod tests {
     #[test]
     fn wizard_request_cannot_supply_arbitrary_path_or_secret() {
         assert!(serde_json::from_value::<SetupRequest>(json!({"action":"start","backendUrl":"http://127.0.0.1:12001","botId":"test","directory":"C:/untrusted"})).is_err());
+    }
+
+    // Explicit integration check (requires the project's Python 3.11+ interpreter).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Set AKANE_QQ_TEST_PYTHON and run this isolated portable smoke with --ignored"]
+    fn portable_profile_bridge_real_helper() {
+        let fixture = Fixture::new();
+        let pkg = fixture.0.join("便携 实例");
+        let data = pkg.join("user-data");
+        let id = "portable-000000000000000000000000000000ab";
+        let instance = data.join("instances").join(id);
+        fs::create_dir_all(&instance).unwrap();
+        fs::create_dir(data.join("config")).unwrap();
+        fs::write(data.join("instance-id"), id).unwrap();
+        fs::write(instance.join("instance.toml"),format!("schema_version = 1\ninstance_id = \"{id}\"\n# portable-qq-onboarding-v1\n[channels.qq]\nenabled = false\nprofile_ref = \"\"\n")).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/portable_windows");
+        for script in ["portable.py", "portable_qq.py"] {
+            fs::copy(source.join(script), pkg.join(script)).unwrap();
+        }
+        let py = pkg.join("python");
+        assert!(
+            std::process::Command::new(std::env::var_os("AKANE_QQ_TEST_PYTHON").unwrap())
+                .args(["-I", "-m", "venv", "--copies", "--without-pip"])
+                .arg(&py)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::copy(py.join("Scripts/python.exe"), py.join("python.exe")).unwrap();
+        let url = loopback_url("http://127.0.0.1:18638").unwrap();
+        let call = |action, bot| {
+            let req = serde_json::from_value(
+                json!({"action":action,"backendUrl":url.as_str(),"botId":id,"botQq":bot}),
+            )
+            .unwrap();
+            portable_profile_at(&pkg, &req, id, &data, &url)
+        };
+        let blank = call("profileStatus", "");
+        assert_eq!(
+            (
+                blank["ok"].as_bool(),
+                blank["enabled"].as_bool(),
+                blank["botQq"].as_str()
+            ),
+            (Some(true), Some(true), Some(""))
+        );
+        let saved = call("profileSave", "100001");
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["requiresRestart"], true);
+        assert_eq!(saved["botQq"], "100001");
+        assert_eq!(call("profileDisable", "")["enabled"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_receives_selected_working_directory_and_account() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("模拟 NapCat Shell");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("launcher-user.bat"),
+            b"@echo off\r\n>checked.tmp echo %1 %2\r\nmove /y checked.tmp checked.txt >nul\r\n",
+        )
+        .unwrap();
+        assert!(spawn(&root.canonicalize().unwrap(), "12345678").unwrap() == Launch::Started);
+        let out = root.join("checked.txt");
+        for _ in 0..100 {
+            if out.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fs::read_to_string(out).unwrap().trim(), "-q 12345678");
     }
 }

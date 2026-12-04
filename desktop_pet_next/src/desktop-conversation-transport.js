@@ -22,7 +22,8 @@ function conversationTarget(input, init) {
     /^\/workbench\/collaboration\/rooms$/.test(path) ||
     /^\/workbench\/collaboration\/rooms\/[^/]+\/(action|members|messages|wake)$/.test(path) ||
     /^\/workbench\/collaboration\/rooms\/[^/]+\/members\/[^/]+\/remove$/.test(path));
-  const conversation = workbench || method === "WEBSOCKET" && path === "/voice/realtime" || method === "POST" && [
+  const customPrompts = path === "/workbench/custom-prompts" && (method === "GET" || method === "POST");
+  const conversation = workbench || customPrompts || method === "WEBSOCKET" && path === "/voice/realtime" || method === "POST" && [
     "/think", "/think_once", "/think/steer", "/think/stop", "/think/presence",
     "/desktop-pet/care/snapshot", "/desktop-pet/care/action",
     "/desktop-pet/workspace/action", "/desktop-pet/workspace/import-file",

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { newRoomDraft, prepareRoomPost } from "./message-draft";
 import {
   activeRoomWakes,
   applyMentionInsertion,
@@ -19,6 +20,34 @@ import {
 import { isDesktopConversationRequest } from "../../desktop-conversation-transport.js";
 
 const BASE = "http://127.0.0.1:12001";
+
+describe("one-message wake intent", () => {
+  it("retries the same effective request, but a changed mode or quote is a new intent", () => {
+    const draft = newRoomDraft();
+    draft.text = "  讨论  ";
+    const all = prepareRoomPost(draft);
+    expect(all).toEqual({ request_id: expect.any(String), body: "讨论", wake_policy: "all" });
+    expect(prepareRoomPost(draft)).toEqual(all);
+    draft.policy = "sync";
+    const sync = prepareRoomPost(draft);
+    expect(sync.request_id).not.toBe(all.request_id);
+    expect(sync.wake_policy).toBe("sync");
+    draft.replyTo = 7;
+    expect(prepareRoomPost(draft)).toMatchObject({ request_id: expect.not.stringMatching(sync.request_id), reply_to_seq: 7 });
+  });
+  it("routes only explicit membership IDs, never deriving an audience from text or silently dropping stale IDs", () => {
+    const draft = newRoomDraft();
+    draft.text = "@名字 只是文字";
+    draft.policy = "sync";
+    expect(prepareRoomPost(draft)).not.toHaveProperty("mentions");
+    draft.mentions = ["departed", "m", "m"];
+    const named = prepareRoomPost(draft);
+    expect(named.mentions).toEqual(["departed", "m"]);
+    expect(named).not.toHaveProperty("wake_policy");
+    draft.policy = "all";
+    expect(prepareRoomPost(draft)).toEqual(named);
+  });
+});
 
 const MEMBERS: RoomMember[] = [
   {

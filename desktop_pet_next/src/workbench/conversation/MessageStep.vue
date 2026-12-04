@@ -2,6 +2,7 @@
 import { computed, inject, nextTick, reactive, watch } from 'vue';
 import type { MessageView, QuestionView, ResourceView, SessionView, ToolView } from '../app/models';
 import UserMessage from './UserMessage.vue';
+import ForkAfterButton from './ForkAfterButton.vue';
 import ModelFeedback from '../trace/ModelFeedback.vue';
 import ToolActivity from '../trace/ToolActivity.vue';
 import DiffView from '../resources/DiffView.vue';
@@ -56,7 +57,7 @@ watch(wantMoreText, wanted => {
     <UserMessage v-else-if="message.role === 'user'" :message="message" :questions="questions" :editable="branchEnabled" @edit="(text,done) => emit('edit',message,text,done)" @prepare-edit="done => emit('prepareEdit',message,done)" @more="emit('textMore',message)" />
     <template v-else-if="!traceOnly && message.text">
       <RichText :text="message.streamText ?? message.text" :streaming="message.streamText !== undefined || message.phase === 'streaming'" :character-narration="sessionKind === 'character' && message.role === 'assistant'" />
-      <div class="message-actions"><CopyButton :text="message.text" :label="message.textTotal && message.textTotal > message.text.length ? '复制已加载正文' : '复制正文'" /></div>
+      <div class="message-actions"><CopyButton :text="message.text" :label="message.textTotal && message.textTotal > message.text.length ? '复制已加载正文' : '复制正文'" /><ForkAfterButton v-if="branchEnabled" :message="message" /></div>
     </template>
     <p v-if="!traceOnly && !message.edit && message.textError" class="body-read-error" role="alert"><span>{{ message.textError }}</span><button class="text-button" :disabled="message.textLoading" @click="emit('textMore',message)">重试读取正文</button></p>
     <ToolActivity v-if="!bodyOnly && message.tools?.length" :tools="message.tools" :detailed="detailed" @resource="emit('resource',$event)" @tool="emit('tool',$event)" @more="emit('toolMore',$event)" @process="emit('process',$event)" />

@@ -1,0 +1,19 @@
+{
+  "release_tag": "v2026.12.04-alpha.2",
+  "packages": {
+    "capcore": ["0.1.3", "7adef8e843d2c833ed4374d31fde1b6b8eee41c1", "project-grant"],
+    "capcore-adapter-comfyui": ["0.1.0", "bd98e9a7a34db7562e7c25292d3f8a457e23e62b", "project-grant"],
+    "capcore-adapter-mcp": ["0.1.1", "c1373dcb9f8cca2a4a075b76a0d9cd93162dc142", "project-grant"],
+    "capcore-adapter-python": ["0.1.0", "06927d8729fca07942b0709fdcc39b797356fbf9", "project-grant"],
+    "capcore-adapter-speech": ["0.1.0", "9f7a59a3157084efa6f86352f04a611352f20cdf", "project-grant"],
+    "capcore-host-utils": ["0.1.0", "78e773414687ee4d6b6263c4608e4b953540bbff", "project-grant"],
+    "capcore-provider-anthropic": ["0.1.0", "db9e54e08a222d32e061d55cda5c4c7c4bde581c", "project-grant"],
+    "capcore-provider-native-tools": ["0.1.0", "5c0f821a4a7a503c4c2605d29f90790a17eb1e43", "project-grant"],
+    "capcore-provider-openai": ["0.1.0", "2be305727cb88a9f0d3877bf461b0316968d074d", "project-grant"],
+    "channelcore-onebot": ["0.1.2", "6965975a181a826c68531222d83b62c68b6e14b8", "project-grant"],
+    "charpack-core": ["0.1.0", "efc650efd5c00e933a84bbf6ffe762595b345f56", "upstream"],
+    "memcore-kernel": ["0.1.39", "791b4fc0dab42d7ddfd7606e03550fc3925f23a7", "upstream"],
+    "promptpack-core": ["0.1.0", "d26100e605b806e1e04134aba4468bff0d36cddd", "upstream"],
+    "voicecore": ["0.1.1", "e330c20c88c02033fd3e32f68e935b917fcc675a", "project-grant"]
+  }
+}

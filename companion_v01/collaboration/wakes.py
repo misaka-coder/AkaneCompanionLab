@@ -12,6 +12,7 @@ from uuid import uuid4
 from companion_v01.channels.desktop.delivery.events import DesktopTurnEventRelay
 from companion_v01.channels.desktop.delivery.mirror import DesktopEventMirror, desktop_frame_presentation
 from companion_v01.channels.desktop.turns import process_background_desktop_turn
+from companion_v01.agent.controls.coordinator import TurnAlreadyOccupied
 from .routing import RoomWakeRoute
 from companion_v01.jobs.contracts import HostJob, HostJobOwner, JOB_TERMINAL_STATUSES
 
@@ -30,6 +31,16 @@ def _wake_id() -> str:
 
 def _epoch_ms() -> int:
     return time.time_ns() // 1_000_000
+
+
+def _post_claim_reason(conn: sqlite3.Connection, row: dict[str, Any]) -> str:
+    """Verify this outbox lease inside the destination's actual INSERT transaction."""
+    member = conn.execute("SELECT m.last_delivered_seq FROM room_wakes w JOIN room_memberships m "
+        "ON m.membership_id=w.membership_id WHERE w.intent_id=? AND w.state='claimed' AND w.claimed_by=?",
+        (row['intent_id'], row['claim_owner'])).fetchone()
+    if member is None:
+        return 'wake_claim_lost'
+    return 'already_delivered' if member[0] >= row['event_seq'] else ''
 
 
 def upsert_space_binding(conn: sqlite3.Connection, principal: Principal, now_ms: int) -> None:
@@ -205,6 +216,7 @@ def _wake_prompt_and_event(
     sender_label: str,
     body: str,
     order_mode: str,
+    broadcast: bool = False,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     wake_meta = {
         "wake_id": wake_id,
@@ -216,6 +228,7 @@ def _wake_prompt_and_event(
         "order": order_mode,
     }
     trigger_desc = f"当前群：{room_title} [{short_ref}]。" + (
+        f"{sender_label} 向全群发送了消息 #{event_seq}。" if broadcast else
         f"{sender_label} 在消息 #{event_seq} 中 @ 了你。" if event_kind == 'message' else
         f"{sender_label} 请你在群里发言（主持通知，不是引用目标）。"
     )
@@ -294,8 +307,13 @@ class RoomWakeDispatcher:
                 self._conversation_refs = conversation_refs
             if turn_coordinator is not None:
                 self._turn_coordinator = turn_coordinator
+                turn_coordinator.bind_stop_listener(self._record_role_stop)
             if turn_requests is not None:
                 self._turn_requests = turn_requests
+
+    def _record_role_stop(self, *, profile_user_id, session_id, turn_token) -> None:
+        if profile_user_id == 'master' and self._session_inbox_store is not None:
+            self._session_inbox_store.record_turn_stop('\0'.join((profile_user_id, session_id)))
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         with self._lock:
@@ -571,6 +589,8 @@ class RoomWakeDispatcher:
                     "       r.title AS room_title, r.status AS room_status, r.space_key, "
                     "       a.short_number, "
                     "       msg.kind AS event_kind, msg.sender_label_at_send, msg.body, "
+                    "       (msg.kind='message' AND json_extract(msg.payload_json,'$.wake_policy')='all' "
+                    "        AND COALESCE(json_array_length(msg.payload_json,'$.mentions'),0)=0) AS broadcast, "
                     "       b.bot_id, b.profile_user_id, b.session_id, b.character_pack_id "
                     "FROM room_wakes AS w "
                     "JOIN room_memberships AS m ON m.membership_id = w.membership_id "
@@ -635,13 +655,14 @@ class RoomWakeDispatcher:
                         )
                         continue
 
+                    claim_owner = f'{self._worker_id}:{uuid4().hex}'
                     cur = conn.execute(
                         "UPDATE room_wakes SET state = 'claimed', claimed_by = ?, claim_until = ?, updated_at = ? "
                         "WHERE intent_id = ? AND state = 'pending'",
-                        (self._worker_id, now + _CLAIM_LEASE_MS, now, intent_id),
+                        (claim_owner, now + _CLAIM_LEASE_MS, now, intent_id),
                     )
                     if cur.rowcount == 1:
-                        claimed.append(dict(row))
+                        claimed.append({**row, 'claim_owner': claim_owner})
             return claimed
         finally:
             self._dispatch_lock.release()
@@ -666,8 +687,8 @@ class RoomWakeDispatcher:
                 conn.execute(
                     "UPDATE room_wakes SET state = 'admitted', job_or_item_id = ?, "
                     "claimed_by = NULL, claim_until = NULL, updated_at = ? "
-                    "WHERE intent_id = ? AND state = 'claimed'",
-                    (admitted_id, now, intent_id),
+                    "WHERE intent_id = ? AND state = 'claimed' AND claimed_by=?",
+                    (admitted_id, now, intent_id, row['claim_owner']),
                 )
             # Re-check in case subagent job completed synchronously before UPDATE committed.
             if participant_ref.startswith("subagent_") and self._job_store is not None:
@@ -675,13 +696,22 @@ class RoomWakeDispatcher:
                 job = self._job_store.get(admitted_id, owner=owner)
                 if job is not None and job.status in JOB_TERMINAL_STATUSES:
                     self.on_subagent_job_terminal(job)
+            elif participant_ref == 'parent_model':
+                # A replay may rediscover an already terminal queue receipt.
+                item = await asyncio.to_thread(self._session_inbox_store.get, admitted_id)
+                if item and item.status in {'committed', 'cancelled', 'failed'}:
+                    outcome = {'committed': 'succeeded', 'cancelled': 'stopped', 'failed': 'failed'}[item.status]
+                    self._settle_wake_by_id(intent_id, outcome=outcome)
         else:
             with self._service.store.write() as conn:
+                if conn.execute("SELECT 1 FROM room_wakes WHERE intent_id=? AND state='claimed' AND claimed_by=?",
+                                (intent_id, row['claim_owner'])).fetchone() is None:
+                    return
                 self._settle_in_tx(
                     conn,
                     intent_id=intent_id,
                     posted=False,
-                    outcome="failed",
+                    outcome="stopped" if err in {'target_busy', 'target_stopped', 'already_delivered'} else "failed",
                     now_ms=now,
                     reason_override=err or "admission_rejected",
                 )
@@ -712,6 +742,16 @@ class RoomWakeDispatcher:
         agent_id = str(row["participant_ref"])
         intent_id = str(row["intent_id"])
         owner = HostJobOwner(profile, session)
+
+        # Reclaim the exact immutable intent, not a newly rendered request
+        # (the room title, model route or project may have changed on restart).
+        original = runtime.store.get_by_key(owner=owner, capability_source='subagent', capability_id='spawn_subagent',
+                                            idempotency_key=f'room-wake:{intent_id}')
+        if original is not None:
+            if (original.channel != 'desktop_pet' or original.character_pack_id != character
+                    or original.payload.get('child_session_id') != agent_id or original.turn_id != f'room-wake:{intent_id}'):
+                return '', 'wake_identity_conflict'
+            return original.job_id, ''
 
         bound = runtime.store.subagent_record(agent_id, owner=owner, character_pack_id=character, channel="desktop_pet")
         if not bound or bound.get("deleted") or bound.get("deleting"):
@@ -772,6 +812,7 @@ class RoomWakeDispatcher:
             membership_id=str(row["membership_id"]),
             event_seq=int(row["event_seq"]),
             event_kind=str(row["event_kind"]),
+            broadcast=bool(row['broadcast']),
             sender_label=str(row["sender_label_at_send"]),
             body=str(row["body"] or ""),
             order_mode=str(row["order_mode"] or "parallel"),
@@ -817,6 +858,7 @@ class RoomWakeDispatcher:
             allow_other_actor=True,
             # Never steer into a previous human/QQ run with its own reply target.
             separate_turn=True,
+            room_post_guard=(lambda conn: _post_claim_reason(conn, row)) if row['event_kind'] == 'message' else None,
             completion_mode="silent",
             idempotency_key=f"room-wake:{intent_id}",
         )
@@ -833,6 +875,17 @@ class RoomWakeDispatcher:
         session = str(row["session_id"])
         character = str(row["character_pack_id"])
         intent_id = str(row["intent_id"])
+        inbox = self._session_inbox_store
+        if inbox is None:
+            return '', 'desktop_queue_unavailable'
+        original = await asyncio.to_thread(inbox.item_by_source_event_id, WAKE_SOURCE, f'room-wake:{intent_id}')
+        if original is not None:
+            if (original.profile_user_id != profile or original.session_id != session
+                    or original.payload.get('character_pack_id') != character or original.payload.get('wake_id') != intent_id):
+                return '', 'wake_identity_conflict'
+            if original.status == 'queued':
+                await queue.schedule_session(original.session_key)
+            return original.item_id, ''
         desktop_ref = self._issue_desktop_ref(profile=profile, session=session, character=character)
         if not desktop_ref:
             return "", "desktop_conversation_ref_unavailable"
@@ -845,6 +898,7 @@ class RoomWakeDispatcher:
             membership_id=str(row["membership_id"]),
             event_seq=int(row["event_seq"]),
             event_kind=str(row["event_kind"]),
+            broadcast=bool(row['broadcast']),
             sender_label=str(row["sender_label_at_send"]),
             body=str(row["body"] or ""),
             order_mode=str(row["order_mode"] or "parallel"),
@@ -873,6 +927,10 @@ class RoomWakeDispatcher:
             policy.stamp_desktop(payload, owner_authenticated=True, character=character)
             coordinates = policy.resolve(payload, character=character).memory_identity
 
+        coordinator = self._turn_coordinator
+        is_post = row['event_kind'] == 'message'
+        if is_post and coordinator is None:
+            return '', 'desktop_queue_unavailable'
         receipt = await queue.enqueue(
             session_key="\0".join(coordinates),
             profile_user_id=profile,
@@ -889,6 +947,8 @@ class RoomWakeDispatcher:
             },
             source=WAKE_SOURCE,
             source_event_id=f"room-wake:{intent_id}",
+            idle_guard=(lambda conn: _post_claim_reason(conn, row) or coordinator.idle_admission_reason(*coordinates)) if is_post else None,
+            idle_resume_sources=('desktop_workbench', 'desktop_pet', WAKE_SOURCE),
             schedule=True,
         )
         if not receipt.get("ok"):
@@ -924,11 +984,14 @@ class RoomWakeDispatcher:
         if wake_id:
             now = _epoch_ms()
             with self._service.store.write() as conn:
-                conn.execute(
-                    "UPDATE room_wakes SET state = 'observed', updated_at = ? "
-                    "WHERE intent_id = ? AND state IN ('claimed', 'admitted')",
-                    (now, wake_id),
+                observed = conn.execute(
+                    "UPDATE room_wakes SET state = 'observed', job_or_item_id = ?, updated_at = ? "
+                    "WHERE intent_id = ? AND state IN ('pending','claimed','admitted','observed') "
+                    "AND (job_or_item_id IS NULL OR job_or_item_id=?)",
+                    (item.item_id, now, wake_id, item.item_id),
                 )
+                if not observed.rowcount:
+                    return  # Already settled/withdrawn: do not replay the turn.
 
         # Desktop-only optional reaction mirror (NEVER touches QQ senders!).
         # Never bind mirror.enqueue to DesktopTurnEventRelay.deliver so a disconnected desktop
@@ -946,13 +1009,19 @@ class RoomWakeDispatcher:
 
         coordinator = self._turn_coordinator or getattr(engine, "turn_coordinator", None)
         outcome = "failed"
+        reason = ''
+        is_post = payload['_room_wake']['event_kind'] == 'message'
         try:
             async with coordinator.hold(
                 *coordinates,
                 actor_id=f"desktop:{profile}",
                 channel="desktop_pet",
                 memory_domain=character,
+                only_if_idle=is_post,
             ) as token:
+                if is_post and await asyncio.to_thread(self._session_inbox_store.auto_wake_stopped, item):
+                    outcome, reason = 'stopped', 'target_stopped'
+                    return
                 with queue.active_turn(items, token):
                     await queue.begin_processing(items)
                     payload["_turn_control_id"] = token
@@ -971,7 +1040,8 @@ class RoomWakeDispatcher:
                             speech = room_wake_final_text(frame)
                             if speech and workbench is not None:
                                 try:
-                                    workbench.record_room_wake_final(display_scope, "", item.item_id, speech)
+                                    workbench.record_room_wake_final(display_scope, "", item.item_id, speech,
+                                        source_id=frame.get('_workbench_final_source'))
                                 except Exception:
                                     # Display failure is observable but must never rerun an executed model/tool turn.
                                     logger.exception("desktop room wake final could not be stored: %s", wake_id)
@@ -988,12 +1058,14 @@ class RoomWakeDispatcher:
                         else:
                             relay.closed = True
                             outcome = "failed"
+        except TurnAlreadyOccupied:
+            outcome, reason = 'stopped', 'target_busy'
         except asyncio.CancelledError:
             outcome = "stopped"
             raise
         finally:
             if wake_id:
-                self._settle_wake_by_id(wake_id, outcome=outcome)
+                self._settle_wake_by_id(wake_id, outcome=outcome, reason_override=reason)
 
     def _run_role_wake_error(self, _key: str, items: list[Any], exc: BaseException) -> None:
         item = items[0] if items else None

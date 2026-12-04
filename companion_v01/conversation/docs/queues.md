@@ -9,6 +9,8 @@
 
 `enqueue` 以来源事件和指纹幂等登记，冲突返回真实原因。持久化和调度尾段在同一 shield 操作中，由 `_store_tasks` 持有直到完成；取消调用方等待不会遗失成功写入后的唤醒。`schedule=False` 明确保留不调度；关闭 fence 后已落库条目留作下次恢复。`_store_call` 仅对 SQLite 锁错误做有限重试，真实线程退出前一直纳入关闭台账。
 
+群发帖的角色唤醒是可选输入：`enqueue(idle_guard=...)` 在原 inbox 写事务内先处理同事件幂等，再检查协调器中的活跃/等待回合、同队列未完成项和停止水位。实际回合入口 `hold(only_if_idle=True)` 不等待抢先启动的直接回合。主人停止运行或精确取消队列输入会将当前序号记入 `session_auto_wake_stops`，旧帖即使恢复到原队列项也不得越过；有更新的显式输入自然结束后可再次接收新帖。主持通知不是发帖，不走此可选准入。验证：`tests.test_collaboration_wakes`。
+
 <a id="processing"></a>
 ## 领取、处理与结算
 

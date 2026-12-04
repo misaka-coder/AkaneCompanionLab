@@ -15,6 +15,12 @@
 
 `child_identity_prompt` 写宿主名字、Agent ID 和父角色关系，不继承主角色完整人设；人类在工作会话说话默认面向该 Agent。QQ @ 的真实输入保留，但共用 Bot 账号不等于要求转交。
 
+### 新建会话时复制派发前记忆
+
+`spawn_subagent(inherit_context=true)` 仅适用于新会话；默认仍是空上下文。原生工具批次开始前绑定当前开放回合和输入的 MemCore 读边界，包含当时的历史与此前已记录的回合证据，不含本批调用、结果或后来的输入。只有宿主验证签名的独立桌面会话或桌面工作 Agent 支持此选项；QQ、角色 master/master 共享或镜像坐标、服务域、无原生批次凭据等明确拒绝，不能用其他会话或当前最新状态兜底。源库在捕获后改变可能导致保守拒绝。
+
+复制先落独立分支库和幂等收据，再登记会话和投递初始任务。内核保留原生历史，把继承的开放回合标为中止；不执行历史工具，不导入宿主权限、引用授权、消息订阅、项目或模型配置。新任务仍走正常准入。实现见 [dispatch_snapshot](../../memcore_integration/dispatch_snapshot.py)；验证见 `tests.test_subagent_dispatch_snapshot`、`tests.test_subagent_engine.SubagentEngineTests.test_native_snapshot_child_first_sdk_request_is_frozen_before_batch`（真实 SDK 编码、本地模拟传输）。
+
 <a id="routing"></a>
 ## 冻结模型与共同执行
 

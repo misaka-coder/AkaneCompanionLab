@@ -22,6 +22,8 @@ def build_workbench_reply_sender(service):
                             else "failed" if event["payload"].get("_transient_final_failure") or status == "failed"
                             else "completed")
             data = {"status": final_status, "text": body[:1000]}
+            if final_status == 'completed' and body and event['payload'].get('_workbench_final_source'):
+                data['fork_after_source_id'] = event['payload']['_workbench_final_source']
         elif kind in {"progress", "speech_segment"}:
             kind = "speech_segment"
             body = str(event.get("text") or "")

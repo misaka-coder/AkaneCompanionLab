@@ -4,6 +4,8 @@
 
 ## 队头与输入转交
 
+- 协作群发帖采用 `submit(room_post_guard=...)`，不追加邮箱；`create` 在同一 SQLite 写事务核验 Outbox 所有权、投递水位、本作用域队头及最近一次停止/取消，再插入新运行。自然终态的 `control_state` 也可能为 `stopped`，不可据此禁止下一次唤醒。主持人主动请求发言仍走普通单独回合。验证：`tests.test_collaboration_wakes`。
+
 - 同一持久子会话可登记多次运行，各自冻结调用人、授权、模型和回复目标；只调度最早未结束运行，不同 Agent 可并行。claim/claim_next 在 BEGIN IMMEDIATE 内重验 head、control、取消、删除及恢复格式，future/paused head 不能被尾任务越过。pending_job_ids(include_future=True)仅供重挂定时器，不授予执行权。
 - pending_subagent_inputs 只返回指定 job 的补充输入；初始输入在子 MemCore 成功落库才标记录。消息 ID 同正文/回复关联幂等，异内容冲突；身份查询无最近50运行窗口，历史按真实任务序号分页。
 - 普通答复后 seal_subagent_inputs(defer_pending=True)在一事务内创建普通后继、确认输入并关闭原准入门；核对 attempts/execution_epoch、有效租约、head、停止/撤权。受理水位 admitted_after_sequence 进入 input_queue_sequence，与其他发起者已排队运行统一排序；旧输入沿已保存快照/已知顺序，转交读取当前同会话最新项目绑定。重复封口和事务失败不得产生多份后继。

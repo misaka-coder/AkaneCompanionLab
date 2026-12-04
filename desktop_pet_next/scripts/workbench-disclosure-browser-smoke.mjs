@@ -134,7 +134,7 @@ try {
   await page.evaluate(() => { window.fixture.session={...window.fixture.session,id:'fresh-events'}; });
   assert.equal(await actual.evaluate(e=>e.open), false, 'completed 68-tool run defaults closed');
   assert.ok(!(await actual.locator(':scope > summary').innerText()).includes('正在执行'));
-  assert.ok((await actual.locator(':scope > summary').innerText()).includes('过程含异常记录'));
+  assert.equal(await actual.locator(':scope > summary .trace-attention').count(),0,'completed processes do not repeat tool-level warnings');
   assert.equal(await actual.getByText('独立最终交付',{exact:true}).count(),0);
   await actual.locator(':scope > summary').click();
   await actual.getByText('过程说明必须位于过程内部',{exact:true}).waitFor();
@@ -202,23 +202,15 @@ try {
   await tool.scrollIntoViewIfNeeded();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'narrow page no horizontal overflow');
   await page.screenshot({ path: resolve(output, 'narrow.png') });
-  // Re-enter a real request trace during a gap; local renders must not reset its clock.
+  // A quiet request keeps its ordinary thinking state until a real failure is observed.
   await page.evaluate(() => {
     window.fixture.session = {...window.fixture.session, id:'quiet', runId:'quiet', status:'running'};
     window.fixture.detailed = true;
     window.fixture.messages = [window.makeMessage('request', {runId:'quiet',phase:'thinking',turnStatus:'running',text:'',reasoning:'部分思考',startedAt:Date.now()/1000-50,lastVisibleDeltaAt:Date.now()/1000-22})];
   });
-  const gap = page.locator('.request-quiet');
-  await gap.waitFor();
-  assert.match(await gap.innerText(), /已 2\d 秒无新增可见输出/);
-  await page.evaluate(() => { window.fixture.messages[0].streamReasoning = '部'; });
-  assert.match(await gap.innerText(), /已 2\d 秒/);
-  await page.evaluate(() => { window.fixture.messages[0].lastVisibleDeltaAt = Date.now()/1000; });
-  await gap.waitFor({state:'detached'});
-  await page.evaluate(() => { window.fixture.messages[0].lastVisibleDeltaAt -= 22; });
-  await gap.waitFor();
+  await page.locator('.reasoning-block .activity-dot').waitFor();
+  assert.equal(await page.getByText(/秒无新增可见输出/).count(), 0);
   await page.evaluate(() => { window.fixture.session.status = 'failed'; });
-  await gap.waitFor({state:'detached'});
   assert.equal(await page.locator('.reasoning-block .activity-dot').count(),0);
   await page.evaluate(() => { Object.assign(window.fixture.messages[0], {phase:'failed',failureKind:'read_timeout',timing:{elapsed_ms:39000}}); });
   const failed = page.locator('.model-feedback .model-phase');
@@ -228,6 +220,32 @@ try {
   assert.match(await failed.innerText(), /响应流中断/);
   await page.evaluate(() => { window.fixture.messages[0].failureKind=undefined; });
   assert.doesNotMatch(await failed.innerText(), /超时|中断/);
+  // Replay persisted receipt metadata; a failed file precondition is neither
+  // a successful edit nor an invocation error. Raw evidence is one click away.
+  await page.evaluate(async () => {
+    const {createEventProjection} = await import('/__disclosure_deps.js');
+    const state = window.fixture;
+    state.session = {...state.session, runId:'receipts', status:'completed'};
+    const events = [
+      {call_ref:'patch', tool_type:'apply_patch', status:'failed', reason:'hunk_not_applicable', output_source:'capability_result'},
+      {call_ref:'read', tool_type:'project_inspect', status:'succeeded'},
+    ].map((data, i) => ({sequence:i+1, run_id:'receipts', type:'tool_result', at:1, content_length:42, data}));
+    state.messages = createEventProjection(state.session).append(events).messages;
+    state.messages[0].tools.forEach((tool, i) => Object.assign(tool, {outputLoaded:true,
+      output:i === 0 ? '{"is_error":true,"reason":"hunk_not_applicable"}' : 'error / 错误是文件的原文'}));
+  });
+  const patchRow = page.locator('.tool-entry[data-status="unchanged"]');
+  await patchRow.locator(':scope > summary').click();
+  assert.equal(await page.locator('.trace-attention').count(), 0);
+  assert.equal(await patchRow.locator('.tool-status').getAttribute('title'), '文件未修改');
+  assert.doesNotMatch(await patchRow.innerText(), /is_error|hunk_not_applicable|执行失败/);
+  await patchRow.getByText('查看原始回执').click();
+  assert.match(await patchRow.locator('.tool-output').innerText(), /hunk_not_applicable/);
+  assert.equal(await patchRow.locator('.is-error').count(), 0);
+  const readRow = page.locator('.tool-entry[data-status="completed"]');
+  await readRow.locator(':scope > summary').click();
+  assert.match(await readRow.locator('.tool-output').innerText(), /error \/ 错误/);
+  assert.equal(await readRow.locator('.is-error').count(), 0);
   assert.deepEqual(errors, []);
   console.log('PASS disclosure: stable step on append/completion, manual open/close and keyboard, session reset, lazy history/remount, actual tool events, V10 headers/220px/narrow.');
 } finally {

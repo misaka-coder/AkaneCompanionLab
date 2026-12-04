@@ -202,6 +202,10 @@ class AgentRoomToolHandler(BaseToolHandler):
             mentions = _clean_str_list(value.get("mentions"), max_items=32, max_len=96)
             if mentions is None:
                 return None
+            if "wake_policy" in value:
+                if value["wake_policy"] not in ("all", "sync"):
+                    return None
+                result["wake_policy"] = value["wake_policy"]
             artifact_handles = _clean_str_list(value.get("artifact_handles"), max_items=16, max_len=120)
             if artifact_handles is None:
                 return None
@@ -355,6 +359,7 @@ class AgentRoomToolHandler(BaseToolHandler):
                     request_id=request_id,
                     body=normalized["body"],
                     mentions=normalized["mentions"],
+                    wake_policy=normalized.get("wake_policy"),
                     reply_to_seq=normalized.get("reply_to_seq"),
                     artifact_handles=normalized["artifact_handles"],
                     conversation_ref=self._conversation_ref(context),

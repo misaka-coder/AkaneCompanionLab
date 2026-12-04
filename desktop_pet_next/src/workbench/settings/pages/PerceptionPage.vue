@@ -291,9 +291,10 @@ onBeforeUnmount(() => {
   <div class="perception-page">
     <section class="summary" :data-tone="screen.tone">
       <div class="summary-head">
-        <h2>她能不能看屏幕</h2>
+        <h2>看屏幕（窥屏）</h2>
         <span class="block-meta">{{ perception ? "桌宠窗口的实时状态" : "实时状态未到" }}</span>
       </div>
+      <p class="note">开启后，桌宠会定时采样屏幕。「适度主动」只控制她是否定期考虑搭话，不会替你打开屏幕共享。</p>
       <p v-if="liveMessage" class="note warn">{{ liveMessage }}</p>
       <p class="verdict">
         <span class="verdict-dot" :data-tone="screen.tone" aria-hidden="true"></span>

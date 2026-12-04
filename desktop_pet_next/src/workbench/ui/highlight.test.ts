@@ -17,4 +17,9 @@ describe("bounded, explicit source highlighting", () => {
     expect(html).toContain('&lt;script&gt;tail&lt;/script&gt;');
     expect(html.match(/const a/g)!.length).toBeGreaterThan(7000);
   });
+  it('preserves +/- and escapes text in fenced diff additions and deletions', () => {
+    const html = highlightCode('-old\n+<new>', 'diff');
+    expect(html).toContain('class="hljs-deletion">-old');
+    expect(html).toContain('class="hljs-addition">+&lt;new&gt;');
+  });
 });

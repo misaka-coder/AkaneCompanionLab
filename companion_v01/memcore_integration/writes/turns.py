@@ -933,6 +933,7 @@ class MemoryTurnHostMixin:
         session_id: str,
         character_pack_id: str,
         provider_continuation: dict[str, Any] | None = None,
+        capture_workbench_source: bool = False,
     ) -> bool:
         """Close a MemCore turn without discarding an already generated reply.
 
@@ -943,6 +944,7 @@ class MemoryTurnHostMixin:
         and schedules the same provider-aware compaction path.
         """
 
+        final_output.pop('_workbench_final_source', None)
         if not str(turn_id or "").strip():
             return True
         private_scope = current_private_scope(self)
@@ -971,6 +973,11 @@ class MemoryTurnHostMixin:
             )
             if not completion or bool(completion.get("ok")):
                 if completion and completion.get("ok"):
+                    source = completion.get('source_id')
+                    if (capture_workbench_source and source and source == assistant_record.get('source_id')
+                            and completion.get('turn_id') == turn_id and final_output.get('speech')
+                            and not final_output.get('_notification_suppressed') and not final_output.get('_tool_finished_turn')):
+                        final_output['_workbench_final_source'] = source
                     self._clear_open_memcore_turn_guard(turn_id)
                     if final_output.get("_notification_suppressed"):
                         try:

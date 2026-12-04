@@ -1,4 +1,5 @@
 import { computed, reactive, ref, watch } from "vue";
+import { binaryKind, resourceMetadata } from '../resources/preview-policy';
 import type {
   MessageView,
   RequestedMemoryRef,
@@ -10,10 +11,12 @@ import type {
 } from "./models";
 import { createEventProjection, runStatus } from "./projection";
 import { createTyping } from "./typing";
-import { createArtifactPreviewCache, type PreviewLease, type PreviewMetadata } from './artifact-preview-cache';
+import { createArtifactPreviewCache, type PreviewLease } from './artifact-preview-cache';
 import { applyRunSnapshot, exactRun, continueRequestId } from './recovery';
 import { createCollaborationState } from "./collaboration-state";
+import type { RoomPostBody } from "../rooms/types";
 import type { ModelSelectionApi } from './model-selection';
+import type { PromptApi } from './custom-prompts';
 import {
   MAX_SELECTED_SKILLS,
   normalizeSkillNames,
@@ -26,6 +29,7 @@ import {
   toRequestedMemoryPayload,
 } from "../memory/composer-memories";
 import { extractRoleTurnContext } from "./role-turn-context";
+import { fileAction } from '../transport/file-actions';
 import {
   createWorkbenchApi,
   type HostState,
@@ -37,7 +41,10 @@ import {
 export function createLiveState(host: WorkbenchHost) {
   const typing = createTyping();
   const collaboration = createCollaborationState();
-  const pendingBranches = new Map<string, { signature: string; requestId: string }>();
+  // A lost POST receipt may be retried with the same intent; a confirmed POST
+  // followed by a failed list read must only repeat the read.
+  const pendingBranches = new Map<string, { requestId: string; targetId?: string }>();
+  const branchBusy = new Map<string, symbol>();
   const LIVE_PHASES = ["waiting", "thinking", "streaming"];
   const state = reactive({
     sessions: [] as SessionView[],
@@ -142,6 +149,7 @@ export function createLiveState(host: WorkbenchHost) {
       });
   }
   let viewerLease: PreviewLease | undefined, viewerTarget: ResourceView | undefined;
+  let viewerBinaryUrl: string | undefined;
   const modelApi = computed<ModelSelectionApi | undefined>(() => {
     // Depend only on connection/selection, not polling mutations of SessionView.
     void draftScope.value;
@@ -157,14 +165,19 @@ export function createLiveState(host: WorkbenchHost) {
       select: (input) => request('/model', {...input}) };
   });
   const selectedAgent = (id: string) => (id === "character" ? "" : id);
-  function resourceMetadata(data: PreviewMetadata) {
-    const suffix = String(data.name).split('.').at(-1)?.toLowerCase();
-    const kind: ResourceView['kind'] = data.mime_type.startsWith('image/') ? 'image'
-      : ['html', 'htm'].includes(suffix ?? '') ? 'html'
-      : ['md', 'markdown'].includes(suffix ?? '') ? 'markdown' : 'code';
-    return {name: data.name, kind, imageCandidate: kind === 'image', itemType: data.item_type as string | undefined,
-      description: data.preview_unavailable ? '此格式不支持内嵌预览，请打开原文件。' : `${data.size.toLocaleString()} 字节 · 会话材料`};
-  }
+  let selectionEpoch = 0;
+  watch(selectedId, () => { selectionEpoch++; }, {flush: 'sync'});
+  const promptApi = computed<PromptApi | undefined>(() => {
+    void draftScope.value;
+    const id = selectedId.value, localApi = api, version = connectionVersion, epoch = selectionEpoch;
+    if (!connected.value || !id) return undefined;
+    function request(body?: Record<string, unknown>) {
+      if (disposed || !connected.value || api !== localApi || version !== connectionVersion || epoch !== selectionEpoch)
+        return Promise.reject(Object.assign(Error('custom_prompt_scope_changed'), {outcome: 'rejected'}));
+      return localApi.request('/custom-prompts', selectedAgent(id), body);
+    }
+    return { read: () => request(), write: input => request({ ...input }) };
+  });
   const previewCache = createArtifactPreviewCache({
     metadata: async (id, signal) => {
       const localApi = api, sessionId = selectedId.value, connection = connectionVersion;
@@ -281,7 +294,17 @@ export function createLiveState(host: WorkbenchHost) {
   function sameItems<T>(a: T[] | undefined, b: T[] | undefined) {
     return a === b || !!a && !!b && a.length === b.length && a.every((item,index) => item === b[index]);
   }
-  async function refreshSessions() {
+  // A background sidebar poll must not supersede the post-receipt read that
+  // opens a new branch. Start a fresh read after the write, then share it.
+  let branchListRead: {version:number; read:Promise<boolean>} | undefined;
+  function refreshSessions(afterBranch = false): Promise<boolean> {
+    if (!afterBranch && branchListRead?.version === connectionVersion) return branchListRead.read;
+    const read = readSessions();
+    if (!afterBranch) return read;
+    const entry = branchListRead = {version:connectionVersion, read};
+    return read.finally(() => { if (branchListRead === entry) branchListRead = undefined; });
+  }
+  async function readSessions() {
     const localApi = api, version = connectionVersion, ticket = ++sessionsVersion;
     const versions = new Map(statusVersions);
     let cursor = 0,
@@ -383,6 +406,7 @@ export function createLiveState(host: WorkbenchHost) {
         pendingContinues.clear();
         snapshotTickets.clear();
         pendingBranches.clear();
+        branchBusy.clear();
         statusVersions.clear();
         for (const key of Object.keys(earlier)) delete earlier[key];
         for (const key of Object.keys(observed)) delete observed[key];
@@ -515,13 +539,13 @@ export function createLiveState(host: WorkbenchHost) {
         const preSession = state.sessions.find((s) => s.id === id);
         // A slow status snapshot must never hold the next text/trace page.
         refreshSnapshot(isSessionActive(preSession));
-        const page = await api.events(
+        const prefix = preSession?.branch?.prefix_history_available === true;
+        const [page] = await Promise.all([api.events(
           selectedAgent(id),
-          first && !cached.length
-            ? { latest: true }
-            : { after: cached.at(-1)?.sequence ?? 0 },
+          { ...(first && !cached.length ? { latest: true } : { after: cached.at(-1)?.sequence ?? 0 }),
+            ...(prefix ? { view:'local' } : {}) },
           signal,
-        );
+        ), first && prefix && !legacy.has(id) ? history(true) : Promise.resolve()]);
         if (!current()) return;
         const incoming = page.events;
         if (first || incoming.length) {
@@ -531,6 +555,13 @@ export function createLiveState(host: WorkbenchHost) {
           render(id);
         }
         if (first && !cached.length) earlier[id] = page.has_more;
+        // Older desktop dialogue can live entirely before the event boundary.
+        // Read the branch's own bounded history, never the parent's live feed.
+        if (first && !prefix && preSession?.branch && !page.has_more && !legacy.has(id) &&
+            !(state.messages[id] ?? []).some(m => m.role === 'user' || m.role === 'assistant')) {
+          await history();
+          if (!current()) return;
+        }
         observed[id] = true;
         first = false;
         const session = state.sessions.find((s) => s.id === id)!;
@@ -574,7 +605,8 @@ export function createLiveState(host: WorkbenchHost) {
     try {
       const page = await api.events(
         selectedAgent(id),
-        { before: list[0]?.sequence ?? Number.MAX_SAFE_INTEGER },
+        { before: list[0]?.sequence ?? Number.MAX_SAFE_INTEGER,
+          ...(selected.value?.branch?.prefix_history_available ? {view:'local'} : {}) },
         controller!.signal,
       );
       if (ticket !== generation) return;
@@ -590,10 +622,11 @@ export function createLiveState(host: WorkbenchHost) {
       windowAnchor.value = allMessages.value[0]?.id ?? "";
     } catch (e) { if (ticket === generation) throw e; }
   }
-  async function history() {
+  async function history(firstPage = false) {
     const id = selectedId.value,
       ticket = generation,
-      key = `${connectionVersion}:${id}`;
+      key = `${connectionVersion}:${ticket}:${id}`;
+    const prefix = selected.value?.branch?.prefix_history_available === true;
     if (readingHistory.has(key) || historyMore[id] === false) return;
     readingHistory.add(key);
     try {
@@ -601,7 +634,7 @@ export function createLiveState(host: WorkbenchHost) {
         "/history",
         selectedAgent(id),
         undefined,
-        before.has(id) ? { before: before.get(id)! } : {},
+        { ...(before.has(id) ? { before: before.get(id)! } : {}), ...(prefix ? {view:'fork_prefix'} : {}) },
       );
       if (ticket !== generation) return;
       const items: ResourceView[] = [];
@@ -611,8 +644,9 @@ export function createLiveState(host: WorkbenchHost) {
         const historySkills = normalizeSkillNames(m.requested_skills ?? m.memory_metadata?.requested_skills);
         const historyMemories = normalizeRequestedMemories(m.requested_memories ?? m.memory_metadata?.requested_memories);
         return {
-          id: `history:${m.seq_no}`,
-          branchable: m.role === 'user',
+          id: `${prefix ? 'fork-prefix' : 'history'}:${m.seq_no}`,
+          branchable: !prefix && m.role === 'user',
+          forkAfterId: !prefix && m.fork_after_available === true && ['user','assistant'].includes(m.role) ? `history:${m.seq_no}` : undefined,
           role: ["assistant", "user"].includes(m.role) ? m.role : "event",
           speaker: m.role === "assistant" ? selected.value!.speaker : m.memory_metadata?.actor_display_name || (m.role === "user" ? "我" : "系统记录"),
           time: new Date(m.timestamp * 1000).toLocaleString(),
@@ -627,7 +661,7 @@ export function createLiveState(host: WorkbenchHost) {
       if (page.next_before_seq) before.set(id, page.next_before_seq);
       historyMore[id] = page.has_more;
       render(id);
-      windowAnchor.value = allMessages.value[0]?.id ?? "";
+      if (!firstPage) windowAnchor.value = allMessages.value[0]?.id ?? "";
     } finally {
       readingHistory.delete(key);
     }
@@ -772,19 +806,39 @@ export function createLiveState(host: WorkbenchHost) {
   }
   const stop = () => controlRun('stop');
   const continueRun = () => controlRun('continue');
-  async function branch(message: MessageView, text: string) {
-    const id = selectedId.value, localApi = api, ticket = generation;
-    if (message.role !== "user" || !/^(event|history):\d+$/.test(message.id)) throw Error("没有找到这条消息的原始记录。");
-    const signature = JSON.stringify([message.id, text]);
-    const previous = pendingBranches.get(id);
-    const requestId = previous?.signature === signature ? previous.requestId : crypto.randomUUID();
-    pendingBranches.set(id, { signature, requestId });
-    const result = await localApi.request("/branches", selectedAgent(id), { event_id: message.id, text, request_id: requestId });
-    if (disposed || api !== localApi || ticket !== generation) return;
-    pendingBranches.delete(id);
-    if (!await refreshSessions() || ticket !== generation) return;
-    selectedId.value = result.agent_id;
-    archived.value = false; query.value = "";
+  const branch = (message: MessageView, text: string) => applyBranch(message, {mode:'edit',text});
+  const forkAfter = (message: MessageView) => applyBranch(message, {mode:'fork_after'});
+  async function applyBranch(message: MessageView, action: {mode:'edit';text:string} | {mode:'fork_after'}) {
+    const id = selectedId.value, localApi = api, version = connectionVersion, epoch = selectionEpoch;
+    const eventId = action.mode === 'edit' ? message.id : message.forkAfterId;
+    if (action.mode === 'edit' && message.role !== 'user' || !eventId || !/^(event|history):\d+$/.test(eventId))
+      throw Error(action.mode === 'edit' ? '没有找到这条消息的原始记录。' : '此节点没有可用的分支记录。');
+    if (branchBusy.has(id)) throw Error('此会话正在创建分支，请稍候。');
+    const body = action.mode === 'edit' ? {text:action.text} : {mode:action.mode};
+    const signature = JSON.stringify([id, eventId, body]);
+    const intent = pendingBranches.get(signature) ?? {requestId: crypto.randomUUID()};
+    const token = Symbol();
+    const current = () => !disposed && api === localApi && version === connectionVersion && epoch === selectionEpoch;
+    pendingBranches.set(signature, intent); branchBusy.set(id, token);
+    try {
+      if (!intent.targetId) {
+        const result = await localApi.request('/branches', selectedAgent(id), {event_id:eventId, ...body, request_id:intent.requestId});
+        if (result.ok !== true || typeof result.agent_id !== 'string' || !result.agent_id.trim() || result.agent_id === id ||
+          (action.mode === 'fork_after' && (result.branch?.mode !== 'fork_after' || result.run_id)))
+          throw Error('未收到有效的分支回执，请保留当前内容重试。');
+        intent.targetId = result.agent_id;
+      }
+      if (!current()) return false;
+      let refreshed = false;
+      try { refreshed = await refreshSessions(true); } catch { /* A read failure does not reverse the write. */ }
+      if (!current()) return false;
+      if (!refreshed || !state.sessions.some(s => s.id === intent.targetId))
+        throw Error('已收到分支回执，暂时未能打开新会话。保持内容不变重试，只会重新读取会话列表。');
+      pendingBranches.delete(signature);
+      selectedId.value = intent.targetId!;
+      archived.value = false; query.value = '';
+      return true;
+    } finally { if (branchBusy.get(id) === token) branchBusy.delete(id); }
   }
   async function choose(input?: { files: File[] } | { paths: string[] }) {
     const id = selectedId.value, version = connectionVersion, localContext = { ...context }, localApi = api;
@@ -909,13 +963,7 @@ export function createLiveState(host: WorkbenchHost) {
       ) => currentApi.collaborationRoomMessages(roomId, query, signal),
       postMessage: (
         roomId: string,
-        body: {
-          request_id: string;
-          body: string;
-          mentions?: string[];
-          reply_to_seq?: number;
-          artifact_handles?: string[];
-        },
+        body: RoomPostBody,
         signal?: AbortSignal,
       ) => currentApi.collaborationPostMessage(roomId, body, signal),
       wakeMembers: (
@@ -1073,7 +1121,7 @@ export function createLiveState(host: WorkbenchHost) {
     const target = state.resources[sessionId]?.find((r) => r.id === id);
     if (!target) return;
     if (previewRead?.sessionId === sessionId && previewRead.target === target) return;
-    if (viewerTarget === target && viewerLease?.state.status === 'ready') return;
+    if (viewerTarget === target && target.loaded) return;
     releasePreviews();
     const version = ++previewVersion;
     if (target.loaded) return;
@@ -1107,9 +1155,17 @@ export function createLiveState(host: WorkbenchHost) {
         return;
       }
       const data = lease.state.metadata!;
+      const binary = binaryKind(data.mime_type);
+      if (binary) {
+        const blob = await localApi.binaryPreview(agent, id, data, signal);
+        if (!current()) return;
+        if (binary === 'pdf') target.pdfBlob = blob;
+        else viewerBinaryUrl = URL.createObjectURL(blob);
+      }
       Object.assign(target, {
         ...resourceMetadata(data),
-        url: lease.state.url,
+        url: viewerBinaryUrl ?? lease.state.url,
+        tableRows: data.table_rows,
         content: data.text ?? "",
         loaded: true,
         truncated: data.truncated,
@@ -1138,8 +1194,9 @@ export function createLiveState(host: WorkbenchHost) {
     previewVersion++;
     previewRead?.controller.abort();
     previewRead = undefined;
+    if (viewerBinaryUrl) { URL.revokeObjectURL(viewerBinaryUrl); viewerBinaryUrl = undefined; }
     viewerLease?.release(); viewerLease = undefined;
-    if (viewerTarget) { viewerTarget.url = undefined; viewerTarget.loaded = false; }
+    if (viewerTarget) { viewerTarget.url = undefined; viewerTarget.pdfBlob = undefined; viewerTarget.loaded = false; }
     viewerTarget = undefined;
   }
   function clearPreviewScope() { releasePreviews(); previewCache.clear(); }
@@ -1147,6 +1204,7 @@ export function createLiveState(host: WorkbenchHost) {
     state,
     collaboration,
     branch,
+    forkAfter,
     selectedId,
     selected,
     sessions,
@@ -1189,6 +1247,7 @@ export function createLiveState(host: WorkbenchHost) {
     validateConnection,
     projects,
     modelApi,
+    promptApi,
     selectProject,
     beginCreate,
     create,
@@ -1209,7 +1268,11 @@ export function createLiveState(host: WorkbenchHost) {
     diff,
     settings: () => host.settings(),
     file: (resource: ResourceView, action: string) =>
-      host.file(context, resource.id, resource.name, action, selectedAgent(selectedId.value)),
+      host.file(context, resource.id, resource.name, fileAction(action), selectedAgent(selectedId.value)),
+    async revealSaved(path: string) {
+      if (!host.revealSaved) throw Error('当前窗口不支持定位已保存文件。');
+      await host.revealSaved(path);
+    },
     releasePreviews,
     dispose() {
       disposed = true;

@@ -1,0 +1,43 @@
+/* Diff only: leave status colors alone. The theme option retains V10 reading colors. */
+:root {
+  --diff-add-bg: var(--add-bg);
+  --diff-del-bg: var(--del-bg, var(--remove-bg));
+  --diff-add-ink: var(--ok, var(--success));
+  --diff-del-ink: var(--err, var(--danger));
+}
+:root[data-theme="light"][data-diff-palette="coast"] {
+  --diff-add-bg: #d8ebfb; --diff-add-ink: #19547e;
+  --diff-del-bg: #ffebc5; --diff-del-ink: #794600;
+}
+:root[data-theme="dark"][data-diff-palette="coast"] {
+  --diff-add-bg: #19374d; --diff-add-ink: #9bd8ff;
+  --diff-del-bg: #49371d; --diff-del-ink: #ffd28a;
+}
+:root[data-theme="light"][data-diff-palette="orchid"] {
+  --diff-add-bg: #caeee8; --diff-add-ink: #075f58;
+  --diff-del-bg: #e9def9; --diff-del-ink: #64418c;
+}
+:root[data-theme="dark"][data-diff-palette="orchid"] {
+  --diff-add-bg: #163e3b; --diff-add-ink: #8ae2d7;
+  --diff-del-bg: #392e4e; --diff-del-ink: #d8b9ff;
+}
+:root[data-theme="light"][data-diff-palette="berry"] {
+  --diff-add-bg: #dfedbb; --diff-add-ink: #496319;
+  --diff-del-bg: #fad8e4; --diff-del-ink: #853251;
+}
+:root[data-theme="dark"][data-diff-palette="berry"] {
+  --diff-add-bg: #324021; --diff-add-ink: #cbdf8e;
+  --diff-del-bg: #4b2637; --diff-del-ink: #ffaeca;
+}
+:root[data-theme="light"][data-diff-palette="graphite"] {
+  --diff-add-bg: #eff1f3; --diff-add-ink: #485769;
+  --diff-del-bg: #ccd0d5; --diff-del-ink: #333a42;
+}
+:root[data-theme="dark"][data-diff-palette="graphite"] {
+  --diff-add-bg: #3d464e; --diff-add-ink: #eef4fa;
+  --diff-del-bg: #25282c; --diff-del-ink: #b5bdc5;
+}
+.diff-preview { display: flex; gap: 4px; margin-top: 8px; font: 12px/1.6 var(--mono, monospace); }
+.diff-preview span { flex: 1; padding: 3px 10px; border-radius: 4px; }
+.diff-preview-add { color: var(--diff-add-ink); background: var(--diff-add-bg); }
+.diff-preview-del { color: var(--diff-del-ink); background: var(--diff-del-bg); }

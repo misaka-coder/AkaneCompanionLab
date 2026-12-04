@@ -9,7 +9,7 @@
 | 登记幂等、作用域、claim/取消、工具等待与命令关闭 | [执行与租约](docs/execution_lifecycle.md)；store/admission、lifecycle、leases、tools/managed、processes |
 | Agent 队头、输入转交、恢复 CAS 与 due | [队列与恢复](docs/agent_recovery.md)；store/subagents、agent_recovery、recovery、due |
 | 通知重复/丢失、模型消费、文件回执、结果还原 | [完成与交付](docs/completion_delivery.md)；completions、store/completion、results |
-| 名称/归档、历史/观察分页、消息/项目绑定、持久短名与活动来源 | [记录与作用域](docs/records_scope.md)；agent_sessions、store/agent_views、subagents、references、activities |
+| 名称/归档、历史/观察分页、消息/项目绑定、持久短名、活动来源与书桌提示 | [记录与作用域](docs/records_scope.md)；agent_sessions、store/agent_views、subagents、references、activities、custom_prompts |
 | 工作流资产与后台执行 | [工作流](docs/execution_lifecycle.md#工作流与资产)；workflows/runtime、assets |
 
 ## 装配与状态归属
@@ -44,7 +44,7 @@
 | 工具等待/取消/进程/工作流 | `test_host_tool_jobs`、`test_host_tool_job_boundaries`、`test_host_execution_jobs`、`test_tool_foreground_execution`、`test_execution_wiring`、`test_host_workflow_jobs`、`test_workspace_artifact_handoff` |
 | Agent 队列/服务恢复/共享冷却 | `test_agent_job_recovery_store`、`test_agent_model_recovery_runtime`、`test_host_loop_due`、`test_agent_cooldown_recovery`、`test_route_cooldown`、`test_subagent_shared_conversation` |
 | 完成请求证据/重启/撤权/渠道 | `test_tool_completion_boundary`、`test_tool_completion_request_guards`、`test_tool_completion_restart`、`test_completion_model_cancellation`、`test_idle_completion_consumption`、`test_host_completion_batch`、`test_session_completion_batches`、`test_plugin_completion_revocation`、`test_completion_satellite_cancellation`、`test_desktop_completion_file_scope` |
-| 工作会话/观察/引用/目标关联 | `test_host_subagent_jobs`、`test_subagent_management`、`test_agent_messages`、`test_agent_message_continuation`、`test_subagent_continuation`、`test_workbench_sessions`、`test_workbench_resources`、`test_workbench_feedback`、`test_workbench_observations`、`test_tool_references`、`test_goal_job_correlation` |
+| 工作会话/观察/引用/目标关联 | `test_host_subagent_jobs`、`test_subagent_management`、`test_subagent_dispatch_snapshot`（先导入、后登记，运行前核验注册收据）、`test_agent_messages`、`test_agent_message_continuation`、`test_subagent_continuation`、`test_workbench_sessions`、`test_workbench_resources`、`test_workbench_feedback`、`test_workbench_observations`、`test_tool_references`、`test_goal_job_correlation` |
 | 装配与活动来源 | `test_bot_runtime_boundaries`、`test_backend_route_modules`、`test_role_activities`、`test_initiative_activities` |
 
 [后端 smoke](../../scripts/smoke_core_backend.py)用临时数据及 loopback 模型验证装配、HTTP 聊天/记忆和本地命令。真实 QQ/桌宠界面、外部服务、物理交付仍由对应环境验收。

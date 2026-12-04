@@ -17,7 +17,7 @@ function fixture() {
   const observations: Record<string,ViewEvent[]> = {"":[],a:[]};
   let failedSend = false, bodyReads=0;
   const host: WorkbenchHost = {
-    load: async () => ({...identity}), settings: async()=>{}, choose:async()=>({items:[]}),file:async()=>{},
+    load: async () => ({...identity}), settings: async()=>{}, choose:async()=>({items:[]}),file:async()=>{ throw Error('unexpected file action'); },
     fetch: async (url,init) => {
       const parsed = new URL(url),path=parsed.pathname.split("/workbench")[1], agent=parsed.searchParams.get("agent_id") || "";
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -78,6 +78,17 @@ describe('expanded message feedback', () => {
     const original=host.fetch; let reads=0;
     host.fetch=(url,init)=>url.includes('/content/') ? (reads++,Promise.resolve(new Response(JSON.stringify({text:'',total:0,next_offset:null})))) : original(url,init);
     await c.expandTool(tool); await c.expandTool(tool); expect(reads).toBe(1); expect(tool.inputText).toBe('');
+  });
+});
+describe('custom prompt transport', () => {
+  it('uses the selected role or agent identity, never reactivates a stale writer on A-B-A', async () => {
+    const {c,requests}=fixture(); await c.connect(); await flush();
+    const role = c.promptApi.value!; await role.read(); c.selectedId.value='a'; await flush();
+    const agent = c.promptApi.value!; await agent.write({action:'end',id:'p',expected_revision:3});
+    c.selectedId.value='character'; await flush(); await expect(role.read()).rejects.toMatchObject({outcome:'rejected'});
+    await expect(agent.read()).rejects.toMatchObject({outcome:'rejected'});
+    const calls=requests.filter(r=>r.path==='/custom-prompts'); expect(calls.map(r=>r.agent)).toEqual(['','a']);
+    expect(calls[1].body).toMatchObject({action:'end',id:'p',expected_revision:3,agent_id:'a',real_user_id:'owner',user_id:'desktop',character_pack_id:'cecilia'});
   });
 });
 describe('working session model transport', () => {
@@ -308,6 +319,78 @@ describe('submission attachment snapshots', () => {
   });
 });
 describe('context snapshot branches', () => {
+  it('opens a history-only fork at its own cut without a first message or a parent-history read', async () => {
+    const {c, host, requests} = fixture();
+    const original = host.fetch, reads:string[] = [];
+    host.fetch = async (url, init) => {
+      const u = new URL(url), id = u.searchParams.get('agent_id') || '';
+      if (u.pathname.endsWith('/sessions')) return Response.json({character:{name:'角色'},sessions:[
+        {agent_id:'a',label:'gemini',archived:false,status:'idle',branch:{mode:'fork_after',source_agent_id:'parent'}}],next_cursor:0});
+      if (u.pathname.endsWith('/history')) {
+        reads.push(id); return Response.json({messages:[{seq_no:1,role:'user',content:id==='a'?'切点之前的提问':'切点之后'},
+          {seq_no:2,role:'assistant',content:'选中的回复'}],has_more:false});
+      }
+      return original(url, init);
+    };
+    await c.connect(); await flush(); c.selectedId.value='a'; await flush();
+    expect(c.messages.value.map(m=>m.text)).toEqual(['切点之前的提问','选中的回复']);
+    c.selectedId.value='character'; await flush(); c.selectedId.value='a'; await flush();
+    expect(reads).toEqual(['a']); expect(requests.some(r => r.path==='/messages')).toBe(false);
+  });
+
+  it('a background list refresh cannot invalidate the confirming branch read', async () => {
+    const {c, host} = fixture(); await c.connect(); await flush();
+    const original=host.fetch; let release!:()=>void, lists=0;
+    host.fetch = async (url,init) => {
+      if (url.includes('/branches?')) return Response.json({ok:true,agent_id:'a',branch:{mode:'fork_after'}});
+      if (url.includes('/sessions?')) { lists++; await new Promise<void>(r=>{release=r;}); }
+      return original(url,init);
+    };
+    const fork=c.forkAfter({id:'event:7',forkAfterId:'event:7',role:'user',speaker:'我',time:'',text:'原文'});
+    await flush(); const polling=c.validateConnection(); await flush(); expect(lists).toBe(1);
+    release(); await polling; expect(await fork).toBe(true); expect(c.selectedId.value).toBe('a');
+  });
+
+  it('keeps immutable prefix pages separate from local events when a fork already has a reply', async () => {
+    const {c, host} = fixture(); const original=host.fetch;
+    const views:string[]=[];
+    host.fetch=async(url,init)=>{
+      const u=new URL(url), q=u.searchParams;
+      if(u.pathname.endsWith('/sessions')) return Response.json({character:{name:'角色'},next_cursor:0,sessions:[
+        {agent_id:'a',label:'分支',status:'idle',branch:{mode:'fork_after',prefix_history_available:true}}]});
+      if(q.get('agent_id')==='a' && u.pathname.endsWith('/events')){
+        views.push(q.get('view')||'missing'); return Response.json({events:[{type:'input',sequence:2,at:3,run_id:'r',content_length:0,data:{text:'子会话继续'}}],has_more:false,cursor:2});
+      }
+      if(q.get('agent_id')==='a' && u.pathname.endsWith('/history')){
+        views.push(q.get('view')||'missing'); const earlier=q.has('before');
+        return Response.json({messages:[{seq_no:earlier?1:2,role:earlier?'user':'assistant',content:earlier?'起点':'切点'}],has_more:!earlier,next_before_seq:earlier?null:2});
+      }
+      return original(url,init);
+    };
+    await c.connect(); await flush(); c.selectedId.value='a'; await flush();
+    expect(c.messages.value.map(m=>m.text)).toEqual(['切点','子会话继续']);
+    await c.loadEarlier(); expect(c.messages.value.map(m=>m.text)).toEqual(['起点','切点','子会话继续']);
+    expect(c.messages.value[0]).toMatchObject({id:'fork-prefix:1',branchable:false});
+    expect(views.sort()).toEqual(['fork_prefix','fork_prefix','local']);
+  });
+  it('uses only attested checkpoints; forks without text using the final event, not the merged stage id', async () => {
+    const {c,host,observations} = fixture();
+    observations['']=[e(1,'input',{text:'old input'}),e(2,'model_start'),e(3,'final',{text:'done',fork_after_available:true})];
+    await c.connect(); await flush();
+    const [input,final]=c.messages.value;
+    expect(input.forkAfterId).toBeUndefined(); expect(final.forkAfterId).toBe('event:3'); expect(final.id).not.toBe(final.forkAfterId);
+    const original=host.fetch, bodies:any[]=[];
+    host.fetch = (url,init) => {
+      if (!url.includes('/branches?')) return original(url,init);
+      bodies.push(JSON.parse(String(init?.body)));
+      return Promise.resolve(Response.json(bodies.length === 1 ? {ok:true,agent_id:'a',run_id:'wrong'} : {ok:true,agent_id:'a',branch:{mode:'fork_after'}}));
+    };
+    await expect(c.forkAfter(input)).rejects.toThrow('没有可用的分支记录'); expect(bodies).toHaveLength(0);
+    await expect(c.forkAfter(final)).rejects.toThrow('有效的分支回执'); expect(c.selectedId.value).toBe('character');
+    await c.forkAfter(final); expect(bodies).toHaveLength(2); expect(bodies[1].request_id).toBe(bodies[0].request_id);
+    expect(bodies[1]).toMatchObject({mode:'fork_after',event_id:'event:3'}); expect(bodies[1]).not.toHaveProperty('text');
+    expect(c.selectedId.value).toBe('a');
+  });
   it('reuses the request identity after unknown outcomes and never mutates original input', async () => {
     const {c,host} = fixture(); await c.connect(); await flush();
     const original = host.fetch, bodies: any[] = []; let failed = false;
@@ -328,6 +411,39 @@ describe('context snapshot branches', () => {
     const pending=c.branch({id:'event:7',role:'user',speaker:'我',time:'',text:'原输入'},'新输入');
     c.selectedId.value='a'; await flush(); finish(new Response(JSON.stringify({ok:true,agent_id:'unexpected'}))); await pending;
     expect(c.selectedId.value).toBe('a');
+  });
+  it('locks pending writes, rejects incomplete receipts, and retries only the list after confirmation', async () => {
+    const {c,host} = fixture(); await c.connect(); await flush();
+    const input = {id:'event:7',role:'user' as const,speaker:'我',time:'',text:'原文'};
+    const original = host.fetch, bodies: any[] = []; let finish!: (value:Response)=>void, failList = true;
+    host.fetch = (url,init) => {
+      if (url.includes('/branches?')) {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Promise(resolve => {finish=resolve;});
+      }
+      if (url.includes('/sessions?') && failList) { failList=false; return Promise.reject(Error('list_unavailable')); }
+      return original(url,init);
+    };
+    const pending = c.branch(input,'修改');
+    await expect(c.branch(input,'修改')).rejects.toThrow('正在创建分支');
+    expect(bodies).toHaveLength(1);
+    finish(Response.json({ok:true})); await expect(pending).rejects.toThrow('有效的分支回执');
+    expect(c.selectedId.value).toBe('character');
+    const retry = c.branch(input,'修改'); finish(Response.json({ok:true,agent_id:'a'}));
+    await expect(retry).rejects.toThrow('只会重新读取');
+    expect(c.selectedId.value).toBe('character');
+    expect(await c.branch(input,'修改')).toBe(true);
+    expect(bodies).toHaveLength(2); expect(bodies[0].request_id).toBe(bodies[1].request_id);
+    expect(c.selectedId.value).toBe('a');
+  });
+  it('does not steal focus after an immediate A → B → A switch', async () => {
+    const {c,host} = fixture(); await c.connect(); await flush();
+    const original = host.fetch; let finish!: (value:Response)=>void;
+    host.fetch = (url,init) => url.includes('/branches?') ? new Promise(resolve=>{finish=resolve;}) : original(url,init);
+    const pending=c.branch({id:'event:7',role:'user',speaker:'我',time:'',text:'原文'},'改文');
+    c.selectedId.value='a'; c.selectedId.value='character';
+    finish(Response.json({ok:true,agent_id:'a'})); expect(await pending).toBe(false);
+    expect(c.selectedId.value).toBe('character');
   });
 });
 const imageMetadata = { ok: true, name: "preview.png", size: imageBytes.length, mime_type: "image/png", item_type: "attachment" };
@@ -667,7 +783,7 @@ describe("workbench live view uses the original session port",()=>{
         return Promise.resolve(new Response(JSON.stringify({
           ok: true,
           status: "ready",
-          skills: [{ name: "draw-cecilia", description: "画塞西莉亚", source: "bundled", revision: "r2" }],
+          skills: [{ name: "subagent-delegation", description: "委派" }, { name: "agent-room", description: "群聊" }],
         })));
       }
       if (url.includes("/messages?")) {
@@ -678,16 +794,18 @@ describe("workbench live view uses the original session port",()=>{
     };
     await c.connect(); await flush();
     await c.loadSkills();
-    expect(c.sessionSkills.character.map((s) => s.name)).toEqual(["draw-cecilia"]);
-    c.addSkill("draw-cecilia");
-    const pending = c.send("画一张看看");
+    expect(c.sessionSkills.character.map((s) => s.name)).toEqual(["subagent-delegation", "agent-room"]);
+    c.addSkill("subagent-delegation");
+    c.addSkill("agent-room");
+    const pending = c.send("一起复核这份计划");
     await flush();
     // Add another skill while the first send is still in flight; it must not be cleared on acceptance.
     c.addSkill("coding-project");
     finishSend(new Response(JSON.stringify({ ok: true, run_id: "r-skill" })));
     expect(await pending).toBe(false);
     expect(c.selectedSkills.character).toEqual(["coding-project"]);
-    expect(sentBody?.requested_skills).toEqual(["draw-cecilia"]);
+    expect(sentBody?.requested_skills).toEqual(["subagent-delegation", "agent-room"]);
+    expect(sentBody?.message).toBe("一起复核这份计划");
     c.selectedId.value = "a"; await flush();
     await c.loadSkills();
     expect(c.sessionSkills.a.map((s) => s.name)).toEqual(["coding-project"]);

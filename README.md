@@ -52,7 +52,7 @@
 | 电脑操作（Computer Use）& 浏览器协同 | Alpha | Windows 本机受控设备、托管浏览器与个人 Chrome 桥接 |
 | 角色工坊 | Alpha | 创建、校准、导入与切换自定义角色包 |
 | 插件（SDK）/ Skills / MCP | Alpha | 独立进程插件审计、Skill 热发布与 MCP 接入 |
-| QQ / NapCat 渠道 | 可选（默认关闭） | 共享同一后端与记忆，在「她的书桌」设置页启用 |
+| QQ / NapCat 渠道 | 新版 Windows 便携包默认可接入 | 在「她的书桌 → 设置 → 消息」填机器人 QQ，使用已安装的 NapCat 扫码；不接 QQ 也能用桌宠 |
 | TTS / ASR / 视觉 / 图像生成等 | 可选 | 支持 Edge-TTS、GPT-SoVITS、Irodori、ComfyUI 等外部或本地服务 |
 | Windows 一键准备/启动 | 可用 | 自动建 `.venv`、装依赖并引导首次模型配置 |
 | Windows x64 发行物 | 见 [GitHub Releases](https://github.com/misaka-coder/AkaneCompanionLab/releases) 的 Assets | 桌面成品与源码是不同的下载项；不提供原生 Linux/macOS 桌面安装器 |
@@ -112,7 +112,7 @@ flowchart LR
 
 之后日常使用只需双击同一个 `启动_Akane.bat`。想要体验全屏沉浸剧场时，双击 `启动_片刻小屋.bat`。
 
-> 旧入口 `start_akane_next.bat`、`start_akane_local_test.bat`、`start_akane_local_qq_test.bat`、`start_akane_local_capabilities.bat` 和 `启动_Akane桌宠.bat` 在无参数双击时均会自动转发到同一公开入口（显式传参时保留原开发/验收行为）。QQ 是同一运行环境中的可选渠道，直接在书桌设置页启用即可，不会拆出另一套角色、模型或记忆。
+> QQ 与桌宠共享后端和记忆。含 QQ 首配向导的 Windows 便携包不必编辑 `.env`；源码部署沿用本实例的启动配置。旧版 `v2026.11.30-alpha.1` 尚不含便携首配向导。详见[本机 QQ 接入](docs/local_qq_setup_v1.md)。
 
 **配置与数据存放**：
 - 可视配置支持 OpenAI、DeepSeek、Google Gemini、Anthropic、Ollama 及其他 OpenAI 兼容服务；API Key 仅保存在被 Git 忽略的 `%LOCALAPPDATA%\Akane\users_data\_local\model_service.json`（前端接口只返回 `hasApiKey`，不回传明文密钥）。`.env` 继续作为服务器部署和 CHAT / AUX / TEXT / VISION 高级分工入口。

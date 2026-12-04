@@ -145,7 +145,7 @@ describe("createLiveState role turn context forwarding", () => {
       },
       settings: async () => ({}),
       choose: async () => ({ items: [] }),
-      file: async () => ({}),
+      file: async () => { throw Error('unexpected file action'); },
       listenDeskSnapshot: async (cb) => {
         snapshotListeners.push(cb);
         return unlisten;

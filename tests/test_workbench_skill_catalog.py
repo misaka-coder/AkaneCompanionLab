@@ -62,6 +62,7 @@ class WorkbenchSkillCatalogTests(IsolatedAsyncioTestCase):
             client_context=self.engine._resolve_client_protocol_context.return_value,
             profile_user_id="private-profile", session_id="private-session", character_pack_id="cecilia",
             authorization_profile_user_id="owner", domain_profile_id=DomainProfileRegistry().get("").id, intent_text="",
+            prompt_skill_sample=None,
         )
         self.assertIsNone(self.engine.store.get_session(self.scope.profile, self.scope.session))
         self.assertEqual(self.engine.inputs, [])
@@ -77,6 +78,7 @@ class WorkbenchSkillCatalogTests(IsolatedAsyncioTestCase):
             client_context=self.engine._resolve_client_protocol_context.return_value,
             profile_user_id="owner", session_id="desktop", character_pack_id="cecilia",
             authorization_profile_user_id="owner", domain_profile_id=DomainProfileRegistry().get("").id, intent_text="",
+            prompt_skill_sample=None,
         )
         for changes in ({"user_id": "other-session"}, {"real_user_id": "other-owner"},
                         {"character_pack_id": "other-character"}, {"agent_id": "unknown"}):

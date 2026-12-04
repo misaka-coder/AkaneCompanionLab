@@ -19,7 +19,7 @@ AGENT_ROOM_ACTION_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "remove": (("room_id", "expected_revision", "membership_id"), ("request_id",)),
     "archive": (("room_id", "expected_revision"), ("request_id",)),
     "dissolve": (("room_id", "expected_revision"), ("request_id",)),
-    "post": (("body",), ("room_id", "mentions", "reply_to_seq", "artifact_handles", "finish_turn", "request_id")),
+    "post": (("body",), ("room_id", "mentions", "wake_policy", "reply_to_seq", "artifact_handles", "finish_turn", "request_id")),
     "wake": (("room_id", "membership_ids"), ("order", "body", "request_id")),
 }
 
@@ -66,7 +66,7 @@ AGENT_ROOM_OUTPUT_SCHEMA: dict[str, Any] = {
         "wakes": {
             "type": "array",
             "items": _WAKE_RECEIPT_SCHEMA,
-            "description": "Explicit mention/wake admission receipts; pending means queued in the outbox, not finished.",
+            "description": "Wake receipts; pending means queued in the outbox, not delivered or read.",
         },
         "artifacts": {
             "type": "array",
@@ -94,7 +94,7 @@ AGENT_ROOM_TOOL_SPEC = CapabilityToolSpec(
         "own conversation and is NEVER forwarded to a room automatically; to speak in a room, explicitly "
         "call agent_room(action='post', body=...). Only a unique host-bound room wake supplies the default "
         "destination; otherwise use list, then pass room_id='roomN'. An explicit target always wins. "
-        "Use mentions (membership_ids) on post or "
+        "Posts sync without waking by default. Use wake_policy='all' for a group handoff, mentions for specific members, or "
         "action='wake' (owner/moderator only; order='parallel' or 'serial') to explicitly wake model members. "
         "For post only, set finish_turn=true when posting to the room is your last step and no further reply "
         "in the current conversation is needed (errors always return for follow-up). Management actions "
@@ -171,6 +171,10 @@ AGENT_ROOM_TOOL_SPEC = CapabilityToolSpec(
                 "maxItems": 32,
                 "items": {"type": "string", "minLength": 1, "maxLength": 96, "pattern": "\\S"},
                 "description": "post only: active membership_ids to explicitly @-mention and wake.",
+            },
+            "wake_policy": {
+                "type": "string", "enum": ["sync", "all"],
+                "description": "post only: sync by default; all wakes eligible peers without listing IDs. Nonempty mentions target only those members in either mode.",
             },
             "reply_to_seq": {
                 "type": "integer",

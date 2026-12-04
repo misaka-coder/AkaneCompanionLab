@@ -35,6 +35,9 @@ class InputStore:
         self.recorded = []
         self.acknowledged = []
 
+    def registration_snapshot_id(self, agent_id, *, owner):
+        return ''
+
     def subagent_project_instructions(self, run_id, *, owner, snapshot=None):
         return snapshot or {"text": ""}
 

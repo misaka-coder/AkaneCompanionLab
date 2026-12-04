@@ -42,8 +42,8 @@ describe("readMessages", () => {
   it("describes a live channel from the real payload", () => {
     const view = readMessages(live());
     expect(view.available).toBe(true);
-    expect(view.tone).toBe("ok");
-    expect(view.summary).toBe("QQ 通道开着，接到 http://127.0.0.1:3003。");
+    expect(view.tone).toBe("neutral");
+    expect(view.summary).toContain("在线状态请看通道自检");
     expect(view.channel).toMatchObject({
       enabled: true,
       botAccount: "900070007",
@@ -134,5 +134,10 @@ describe("readSelfCheck", () => {
 
   it("returns null when the probe produced nothing", () => {
     expect(readSelfCheck(null)).toBeNull();
+  });
+
+  it('never passes a different logged-in QQ as the configured bot', () => {
+    expect(readSelfCheck(payload(), '900070008')).toMatchObject({ok: false, reason: expect.stringContaining('账号与当前配置')});
+    expect(readSelfCheck(payload(), '900070007')?.ok).toBe(true);
   });
 });

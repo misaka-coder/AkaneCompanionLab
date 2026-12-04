@@ -16,6 +16,8 @@ stop/continue 传入准确 run/epoch/revision 和稳定 request_id，保留实�
 
 ## 目标问题与分支
 
+`GET/POST /workbench/custom-prompts` 仅走精确绑定 Bot 的桌面短期凭据或管理员准入；两端均先鉴权。Agent 必须属于选中物理桌面，客户端不能指定底层记忆 namespace。模板、当前启用项的独立修订和并发失败协议见[工作台契约](../../channels/desktop/workbench/CONTRACT.md)。验证 `test_workbench_custom_prompts`、`test_desktop_conversation_auth`。
+
 goal/questions/branches 使用原目标 adapter、问题编排与分支服务。active 目标 mutation 成功后 await adapter.progress 进入既有 idle/queue 调度；CAS、答案幂等和分支边界归各自 owner。questions GET 的 offset/limit 由 Query 校验并传入原待处理分页，已保存回答的交接状态独立返回。回答与分支 202 不等于模型消费或交接成功。
 
 ## 桌宠资源与时间线

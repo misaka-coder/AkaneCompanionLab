@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ResourceView } from "../app/models";
+import { previewNotice } from './preview-notice';
 
 // Presentation only: live-state owns the validated artifact URL, cancellation and
 // revocation. Never fetch the path/URL here or export the rendered image pixels.
-const props = defineProps<{ resource: ResourceView; demo?: boolean; fileError?: string; fileBusy?: boolean }>();
+const props = defineProps<{ resource: ResourceView; demo?: boolean; fileError?: string; fileBusy?: boolean; savedPath?: string }>();
 const emit = defineEmits<{ close: []; file: [resource: ResourceView, action: string] }>();
 const dialog = ref<HTMLDialogElement>(), stage = ref<HTMLElement>(), image = ref<HTMLImageElement>();
 const closeButton = ref<HTMLButtonElement>();
@@ -17,7 +18,7 @@ const url = computed(() => {
   const value = props.resource.url || '';
   return props.demo || value.startsWith('blob:') ? value : '';
 });
-const error = computed(() => props.resource.error || decodeError.value ||
+const error = computed(() => previewNotice(props.resource.error) || decodeError.value ||
   (props.resource.url && !url.value ? '图片地址未经工作台验证，无法预览。' : ''));
 const selection = computed(() => mode.value === 'fit' ? 'fit' : [1, 2, 4].includes(scale.value) ? String(scale.value) : 'custom');
 const imageStyle = computed(() => ({ width: `${width.value * scale.value}px`, height: `${height.value * scale.value}px`,
@@ -157,6 +158,7 @@ onBeforeUnmount(() => {
         </select>
         <button type="button" aria-label="放大图片" :disabled="!ready || scale >= 8" @click="zoom(scale * 1.25)">＋</button>
         <button v-if="!demo" type="button" aria-label="打开原文件" title="打开原文件" :disabled="fileBusy" @click="emit('file', resource, 'open')">↗</button>
+        <button v-if="!demo" class="iv-save-as" type="button" title="选择文件夹和文件名" :disabled="fileBusy" @click="emit('file', resource, 'save_as')">另存为…</button>
         <button v-if="!demo" type="button" aria-label="保存到桌面" title="保存原文件到桌面" :disabled="fileBusy" @click="emit('file', resource, 'save_desktop')">↓</button>
         <button ref="closeButton" type="button" aria-label="关闭图片预览" title="关闭 · Esc" @click="close">×</button>
       </div>
@@ -169,7 +171,7 @@ onBeforeUnmount(() => {
       <p v-if="error" class="iv-status" role="alert">{{ error }}</p>
       <p v-else-if="!ready" class="iv-status" role="status">正在载入图片…</p>
     </div>
-    <footer class="iv-footer"><p v-if="fileError" class="iv-file-error" role="alert">{{ fileError }}</p><p v-if="fileBusy" role="status">正在处理原文件…</p><span v-if="ready">{{ width }} × {{ height }} · {{ Math.round(scale * 100) }}% · </span>滚轮 / 捏合缩放 · 拖动 / 横向滚动平移 · 双击适应 / 原尺寸 · Esc 关闭</footer>
+    <footer class="iv-footer"><p v-if="fileError" class="iv-file-error" role="alert">{{ fileError }}</p><p v-if="fileBusy" role="status">正在处理原文件…</p><p v-if="savedPath" role="status" :title="savedPath">已保存 · <button class="text-button" :disabled="fileBusy" @click="emit('file', resource, 'reveal_saved')">打开所在位置</button></p><span v-if="ready">{{ width }} × {{ height }} · {{ Math.round(scale * 100) }}% · </span>滚轮 / 捏合缩放 · 拖动 / 横向滚动平移 · 双击适应 / 原尺寸 · Esc 关闭</footer>
   </dialog>
 </template>
 
@@ -184,6 +186,8 @@ onBeforeUnmount(() => {
 .iv-controls button { width: 44px; display: grid; place-items: center; font-size: 24px; line-height: 1; }
 .iv-controls select { padding: 0 12px; max-width: 140px; font-size: 14px; }
 .iv-controls button:hover { background: var(--accent-soft); }
+.iv-controls .iv-save-as { width: auto; padding: 0 10px; font-size: 13px; white-space: nowrap; }
+.iv-controls { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
 .iv-controls :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .iv-controls :disabled { opacity: .45; cursor: default; }
 .iv-stage { position: relative; overflow: hidden; min-height: 0; min-width: 0; touch-action: none; overscroll-behavior: none; }

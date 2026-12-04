@@ -2,12 +2,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { MessageView, QuestionView } from '../app/models';
 import { formatMemoryChipLabel, memoryRefKey } from '../memory/composer-memories';
+import { skillLabel } from './composer-skills';
 import CopyButton from '../ui/CopyButton.vue';
 import Icon from '../ui/WorkbenchIcon.vue';
+import ForkAfterButton from './ForkAfterButton.vue';
 const props = defineProps<{message: MessageView; questions?: QuestionView[]; editable?: boolean}>();
 const emit = defineEmits<{edit: [text:string, done:(error?:string)=>void]; prepareEdit: [done:(error?:string)=>void]; more: []}>();
 const body = ref<HTMLElement>(), expanded = ref(false), overflowing = ref(false);
-const editing = ref(false), draft = ref(''), pending = ref(false), editError = ref('');
+const editing = ref(false), draft = ref(''), editError = ref('');
+const pending = ref<'' | 'read' | 'send'>('');
 const question = computed(() => props.questions?.find(q => q.question_id === props.message.questionId));
 const answer = computed(() => {
   if (props.message.inputKind !== 'question_answer') return props.message.text;
@@ -33,27 +36,28 @@ function toggle() {
 function beginEdit() {
   editing.value = true; draft.value = answer.value; editError.value = '';
   if (!hasMore.value) return;
-  pending.value = true;
-  emit('prepareEdit', error => { pending.value = false; editError.value = error || ''; if (!error) draft.value = answer.value; });
+  pending.value = 'read';
+  emit('prepareEdit', error => { pending.value = ''; editError.value = error || ''; if (!error) draft.value = answer.value; });
 }
 function save() {
-  if (pending.value || !draft.value.trim()) return;
-  pending.value = true; editError.value = '';
-  emit('edit', draft.value, error => { pending.value = false; editError.value = error || ''; if (!error) editing.value = false; });
+  if (pending.value || hasMore.value || !draft.value.trim()) return;
+  pending.value = 'send'; editError.value = '';
+  emit('edit', draft.value, error => { pending.value = ''; editError.value = error || ''; if (!error) editing.value = false; });
 }
 </script>
 <template>
   <div class="user-message-shell">
     <form v-if="editing" class="message-editor" @submit.prevent="save">
-      <textarea v-model="draft" aria-label="编辑消息内容" rows="5" :disabled="pending" @keydown.esc="!pending && (editing = false)"></textarea>
-      <p v-if="editError" class="composer-error" role="status">{{ editError }}</p>
-      <footer><button type="button" class="text-button" :disabled="pending" @click="editing = false">取消</button><button type="submit" class="quiet-button" :disabled="pending || !draft.trim()">{{ pending ? '正在处理' : '保存并发送' }}</button></footer>
+      <textarea v-model="draft" aria-label="编辑消息内容" rows="5" :readonly="!!pending || hasMore" @keydown.esc="!pending && (editing = false)"></textarea>
+      <p v-if="pending" class="branch-progress" role="status"><span class="branch-spinner" aria-hidden="true"></span>{{ pending === 'read' ? '正在读取完整消息…' : '正在创建分支并提交修改，请稍候…' }}</p>
+      <p v-if="editError" class="composer-error" role="alert">{{ editError }}</p>
+      <footer><button type="button" class="text-button" :disabled="!!pending" @click="editing = false">取消</button><button v-if="!pending && hasMore" type="button" class="quiet-button" @click="beginEdit">重新读取全文</button><button v-else type="submit" class="quiet-button" :disabled="!!pending || hasMore || !draft.trim()">{{ pending === 'send' ? '正在提交…' : '保存并发送' }}</button></footer>
     </form>
     <div v-else class="user-message-bubble">
       <div v-if="prompt" class="answer-context" :title="prompt">{{ prompt }}</div>
       <div v-if="message.requestedSkills?.length" class="user-skill-tags" aria-label="随消息选择的技能">
-        <span v-for="name in message.requestedSkills" :key="name" class="user-skill-tag">
-          <Icon name="sparkles" :size="12" /><span>{{ name }}</span>
+        <span v-for="name in message.requestedSkills" :key="name" class="user-skill-tag" :title="name">
+          <Icon name="sparkles" :size="12" /><span>{{ skillLabel(name) }}</span>
         </span>
       </div>
       <div v-if="message.requestedMemories?.length" class="user-memory-tags" aria-label="随消息引用的回忆">
@@ -73,7 +77,14 @@ function save() {
       <time>{{ message.time }}</time>
       <CopyButton :text="answer" :label="hasMore ? '复制已加载正文' : '复制正文'" />
       <button v-if="editable && message.branchable" class="icon-button" aria-label="编辑消息" title="编辑并重新发送" @click="beginEdit"><Icon name="edit" :size="15" /></button>
+      <ForkAfterButton v-if="editable" :message="message" />
     </div>
     <button v-if="expanded && hasMore" class="text-button" @click="emit('more')">继续读取全文</button>
   </div>
 </template>
+<style scoped>
+.branch-progress { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); }
+.branch-spinner { width:12px; height:12px; flex:none; border:2px solid var(--accent-line); border-top-color:var(--accent); border-radius:50%; animation:branch-spin .8s linear infinite; }
+@keyframes branch-spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .branch-spinner { animation:none; } }
+</style>

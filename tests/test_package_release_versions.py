@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from scripts import build_extracted_package_wheelhouse as builder
 from scripts import package_release_versions as versions
+from scripts.package_supply import exact_pins
 
 
 class PackageReleaseVersionTests(unittest.TestCase):
@@ -16,10 +17,10 @@ class PackageReleaseVersionTests(unittest.TestCase):
         self.memcore_version = versions.expected_package_version("memcore-kernel")
 
     def test_every_build_package_has_one_exact_pin(self):
-        for spec in builder.PACKAGES:
-            self.assertTrue(versions.expected_package_version(spec.name))
-        self.assertEqual(versions.expected_package_version("memcore-kernel"), "0.1.38")
-        self.assertEqual(versions.expected_package_version("capcore"), "0.1.3")
+        expected = exact_pins(versions.REQUIREMENTS) | versions.RELEASE_ONLY_VERSIONS
+        self.assertCountEqual([spec.name for spec in builder.PACKAGES], list(expected))
+        for name, version in expected.items():
+            self.assertEqual(versions.expected_package_version(name), version)
 
     def test_runtime_download_resolves_internal_wheels_and_runtime_together(self):
         with tempfile.TemporaryDirectory() as temporary:

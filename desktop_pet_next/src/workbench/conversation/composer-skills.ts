@@ -1,5 +1,15 @@
 export const MAX_SELECTED_SKILLS = 3;
 
+// Presentation only; selection, preload and history keep the catalog name.
+const skillLabels = new Map([
+  ["subagent-delegation", "子代理"],
+  ["agent-room", "协作群"],
+]);
+
+export function skillLabel(name: string): string {
+  return skillLabels.get(name) ?? name;
+}
+
 export interface WorkbenchSkillItem {
   name: string;
   description: string;
@@ -38,6 +48,8 @@ export const DEMO_WORKBENCH_SKILLS: WorkbenchSkillItem[] = [
     source: "bundled",
     revision: "demo-4",
   },
+  { name: "subagent-delegation", description: "让助手独立执行或复核当前任务" },
+  { name: "agent-room", description: "在群聊中对齐分工、决定与交接" },
 ];
 
 export function normalizeSkillNames(values: unknown, limit = MAX_SELECTED_SKILLS): string[] {
@@ -104,10 +116,11 @@ export function filterWorkbenchSkills(
   const scored: { item: WorkbenchSkillItem; rank: number; index: number }[] = [];
   skills.forEach((item, index) => {
     const name = item.name.toLowerCase();
+    const alias = skillLabels.get(item.name);
     const desc = (item.description || "").toLowerCase();
-    if (name === query) scored.push({ item, rank: 0, index });
-    else if (name.startsWith(query)) scored.push({ item, rank: 1, index });
-    else if (name.includes(query)) scored.push({ item, rank: 2, index });
+    if (name === query || alias === query) scored.push({ item, rank: 0, index });
+    else if (name.startsWith(query) || alias?.startsWith(query)) scored.push({ item, rank: 1, index });
+    else if (name.includes(query) || alias?.includes(query)) scored.push({ item, rank: 2, index });
     else if (desc.includes(query)) scored.push({ item, rank: 3, index });
   });
   scored.sort((a, b) => a.rank - b.rank || a.index - b.index);

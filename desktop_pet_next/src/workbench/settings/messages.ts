@@ -60,6 +60,7 @@ export interface QqOverrides {
 export interface SelfCheckOutcome {
   ok: boolean;
   status: string;
+  reason: string;
   nickname: string;
   botAccount: string;
   wakeWordMode: string;
@@ -84,7 +85,7 @@ const CHECK_LABELS: Record<string, string> = {
   send_test: "发送测试",
 };
 
-export function readSelfCheck(raw: unknown): SelfCheckOutcome | null {
+export function readSelfCheck(raw: unknown, expectedBot = ''): SelfCheckOutcome | null {
   if (!isRecord(raw)) return null;
   const data = isRecord(raw.data) ? raw.data : raw;
   const checksRoot = isRecord(data.checks) ? data.checks : {};
@@ -93,11 +94,13 @@ export function readSelfCheck(raw: unknown): SelfCheckOutcome | null {
     if (key === "send_test") {
       return { label: CHECK_LABELS[key], ok: null, detail: value === "not_tested" ? "没测发送" : text(value) };
     }
-    return { label: CHECK_LABELS[key], ok: flag(value), detail: flag(value) ? "" : "未通过" };
+    return { label: CHECK_LABELS[key], ok: typeof value === 'boolean' ? value : null, detail: value === false ? '未通过' : '' };
   });
+  const mismatch = flag(data.ok) && !!expectedBot && text(data.bot_qq) !== expectedBot;
   return {
-    ok: flag(data.ok),
+    ok: flag(data.ok) && !mismatch,
     status: text(data.status),
+    reason: mismatch ? 'OneBot 登录账号与当前配置的机器人 QQ 不一致，请核对扫码账号和端口。' : text(data.reason),
     nickname: text(data.nickname),
     botAccount: text(data.bot_qq),
     wakeWordMode: text(data.wake_word_mode),
@@ -162,8 +165,8 @@ export function readMessages(raw: unknown): MessagesView {
     summary = "通道开着，但没填 OneBot 地址。";
     tone = "err";
   } else {
-    summary = `QQ 通道开着，接到 ${channel.onebotUrl}。`;
-    tone = channel.stateError ? "warn" : "ok";
+    summary = '已启用 QQ 通道并填写 OneBot 地址，在线状态请看通道自检。';
+    tone = channel.stateError ? "warn" : "neutral";
   }
 
   return { available: true, message: "", tone, summary, channel, overrides, notes };
@@ -177,9 +180,9 @@ export async function readMessagesSettings(data: SettingsData): Promise<Messages
 }
 
 /** One real probe. Never cached, never retried on its own. */
-export async function runSelfCheck(data: SettingsData): Promise<SelfCheckOutcome> {
+export async function runSelfCheck(data: SettingsData, expectedBot = ''): Promise<SelfCheckOutcome> {
   const raw = await data.post<unknown>(MESSAGES_PATHS.selfCheck, {});
-  const outcome = readSelfCheck(raw);
+  const outcome = readSelfCheck(raw, expectedBot);
   if (!outcome) throw new Error("后端没有返回自检结果。");
   return outcome;
 }

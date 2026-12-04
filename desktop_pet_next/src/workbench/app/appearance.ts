@@ -22,6 +22,14 @@ export const palettes = [
   { id: 'blue', name: '月白雾蓝' }, { id: 'rose', name: '浅砂灰玫瑰' },
 ] as const;
 export type Palette = typeof palettes[number]['id'];
+export const diffPalettes = [
+  { id: 'theme', name: '跟随主题' },
+  { id: 'coast', name: '海蓝 / 琥珀' },
+  { id: 'orchid', name: '青碧 / 兰紫' },
+  { id: 'berry', name: '嫩叶 / 莓红' },
+  { id: 'graphite', name: '石墨双色' },
+] as const;
+export type DiffPalette = typeof diffPalettes[number]['id'];
 export type Background = 'warm' | 'neutral' | 'portrait' | 'solid' | 'local';
 export type BackgroundFocus = 'center' | 'top' | 'bottom' | 'right';
 export interface BackgroundFocusOption {
@@ -42,7 +50,7 @@ export const backgroundImages = {
   warm: { light: new URL('../assets/bg_day.png', import.meta.url).href, dark: new URL('../assets/bg_night.png', import.meta.url).href },
   neutral: { light: new URL('../assets/bg_day_neutral.png', import.meta.url).href, dark: new URL('../assets/bg_night_neutral.png', import.meta.url).href },
 };
-export interface AppearancePreferences { palette: Palette; background: Background; strength: number; blur: number; mask: number; focus: BackgroundFocus }
+export interface AppearancePreferences { palette: Palette; diffPalette: DiffPalette; background: Background; strength: number; blur: number; mask: number; focus: BackgroundFocus }
 export interface WallpaperViewItem {
   id: string;
   name: string;
@@ -60,7 +68,7 @@ export interface AppearanceState extends AppearancePreferences {
   wallpapers: WallpaperViewItem[];
 }
 // V10 flowing surface defaults. Existing explicit preferences are never migrated away.
-export const appearanceDefaults: AppearancePreferences = { palette: 'character', background: 'warm', strength: 0.8, blur: 1, mask: 0.78, focus: 'center' };
+export const appearanceDefaults: AppearancePreferences = { palette: 'character', diffPalette: 'theme', background: 'warm', strength: 0.8, blur: 1, mask: 0.78, focus: 'center' };
 export interface BackgroundLayerPreset {
   id: 'clear' | 'mist' | 'focus';
   name: string;
@@ -89,6 +97,7 @@ export function normalizeAppearance(value: unknown): AppearancePreferences {
   const v = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return {
     palette: palettes.some(p => p.id === v.palette) ? v.palette as Palette : defaults.palette,
+    diffPalette: diffPalettes.find(p => p.id === v.diffPalette)?.id ?? defaults.diffPalette,
     background: ['warm', 'neutral', 'portrait', 'solid', 'local'].includes(String(v.background)) ? v.background as Background : defaults.background,
     strength: bounded(v.strength, defaults.strength, 1), blur: bounded(v.blur, defaults.blur, 24), mask: bounded(v.mask, defaults.mask, 1),
     focus: backgroundFocusOptions.some(o => o.id === v.focus) ? v.focus as BackgroundFocus : defaults.focus,
@@ -204,6 +213,7 @@ export function createWorkbenchAppearance(theme: Ref<Theme>, env: AppearanceEnvi
           ? ''
           : backgroundImages[state.background][mode];
     env.root.dataset.palette = state.palette;
+    env.root.dataset.diffPalette = state.diffPalette;
     // Keep the gradient mode even when this pack has no configured/decodable portrait.
     env.root.dataset.deskBackground = state.background === 'portrait' ? 'portrait' : image ? state.background : 'solid';
     const focusPos = backgroundFocusOptions.find(o => o.id === state.focus)?.position ?? '50% 50%';
@@ -216,13 +226,13 @@ export function createWorkbenchAppearance(theme: Ref<Theme>, env: AppearanceEnvi
 
   const save = () => {
     try {
-      const { palette, background, strength, blur, mask, focus } = state;
+      const { palette, diffPalette, background, strength, blur, mask, focus } = state;
       const persistedBackground = background === 'local' && !env.wallpaperStore ? 'solid' : background;
-      env.storage.setItem(APPEARANCE_KEY, JSON.stringify({ palette, background: persistedBackground, strength, blur, mask, focus }));
+      env.storage.setItem(APPEARANCE_KEY, JSON.stringify({ palette, diffPalette, background: persistedBackground, strength, blur, mask, focus }));
     } catch { /* Private/storage-full windows still support appearance for this session. */ }
   };
 
-  const stop = watch(() => [theme.value, state.palette, state.background, state.strength, state.blur, state.mask, state.focus], () => { render(); save(); }, { immediate: true, flush: 'sync' });
+  const stop = watch(() => [theme.value, state.palette, state.diffPalette, state.background, state.strength, state.blur, state.mask, state.focus], () => { render(); save(); }, { immediate: true, flush: 'sync' });
   const stopPortrait = portraitURL ? watch(portraitURL, render, { flush: 'sync' }) : () => {};
   env.media.addEventListener('change', render);
 

@@ -140,6 +140,7 @@ const emptyProjectLabel = computed(() => {
   return p?.name || p?.working_directory || '';
 });
 const emptyLead = computed(() => {
+  if (props.session.branch) return '这是从已有对话分出的会话。此前的对话从分支记录读取，无需先发送消息。';
   if (props.session.archived) {
     return props.session.kind === 'character'
       ? '这是一段已归档的对话，恢复后可以继续交流。'
@@ -251,7 +252,7 @@ onBeforeUnmount(() => { resized?.disconnect(); cancelAnimationFrame(pinning); if
               <span>{{ session.model }}</span>
             </span>
           </div>
-          <p v-if="!session.archived" class="empty-hint">直接输入开始对话，或把参考文件拖到下方输入区</p>
+          <p v-if="!session.archived && !session.branch" class="empty-hint">直接输入开始对话，或把参考文件拖到下方输入区</p>
           <button
             v-if="nowPlaying"
             type="button"
@@ -278,7 +279,7 @@ onBeforeUnmount(() => { resized?.disconnect(); cancelAnimationFrame(pinning); if
           <div class="message-body">
             <template v-if="group.collapsible">
               <details v-if="group.trace.length" class="run-work-summary" :data-run-id="group.runId" :open="workOpen(group)">
-                <summary @click.prevent="toggleWork(group)"><Icon name="chevron" :size="14" />{{ group.active ? '正在执行' : group.ended && group.outcome === 'failed' ? '执行失败' : group.ended && group.outcome === 'stopped' ? '执行已停止' : '执行过程' }}<span v-if="runDurationLabel(group)" class="trace-duration">{{ runDurationLabel(group) }}</span><span v-if="group.toolCount" class="trace-count">{{ group.toolCount }} 次工具调用</span><strong v-if="group.attention" class="trace-attention" :class="{ 'is-past': group.ended && group.outcome !== 'failed' }" role="status">{{ group.ended ? '过程含异常记录' : '有异常或待处理' }}</strong></summary>
+                <summary @click.prevent="toggleWork(group)"><Icon name="chevron" :size="14" />{{ group.active ? '正在执行' : group.ended && group.outcome === 'failed' ? '执行失败' : group.ended && group.outcome === 'stopped' ? '执行已停止' : '执行过程' }}<span v-if="runDurationLabel(group)" class="trace-duration">{{ runDurationLabel(group) }}</span><span v-if="group.toolCount" class="trace-count">{{ group.toolCount }} 次工具调用</span><strong v-if="group.attention && !group.ended" class="trace-attention" role="status">有异常或待处理</strong></summary>
                 <div v-if="workOpen(group)" class="run-work-timeline">
                   <MessageStep v-for="message in group.trace" :key="message.id" :message="message" :trace-only="message.isFinal" :suppress-live="!group.active || (!!session.runId && session.runId !== group.runId)" :session-kind="session.kind" :character-avatar="characterAvatar" :acquire-thumbnail="acquireThumbnail" :resources="resources" :questions="questions" :detailed="detailed" :branch-enabled="branchEnabled" @edit="(m,t,done) => emit('edit',m,t,done)" @prepare-edit="(m,done) => emit('prepareEdit',m,done)" @resource="emit('resource',$event)" @text-more="emit('textMore',$event)" @tool="emit('tool',$event)" @tool-more="emit('toolMore',$event)" @process="emit('process',$event)" />
                 </div>

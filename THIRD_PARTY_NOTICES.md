@@ -40,6 +40,14 @@ Official terms:
 The current Tauri scene uses package-managed PixiJS under the MIT License.
 The old Web preview's bundled vendor build has been removed.
 
+## PDF.js
+
+The desktop workbench uses Mozilla PDF.js (`pdfjs-dist`, Apache-2.0) and
+ships its PDF worker for local document preview. The worker credits the
+Mozilla Foundation. Preserve its embedded notices and distribute the
+upstream license texts with the desktop binary; the notices index maps
+each text to its original path in the locked npm package.
+
 ## Media and Character IP
 
 Third-party characters, fan works, music, illustrations, and imported

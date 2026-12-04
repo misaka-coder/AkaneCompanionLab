@@ -623,11 +623,15 @@ class CollaborationService:
         return self._close(principal, room_id, request_id=request_id, expected_revision=expected_revision, status="dissolved")
 
     def post_message(self, principal: Principal, room_id: str, *, request_id: str, body: str, mentions=(),
-                     reply_to_seq: int | None = None, artifact_handles=(), conversation_ref: str = "",
+                     wake_policy: str | None = None, reply_to_seq: int | None = None, artifact_handles=(), conversation_ref: str = "",
                      tool_origin: ToolPostOrigin | None = None) -> dict:
         self._check_principal(principal)
         body = text(body, name="body", max_bytes=12000)
         mentions = refs(mentions, name="mentions")
+        default_policy = "all" if principal.is_human else "sync"
+        policy = default_policy if wake_policy is None else wake_policy
+        if policy not in ("sync", "all"):
+            raise CollaborationError(422, "invalid_wake_policy")
         if reply_to_seq is not None:
             integer(reply_to_seq, name="reply_to_seq", minimum=1)
         prepared_grants = prepare_artifact_grants(
@@ -650,6 +654,15 @@ class CollaborationService:
                                     (room_id, reply_to_seq, lower)).fetchone():
                     raise CollaborationError(404, "room_reply_target_not_found")
             wake_specs = []
+            if policy == "all" and not mentions:
+                # Select the audience in the same transaction as the message, not from
+                # a client's possibly stale member list. This is not a synthetic @.
+                peers = conn.execute(
+                    "SELECT membership_id FROM room_memberships WHERE room_id=? AND left_seq IS NULL "
+                    "AND participant_ref!='human' AND participant_key!=? ORDER BY joined_seq, membership_id",
+                    (room_id, principal.key),
+                )
+                wake_specs.extend({"membership_id": row[0], "status": "pending"} for row in peers)
             for target_id in mentions:
                 target = conn.execute("SELECT participant_key, participant_ref FROM room_memberships "
                                       "WHERE room_id=? AND membership_id=? AND left_seq IS NULL",
@@ -665,7 +678,7 @@ class CollaborationService:
             seq = room["last_seq"] + 1
             revision = self._advance(conn, room, seq, now)
             artifact_summaries = [dict(item["summary"]) for item in prepared_grants]
-            payload_data = {"mentions": list(mentions)}
+            payload_data = {"mentions": list(mentions), "wake_policy": policy}
             if artifact_summaries:
                 payload_data["artifacts"] = artifact_summaries
             event_id = self._append(conn, principal, actor, room_id, seq, "message", now, body=body,
@@ -694,6 +707,10 @@ class CollaborationService:
             if handle_fingerprint
             else (room_id, body, mentions, reply_to_seq)
         )
+        # Keep default requests replayable across the upgrade, even if an old
+        # human post originally committed without wakes. Never fan out on replay.
+        if policy != default_policy and not mentions:
+            fingerprint_inputs += (f"wake_policy:{policy}",)
         return self._mutation(principal, request_id, "post", fingerprint_inputs, execute)
 
     def wake_members(

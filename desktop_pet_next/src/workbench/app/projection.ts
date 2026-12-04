@@ -8,6 +8,7 @@ import type {
 import { normalizeSkillNames } from "../conversation/composer-skills";
 import { normalizeRequestedMemories } from "../memory/composer-memories";
 import type { ViewEvent } from "../transport/api";
+import { isUnchangedReceipt } from '../trace/tool-outcome';
 
 export function runStatus(value: string): RunStatus {
   if (["running", "active", "accepted", "cancelling"].includes(value))
@@ -158,6 +159,7 @@ export function createEventProjection(session: SessionView) {
           return items.length ? items : undefined;
         })(),
         branchable: true,
+        forkAfterId: d.fork_after_available === true ? `event:${event.sequence}` : undefined,
       };
       // Admission can record the original input after a fast run's output.
       // Only its verified initial input belongs before that output; a host-started
@@ -177,7 +179,6 @@ export function createEventProjection(session: SessionView) {
       if (!['reasoning', 'text'].includes(d.kind) || typeof d.text !== 'string' || !d.text) continue;
       const message = modelStage(event);
       const active = openRequests.get(event.run_id) === message && !endedRuns.has(event.run_id);
-      message.lastVisibleDeltaAt = Number.isFinite(event.at) && event.at > 0 ? event.at : undefined;
       if (d.kind === "reasoning") {
         message.reasoning += String(d.text || "");
         if (active && !message.streamed) message.phase = "thinking";
@@ -227,8 +228,8 @@ export function createEventProjection(session: SessionView) {
       }
       else {
         tool.resultSequence = event.sequence;
-        tool.status = runStatus(d.execution?.status || d.status);
-        tool.target ||= String(d.reason || d.execution?.reason || "");
+        const callStatus = runStatus(d.status);
+        tool.status = callStatus === 'completed' ? runStatus(d.execution?.status || d.status) : callStatus;
         tool.duration =
           typeof d.duration_ms === "number"
             ? `${(d.duration_ms / 1000).toFixed(2)} s`
@@ -242,13 +243,19 @@ export function createEventProjection(session: SessionView) {
         tool.process =
           !!d.execution?.run_id &&
           ["run_command", "read_task_output", "exec_run", "exec_status"].includes(d.tool_type);
+        if (isUnchangedReceipt(tool.name, d)) tool.status = 'unchanged';
+        else if (tool.process && tool.status === 'failed' && d.execution.status === 'failed' &&
+          tool.exitCode !== undefined && tool.exitCode !== 0 && (!d.reason || d.reason === d.execution.reason || d.reason === 'failed'))
+          tool.status = 'process_exit';
+        if (tool.status === 'failed') tool.failureReason = d.reason || d.execution?.reason;
         artifacts(stage(event), d.artifacts);
       }
     } else if (event.type === "file_change") {
       messages.push({id:`edit:${event.sequence}`, role:"assistant", speaker:session.speaker,
         time:time(event.at), runId:event.run_id, text:String(d.text || ""),
         sequence:event.sequence, textTotal:event.content_length,
-        edit:{path:d.path, operation:d.operation, previewUnavailable:d.preview_unavailable, truncated:!!d.truncated}});
+        edit:{path:d.path, operation:d.operation, previewUnavailable:d.preview_unavailable, truncated:!!d.truncated,
+          addedLines:d.added_lines, removedLines:d.removed_lines}});
       messages.at(-1)!.turnStatus = turnStates.get(event.run_id);
     } else if (event.type === "final") {
       let message = stages.get(event.run_id);
@@ -261,6 +268,7 @@ export function createEventProjection(session: SessionView) {
       }
       message.text = String(d.text || "");
       message.isFinal = true;
+      message.forkAfterId = d.fork_after_available === true ? `event:${event.sequence}` : undefined;
       // Backend final.status is the explicit turn-frame outcome (not model_end),
       // needed for role history without run_end. Its mere presence/text is not
       // completion, and it cannot override a stronger run_end or current /state.

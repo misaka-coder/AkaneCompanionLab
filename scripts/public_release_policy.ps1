@@ -24,6 +24,8 @@ function Test-PublicFileExcluded {
         return $p -notmatch '^((\.env(\.backend)?\.example|\.gitignore|\.gitattributes|license|notice|manifest\.in|pyproject\.toml)|(assets_license|changelog|code_of_conduct|contributing|public_release|readme(_en)?|security|third_party_notices)\.md|(akane_paths|config|launch_akane_memory_v01)\.py|requirements(-(backend(-runtime)?|dev|ml|packages|runtime))?\.txt|run_(qq_workshop_self_check|quick_regression)\.ps1|start_akane(\.bat|_(local_capabilities|next|petdesk(_release)?|scene)\.(bat|ps1))|(启动_akane(桌宠)?|启动_片刻小屋|打开_akane工作台)\.bat)$'
     }
     if (Test-PublicRealArt $p) { return $false }
+    # A shipped runtime prompt referenced by preset.toml, not workspace guidance.
+    if ($RelativePath.Replace('\', '/') -ceq 'companion_v01/prompts/harness/agents.md') { return $false }
     if ($p -match '^desktop_pet_creator_kit/characters/') {
         return $p -notmatch '^desktop_pet_creator_kit/characters/akane_v1/(character\.(toml|json)|persona\.md|stories/(midnight_omelette|twilight_tea_party)\.md)$'
     }

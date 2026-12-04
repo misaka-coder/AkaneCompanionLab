@@ -8,6 +8,7 @@ import threading
 import uuid
 
 from companion_v01.memcore_integration.branches import capture_branch_prefix, import_branch_prefix
+from .branch_projects import capture_project, initialize_project
 
 
 class WorkbenchBranches:
@@ -29,48 +30,105 @@ class WorkbenchBranches:
         return {'branch_id': row['branch_id'], 'agent_id': row['agent_id'],
                 'source_agent_id': row['source_agent_id'], 'event_id': row['event_id'],
                 'mode': row['data'].get('mode', 'context_snapshot'), 'status': row['status'], 'created_at': row['created_at'],
-                **row['data']}
+                **row['data'], **({'prefix_history_available': True} if
+                    row['status'] == 'ready' and row['data'].get('mode') == 'fork_after' else {})}
 
-    def lineage(self, scope, agent_id):
+    def fork_prefix(self, scope, agent_id, *, before, limit):
+        # The selected session has already been authorized. Do not resolve a parent
+        # job/namespace, or decode a legacy branch's potentially large snapshot.
+        rows = self.engine.store.list_conversation_branches(**self.coordinates(scope))
+        row = next((r for r in rows if agent_id and r['agent_id'] == agent_id and
+                    r['status'] == 'ready' and r['data'].get('mode') == 'fork_after'), None)
+        if not row or not row['data'].get('source_id'):
+            raise ValueError('branch_prefix_unavailable')
+        from companion_v01.memcore_integration.fork_dialogue import read_fork_dialogue
+        return read_fork_dialogue(self.engine.memcore_manager, agent_id=agent_id, actor=scope.actor,
+                                  anchor=row['data']['source_id'], before=before, limit=limit)
+
+    def lineage(self, scope, agent_id, *, with_proofs=False):
         """Visible event ranges, exclusive at every edited human input."""
         self.workbench.sessions.require(scope, agent_id)
         rows = {row['agent_id']: row for row in self.engine.store.list_conversation_branches(
             **self.coordinates(scope)) if row['agent_id'] and row['status'] in {'ready', 'submitted'}}
-        result, seen, bound = [], set(), None
+        result, seen, bound, proofs = [], set(), None, ()
         while True:
             if agent_id in seen:
                 raise ValueError('branch_lineage_cycle')
             seen.add(agent_id)
-            result.append((agent_id, bound))
+            result.append((agent_id, bound, proofs) if with_proofs else (agent_id, bound))
             row = rows.get(agent_id)
             if row is None:
                 return result
             cut = int(row['event_id'][6:]) if row['event_id'].startswith('event:') else 0
+            if row['data'].get('mode') == 'fork_after':
+                proofs += (agent_id,)
+                if cut:
+                    cut += 1
             bound = min(bound, cut) if bound is not None else cut
             agent_id = row['source_agent_id']
 
+    def _inherited_dialogue(self, scope, origin, event, proofs):
+        """Event sequence and memory commit order are different clocks. Prove every crossed fork."""
+        if not proofs:
+            return event
+        manager = self.engine.memcore_manager
+        data, kind = event['data'], event['type']
+        if kind == 'input' and data.get('message_id'):
+            system = manager._get_system(**self.memory_coordinates(scope, origin),warm_index=False)
+            try:
+                source_id = system.resolve_human_input(message_id=data['message_id'])['source_id']
+            except manager._memcore_module.SchemaError:
+                return None
+            kinds = {'message.user','message.user.voice'}
+        elif kind == 'final' and data.get('status')=='completed' and data.get('fork_after_source_id'):
+            source_id = data['fork_after_source_id']
+            kinds = {'message.assistant'}
+        else:
+            return None
+        for target in proofs:
+            system = manager._get_system(**self.memory_coordinates(scope,target),warm_index=False)
+            entry = system.store.get_entry(namespace=system.namespace,source_id=source_id)
+            if not entry or entry.kind not in kinds:
+                return None
+        # Display dialogue only. Debug/goal/attachment receipts can postdate the memory anchor.
+        keys = ('speaker','message_id','text','status','fork_after_source_id')
+        return {**event,'data':{key:data[key] for key in keys if key in data}}
+
     def event_owner(self, scope, agent_id, sequence):
-        for source, bound in self.lineage(scope, agent_id):
+        for source, bound, proofs in self.lineage(scope, agent_id, with_proofs=True):
             if bound is not None and sequence >= bound:
                 continue
             page = self.workbench.store.agent_view_events(**scope.view_coordinates(source),
                 after=sequence - 1, limit=1, before=sequence + 1)
             if page['events']:
-                return source, page['events'][0]
+                event = self._inherited_dialogue(scope,source,page['events'][0],proofs)
+                if event:
+                    return source,event
         raise ValueError('agent_view_content_unavailable')
 
     def events(self, scope, agent_id, *, after=0, limit=100, before=None, latest=False):
         limit = max(1, min(200, int(limit)))
         descending = latest or before is not None
         events, more = [], False
-        for source, bound in self.lineage(scope, agent_id):
+        for source, bound, proofs in self.lineage(scope, agent_id, with_proofs=True):
             end = min(before, bound) if before is not None and bound is not None else before if bound is None else bound
             if end is not None and end <= after:
                 continue
-            page = self.workbench.store.agent_view_events(**scope.view_coordinates(source),
-                after=after, limit=limit, before=before, latest=descending,
-                through=bound - 1 if bound is not None else None)
-            events.extend(page['events'])
+            lo, hi = after, before
+            visible = []
+            while True:
+                page = self.workbench.store.agent_view_events(**scope.view_coordinates(source),
+                    after=lo, limit=max(32,limit) if proofs else limit, before=hi, latest=descending,
+                    dialogue_only=bool(proofs),through=bound - 1 if bound is not None else None)
+                visible.extend(verified for event in page['events'] if
+                    (verified := self._inherited_dialogue(scope,source,event,proofs)) is not None)
+                if not proofs or len(visible)>limit or not page['has_more'] or not page['events']:
+                    break
+                if descending:
+                    hi=page['events'][0]['sequence']
+                else:
+                    lo=page['events'][-1]['sequence']
+            events.extend(visible)
             more = more or page['has_more']
         events.sort(key=lambda event: event['sequence'])
         more = more or len(events) > limit
@@ -90,6 +148,8 @@ class WorkbenchBranches:
             row = rows[agent_id]
             if row['event_id'].startswith('history:'):
                 cut = int(row['event_id'][8:])
+                if row['data'].get('mode') == 'fork_after':
+                    cut += 1
                 bound = min(bound, cut) if bound is not None else cut
             agent_id = row['source_agent_id']
         return agent_id, bound
@@ -146,6 +206,7 @@ class WorkbenchBranches:
                 snapshot = capture_branch_prefix(getattr(self.engine, 'memcore_manager', None),
                     coordinates=self.memory_coordinates(scope, agent_id), **identity)
                 snapshot['source_route'] = {'agent_id': agent_id, 'character_pack_id': scope.character}
+                snapshot.update(capture_project(self.workbench, scope, agent_id))
                 if isinstance(checkpoint.get('goal'), dict):
                     checkpoint = {**checkpoint, 'goal': {key: value for key, value in checkpoint['goal'].items()
                         if key not in {'profile_user_id', 'session_id', 'character_pack_id'}}}
@@ -157,16 +218,16 @@ class WorkbenchBranches:
                 raise ValueError('branch_request_id_conflict')
             if row['status'] in {'ready', 'submitted'}:
                 return row
-            state = self.workbench.snapshot(scope, agent_id)
             record = self.workbench.sessions.require(scope, agent_id)
             preferences = self.workbench.store.agent_view_preferences(owner=scope.owner,
                 character_pack_id=scope.character, channel='desktop_pet')
             name = preferences.get(agent_id, {}).get('label') or (record['job'].payload.get('label') if record else None) or '工作会话'
             created = self.workbench.sessions.create(scope, name=name, request_id=row['branch_id'],
-                working_directory=state.get('project_context', {}).get('working_directory', ''))
+                working_directory=row['snapshot'].get('directory', ''))
             if not created.get('ok'):
                 raise ValueError(created.get('reason', 'branch_agent_create_failed'))
             new_id = created['agent_id']
+            initialize_project(self.workbench, scope, new_id, row['snapshot'])
             import_branch_prefix(self.engine.memcore_manager, agent_id=new_id,
                                  branch_id=row['branch_id'], snapshot=row['snapshot'])
             goal_copy = self._copy_goal(row, new_id)
@@ -174,6 +235,121 @@ class WorkbenchBranches:
             self.engine.store.update_conversation_branch(row['branch_id'], **coords,
                 agent_id=new_id, status='ready', data=data)
             return {**row, 'agent_id': new_id, 'status': 'ready', 'data': data}
+
+    def fork_after(self, scope, *, agent_id, event_id, request_id):
+        """Copy an exact native checkpoint, then publish an idle session. No run/goal mutation."""
+        if not isinstance(request_id, str) or not request_id or len(request_id) > 160 or "\0" in request_id:
+            raise ValueError("workbench_request_id_required")
+        if not isinstance(event_id, str) or not isinstance(agent_id, str):
+            raise ValueError("branch_event_id_invalid")
+        record = self.workbench.sessions.require(scope, agent_id)
+        coords = self.coordinates(scope)
+        fingerprint = hashlib.sha256(json.dumps(["fork_after", agent_id, event_id, 1]).encode()).hexdigest()
+        manager = self.engine.memcore_manager
+        with self._lock:
+            row = self.engine.store.get_conversation_branch(**coords, request_id=request_id)
+            if row is not None and row["fingerprint"] != fingerprint:
+                raise ValueError("branch_request_id_conflict")
+            if row and row["status"] == "ready":
+                return {"ok": True, "duplicate": True, "agent_id": row["agent_id"], "branch": self.public(row)}
+            if row is None:
+                location = self.memory_coordinates(scope, agent_id)
+                if event_id.startswith("event:") and event_id[6:].isdigit():
+                    _, event = self.event_owner(scope, agent_id, int(event_id[6:]))
+                    data = event["data"]
+                    if event["type"] == "input" and data.get("message_id"):
+                        identity = {"message_id": data["message_id"]}
+                    elif (
+                        event["type"] == "final"
+                        and data.get("fork_after_source_id")
+                        and data.get("status") == "completed"
+                    ):
+                        identity = {"source_id": data["fork_after_source_id"]}
+                    else:
+                        raise ValueError("branch_checkpoint_unavailable")
+                elif event_id.startswith("history:") and event_id[8:].isdigit():
+                    seq = int(event_id[8:])
+                    messages = self.workbench.history(scope, agent_id, before=seq + 1, limit=1)["messages"]
+                    item = next(
+                        (r for r in messages if r["seq_no"] == seq and r["role"] in {"user", "assistant"}), None
+                    )
+                    if not item or not item.get("source_id"):
+                        raise ValueError("branch_checkpoint_unavailable")
+                    identity = {"source_id": item["source_id"]}
+                else:
+                    raise ValueError("branch_event_id_invalid")
+                source = manager._get_system(**location, warm_index=False)
+                if not callable(getattr(source,'resolve_message_checkpoint',None)):
+                    raise ValueError('branch_checkpoint_unavailable')
+                try:
+                    cut = source.resolve_message_checkpoint(**identity)
+                except manager._memcore_module.SchemaError as exc:
+                    raise ValueError("branch_checkpoint_unavailable") from exc
+                expected_role = (
+                    ("user" if event["type"] == "input" else "assistant")
+                    if event_id.startswith("event:")
+                    else item["role"]
+                )
+                kinds = {"message.user", "message.user.voice"} if expected_role == "user" else {"message.assistant"}
+                if cut["kind"] not in kinds:
+                    raise ValueError("branch_checkpoint_unavailable")
+                label = record["job"].payload.get("label") if record else "工作会话"
+                prefs = self.workbench.store.agent_view_preferences(
+                    owner=scope.owner, character_pack_id=scope.character, channel="desktop_pet"
+                )
+                snapshot = {
+                    "mode": "fork_after",
+                    "source_id": cut["source_id"],
+                    "source_coordinates": location,
+                    "label": prefs.get(agent_id, {}).get("label") or label or "工作会话",
+                    **capture_project(self.workbench, scope, agent_id),
+                }
+                row = self.engine.store.reserve_conversation_branch(
+                    **coords,
+                    request_id=request_id,
+                    branch_id="branch_" + uuid.uuid4().hex,
+                    fingerprint=fingerprint,
+                    source_agent_id=agent_id,
+                    event_id=event_id,
+                    snapshot=snapshot,
+                )
+            snap = row["snapshot"]
+            key = row["branch_id"]
+
+            def initialize(agent, duplicate):
+                if duplicate:
+                    return manager.verify_message_fork(agent_id=agent, source_id=snap["source_id"])
+                manager.fork_memory_after_message(
+                    source_coordinates=snap["source_coordinates"], agent_id=agent, source_id=snap["source_id"]
+                )
+
+            created = self.workbench.sessions.runtime.register(
+                owner=scope.owner,
+                label=snap["label"],
+                character_pack_id=scope.character,
+                channel="desktop_pet",
+                actor_id=scope.actor,
+                idempotency_key="workbench-node-fork:" + key,
+                conversation_ref=scope.conversation_ref,
+                working_directory=snap["directory"],
+                snapshot_id=key,
+                initialize_snapshot=initialize,
+            )
+            if not created.get("ok"):
+                reason = created.get("reason", "branch_agent_create_failed")
+                raise ValueError(
+                    "branch_checkpoint_unavailable" if reason == "subagent_snapshot_unavailable" else reason
+                )
+            new_id = created["agent_id"]
+            initialize_project(self.workbench, scope, new_id, snap)
+            data = {"mode": "fork_after", "source_id": snap["source_id"], "goal_copy": {"status": "unavailable"}}
+            self.engine.store.update_conversation_branch(key, **coords, agent_id=new_id, status="ready", data=data)
+            return {
+                "ok": True,
+                "duplicate": False,
+                "agent_id": new_id,
+                "branch": self.public({**row, "agent_id": new_id, "status": "ready", "data": data}),
+            }
 
     def _copy_goal(self, row, new_id):
         checkpoint = row['snapshot'].get('goal_checkpoint') or {'status': 'unavailable'}

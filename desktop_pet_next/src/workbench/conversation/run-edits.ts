@@ -41,6 +41,10 @@ const diffTotalsCache = new WeakMap<
 
 function diffTotals(message: MessageView): { added: number; removed: number; complete: boolean } {
   const edit = message.edit;
+  if (typeof edit?.addedLines === 'number' && Number.isSafeInteger(edit.addedLines) && edit.addedLines >= 0 &&
+      typeof edit.removedLines === 'number' && Number.isSafeInteger(edit.removedLines) && edit.removedLines >= 0) {
+    return { added: edit.addedLines, removed: edit.removedLines, complete: true };
+  }
   const hasMore = message.textOffset !== undefined && message.textOffset !== null;
   const truncated = Boolean(edit?.truncated);
   const previewUnavailable = Boolean(edit?.previewUnavailable);

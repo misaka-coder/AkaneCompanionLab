@@ -17,7 +17,7 @@ function fixture() {
   const calls: {path:string;agent:string;body:any}[] = [];
   const host: WorkbenchHost = {
     load:async()=>({backendUrl:'http://fixture',instanceId:'i',boundBotId:'bot',profileUserId:'owner',sessionId:'desktop',characterPackId:'c'}),
-    settings:async()=>{},choose:async()=>({items:[]}),file:async()=>{},
+    settings:async()=>{},choose:async()=>({items:[]}),file:async()=>{ throw Error('unexpected file action'); },
     fetch:async(input,init)=>{
       const url = new URL(input), path = url.pathname.split('/workbench')[1], agent = url.searchParams.get('agent_id') || '';
       calls.push({path,agent,body:init?.body?JSON.parse(String(init.body)):null});

@@ -12,6 +12,8 @@ from companion_v01.channels.desktop.inbound.attachments import desktop_workspace
 from companion_v01.channels.desktop.workbench.memory_journal import read_card, read_cards, read_sources
 from companion_v01.channels.desktop.workbench.memory_scope import JournalReadError, read_conversations
 from companion_v01.channels.desktop.workbench.skills import read_skill_catalog
+from companion_v01.channels.desktop.workbench.custom_prompts import PromptAccessError, read_custom_prompts, write_custom_prompts
+from companion_v01.jobs.store.custom_prompts import PromptConflict
 from .desktop_pet import desktop_artifact_file_response
 
 
@@ -36,6 +38,10 @@ def build_workbench_router(*, service, auth):
     async def call(function, *args, **kwargs):
         try:
             result = await asyncio.to_thread(function, *args, **kwargs)
+        except PromptAccessError as exc:
+            raise HTTPException(exc.status_code, str(exc), headers={"Cache-Control": "no-store"}) from exc
+        except PromptConflict as exc:
+            raise HTTPException(409, str(exc), headers={"Cache-Control": "no-store"}) from exc
         except JournalReadError as exc:
             raise HTTPException(exc.status_code, exc.reason, headers={"Cache-Control": "no-store"}) from exc
         except ValueError as exc:
@@ -87,6 +93,15 @@ def build_workbench_router(*, service, auth):
         query = request.query_params
         return await call(read_skill_catalog, service, scope(dict(query)), query.get("agent_id", ""))
 
+    @router.get("/workbench/custom-prompts")
+    async def custom_prompts(request: Request):
+        authorize(request)
+        return await call(read_custom_prompts, service, dict(request.query_params))
+
+    @router.post("/workbench/custom-prompts")
+    async def mutate_custom_prompts(request: Request):
+        return await call(write_custom_prompts, service, await payload(request))
+
     @router.post("/workbench/model/options")
     async def model_options(request: Request):
         data = await payload(request)
@@ -137,11 +152,11 @@ def build_workbench_router(*, service, auth):
 
     @router.get("/workbench/events")
     async def events(request: Request, after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200),
-                     before: int | None = Query(None, gt=0), latest: bool = False):
+                     before: int | None = Query(None, gt=0), latest: bool = False, view: str = 'lineage'):
         authorize(request)
         query = request.query_params
         return await call(service.events, scope(dict(query)), query.get("agent_id", ""),
-                          after=after, limit=limit, before=before, latest=latest)
+                          after=after, limit=limit, before=before, latest=latest, view=view)
 
     @router.get("/workbench/state")
     async def state(request: Request):
@@ -200,10 +215,18 @@ def build_workbench_router(*, service, auth):
     async def create_branch(request: Request):
         data = await payload(request)
         try:
+            if data.get('mode') == 'fork_after':
+                if 'text' in data:
+                    raise ValueError('branch_fork_text_forbidden')
+                result = await asyncio.to_thread(service.branches.fork_after,scope(data),agent_id=data.get('agent_id',''),
+                    event_id=data.get('event_id'),request_id=data.get('request_id'))
+                return JSONResponse(result, status_code=200, headers={'Cache-Control':'no-store'})
+            if 'mode' in data:
+                raise ValueError('branch_mode_invalid')
             result = await service.branches.create(scope(data), agent_id=data.get("agent_id", ""),
                 event_id=data.get("event_id"), text=data.get("text"), request_id=data.get("request_id"))
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            raise HTTPException(409 if str(exc)=='branch_checkpoint_unavailable' else 400, str(exc)) from exc
         return JSONResponse(result, status_code=202 if result.get("ok") else 409,
                             headers={"Cache-Control": "no-store"})
 

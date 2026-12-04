@@ -6,15 +6,19 @@
 
 ## 按问题定位
 
+书桌只读纯分支正文由 [fork_dialogue.py](fork_dialogue.py) 按已发布子库回执、精确 namespace 和包含切点投影；不使用会返回工具正文与提供方包的通用时间线读取。接口消费与分页见[分支契约](../channels/desktop/workbench/CONTRACT.md#编辑旧输入的历史分支)。
+
 | 要改什么 | 本模块入口 | 机制与验证导航 |
 | --- | --- | --- |
 | 构造、系统缓存、共享 runtime、关闭与删除 | [assembly](assembly.py)、[runtime](runtime.py)、[lifecycle](lifecycle.py) | [生命周期](docs/lifecycle.md) |
+| 新助手可选派发前记忆 | [dispatch_snapshot](dispatch_snapshot.py) | [受支持的来源及注册边界](../agent/docs/subagents.md#新建会话时复制派发前记忆)；`tests.test_subagent_dispatch_snapshot` |
 | 角色/工作会话独立配置、恢复 anchors、编辑分支 | [subagent_memory](subagent_memory.py)、[branches](branches.py)、[lifecycle](lifecycle.py) | [工作会话与分支](docs/lifecycle.md#agents)；角色会话（含 QQ 群聊）与工作会话分别读取 `MemcoreContextProfiles` |
 | 输入身份、回合开关、失败结算、笔记 outbox | [writes/inputs](writes/inputs.py)、[turns](writes/turns.py)、[guards](writes/guards.py)、[notes](writes/notes.py) | [事实写入](docs/writes.md) |
 | 被动消息、工具/媒体/语音、私人镜像 | [standalone](writes/standalone.py)、[tools](writes/tools.py)、[materials](writes/materials.py)、[metadata](writes/metadata.py)、[voice](writes/voice.py)、[private_exchange](writes/private_exchange.py) | [独立事件与事实边界](docs/writes.md#standalone) |
 | 历史/活动后缀、真实请求绑定、续传与显示 | [surfaces](projection/surfaces.py)、[request_observation](projection/request_observation.py)、[tool_history](projection/tool_history.py)、[renderers](projection/renderers.py) | [权威投影](docs/projection.md) |
 | 桌面房间增量作为请求期投影，审计与维护捕获沿用通用机制 | [request_observation](projection/request_observation.py) | [真实请求绑定与审计](docs/projection.md#requests)；`tests.test_collaboration_deltas` |
 | 工具曝光与完整说明生命周期 | [catalog](projection/catalog.py)、[tool_instructions](projection/tool_instructions.py) | [目录与说明](docs/projection.md#catalog) |
+| 书桌自定义偏好的持久变更、代际和分支隔离 | [custom_prompts](projection/custom_prompts.py)、[surfaces](projection/surfaces.py) | [请求契约](../prompts/docs/request_lifecycle.md#workbench-preferences)；`tests.test_custom_prompt_projection` |
 | 时间线/原文/目录、来源头、跨会话游标 | [retrieval/service](retrieval/service.py)、[navigation](retrieval/navigation.py)、[access](retrieval/access.py)、[evidence](retrieval/evidence.py) | [读取与权限](docs/retrieval.md) |
 | 实发来源、实报两级压缩、故障重试与到期维护 | [adapters](adapters.py)、[compaction/requests](compaction/requests.py)、[scheduling](compaction/scheduling.py)、[maintenance](compaction/maintenance.py)、[observations](compaction/observations.py)、[model_route](compaction/model_route.py) | [压缩与维护](docs/maintenance.md) |
 

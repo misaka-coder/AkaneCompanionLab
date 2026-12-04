@@ -31,7 +31,7 @@ export interface SessionView {
   project?: ProjectContext;
   /** Lightweight catalog/binding metadata, not filesystem availability or a run snapshot. */
   projectSummary?: SessionProjectSummary;
-  branch?: { branch_id: string; source_agent_id: string; event_id: string; mode: string; status: string;
+  branch?: { branch_id: string; source_agent_id: string; event_id: string; mode: string; status: string; prefix_history_available?: boolean;
     goal_copy?: { status: 'copied_paused' | 'copied_terminal' | 'none' | 'unavailable'; source_goal_id?: string; source_revision?: number; goal_id?: string } };
 }
 
@@ -119,7 +119,8 @@ export interface ToolView {
   id: string;
   name: string;
   target: string;
-  status: RunStatus;
+  status: RunStatus | 'unchanged' | 'process_exit';
+  failureReason?: string;
   duration?: string;
   startedAt?: number;
   timing?: { admission_ms?: number; business_execution_ms?: number; foreground_wait_ms?: number };
@@ -164,6 +165,9 @@ export interface MessageView {
   requestedSkills?: string[];
   requestedMemories?: RequestedMemoryRef[];
   branchable?: boolean;
+  /** Only exposed for a server-attested inclusive checkpoint. A merged final's
+   * display id may refer to the start of the stage, not the event to fork. */
+  forkAfterId?: string;
   tools?: ToolView[];
   resources?: string[];
   sequence?: number;
@@ -182,8 +186,6 @@ export interface MessageView {
   streamText?: string;
   streamReasoning?: string;
   startedAt?: number;
-  /** Durable backend timestamp of the last nonempty public text/reasoning delta. */
-  lastVisibleDeltaAt?: number;
   failureKind?: "read_timeout" | "stream_interrupted";
   runStartedAt?: number;
   runEndedAt?: number;
@@ -192,14 +194,17 @@ export interface MessageView {
   model?: string;
   timing?: { elapsed_ms: number; first_response_ms: number | null; first_reasoning_ms: number | null; first_text_ms: number | null };
   usage?: { input_tokens: number | null; output_tokens: number | null; cached_tokens: number | null; reasoning_tokens: number | null };
-  edit?: { path: string; operation: string; previewUnavailable?: string; truncated: boolean };
+  edit?: { path: string; operation: string; previewUnavailable?: string; truncated: boolean; addedLines?: number; removedLines?: number };
 }
 
 export interface ResourceView {
   id: string;
   name: string;
   path: string;
-  kind: "image" | "markdown" | "code" | "html" | "diff";
+  kind: "image" | "markdown" | "code" | "html" | "diff" | "audio" | "video" | "pdf" | "csv" | "unknown";
+  mimeType?: string;
+  tableRows?: string[][];
+  pdfBlob?: Blob;
   description: string;
   content: string;
   url?: string;

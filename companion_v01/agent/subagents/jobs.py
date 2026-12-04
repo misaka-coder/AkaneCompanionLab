@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 import threading
 import uuid
 import re
@@ -135,16 +136,34 @@ class HostSubagentJobRuntime:
 
     def register(self, *, owner: HostJobOwner, label: str, character_pack_id: str, channel: str,
                  actor_id: str, idempotency_key: str, conversation_ref: str,
-                 working_directory: str = "") -> dict[str, Any]:
+                 working_directory: str = "", snapshot_id: str = "",
+                 initialize_snapshot: Callable[[str, bool], None] | None = None) -> dict[str, Any]:
         """Register a named, idle session; this host operation never runs a model."""
         if not label.strip() or len(label) > 80 or "\x00" in label:
             return {"ok": False, "reason": "subagent_label_invalid"}
         if not conversation_ref:
             return {"ok": False, "reason": "subagent_conversation_context_unavailable"}
-        agent_id = _child_session_id(owner, idempotency_key)
+        # Disjoint IDs: an unpublished snapshot left by a crash is never adopted
+        # by the default empty-session path, even for the same registration key.
+        agent_id = (_snapshot_session_id(owner, idempotency_key) if snapshot_id
+                    else _child_session_id(owner, idempotency_key))
         payload = {"child_session_id": agent_id, "label": label.strip(), "working_directory": working_directory,
                    "execution_context": {"actor_stable_id": actor_id}, "origin": "registration"}
         with self._lock:
+            if snapshot_id:
+                payload["dispatch_snapshot_id"] = snapshot_id
+                old = self.store.get_by_key(owner=owner, capability_source=HOST_SUBAGENT_SESSION_SOURCE,
+                    capability_id="register_subagent", idempotency_key=idempotency_key)
+                if old is not None and (old.character_pack_id != character_pack_id or old.channel != channel
+                        or old.payload != payload):
+                    return {"ok": False, "reason": "subagent_snapshot_registration_conflict"}
+                if initialize_snapshot is None:
+                    return {"ok": False, "reason": "subagent_snapshot_boundary_unavailable"}
+                try:
+                    initialize_snapshot(agent_id, old is not None)
+                except Exception:
+                    logger.warning("subagent context snapshot unavailable", exc_info=False)
+                    return {"ok": False, "reason": "subagent_snapshot_unavailable"}
             created = self.store.create(owner=owner, capability_source=HOST_SUBAGENT_SESSION_SOURCE,
                 capability_id="register_subagent", payload=payload, idempotency_key=idempotency_key,
                 argument_fingerprint=_fingerprint(payload), character_pack_id=character_pack_id, channel=channel,
@@ -315,6 +334,7 @@ class HostSubagentJobRuntime:
         allow_other_actor: bool = False,
         completion_mode: str = "agent",
         only_if_idle: bool = False,
+        room_post_guard: Callable[[sqlite3.Connection], str] | None = None,
         separate_turn: bool = False,
     ) -> dict[str, Any]:
         # Read the latest run and admit its successor as one local transition.
@@ -385,7 +405,7 @@ class HostSubagentJobRuntime:
                 prior_context = previous.payload.get("execution_context") or {}
                 same_authority = may_control_actor_task(str(prior_context.get("actor_stable_id") or ""),
                     str((execution_context or {}).get("actor_stable_id") or ""), operator=allow_other_actor)
-                if not separate_turn and previous.status in {"queued", "running", "paused"} and same_authority:
+                if not separate_turn and room_post_guard is None and previous.status in {"queued", "running", "paused"} and same_authority:
                     if self.bound_working_directory(previous) != working_directory:
                         return {"ok": False, "reason": "subagent_workspace_changed"}
                     admitted = self.store.append_subagent_input(previous.job_id, owner=owner,
@@ -441,6 +461,7 @@ class HostSubagentJobRuntime:
                 tool_call_id=tool_call_id,
                 completion_mode=completion_mode,
                 memory_mode="current_turn",
+                room_post_guard=room_post_guard,
             )
             if not created.get("ok"):
                 return {
@@ -1094,6 +1115,11 @@ def _request_from_job(job: HostJob) -> SubagentStartRequest:
 def _fingerprint(payload: dict[str, Any]) -> str:
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _snapshot_session_id(owner: HostJobOwner, idempotency_key: str) -> str:
+    material = json.dumps(["snapshot-v1", owner.profile_user_id, owner.session_id, idempotency_key]).encode()
+    return "subagent_" + hashlib.sha256(material).hexdigest()[:32]
 
 
 def _child_session_id(owner: HostJobOwner, idempotency_key: str) -> str:

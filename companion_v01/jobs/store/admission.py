@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+import sqlite3
+from typing import Any, Callable
 
 from companion_v01.jobs.contracts import (
     HostJob,
@@ -33,6 +34,7 @@ class JobAdmissionMixin:
         completion_mode: Any = "agent",
         memory_mode: Any = "timeline",
         available_at: float | None = None,
+        room_post_guard: Callable[[sqlite3.Connection], str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(owner, HostJobOwner):
             return {"ok": False, "status": "invalid", "reason": "host_job_owner_required"}
@@ -99,6 +101,27 @@ class JobAdmissionMixin:
                     "job": job,
                 }
             agent_id = payload.get("child_session_id") if source == "subagent" else None
+            if room_post_guard is not None:
+                reason = room_post_guard(connection)
+                if reason:
+                    return {"ok": False, "reason": reason}
+                # Duplicate receipts above win even after a crash or a later stop.
+                # Test and insert in this transaction, including other runtime instances.
+                target = connection.execute(
+                    "SELECT * FROM host_jobs WHERE capability_source IN ('subagent','subagent_session') "
+                    "AND profile_user_id=? AND session_id=? AND character_pack_id=? AND channel=? "
+                    "AND json_extract(payload_json,'$.child_session_id')=? ORDER BY sequence DESC LIMIT 1",
+                    (owner.profile_user_id, owner.session_id, immutable['character_pack_id'], immutable['channel'], agent_id),
+                ).fetchone()
+                if target is None or target['subagent_deleted_at'] or target['subagent_deleting']:
+                    return {"ok": False, "reason": "participant_unavailable"}
+                head = self._subagent_head(connection, target)
+                current = head if head is not None else target
+                if (current['cancel_requested'] or current['scope_revoked_reason'] or current['status'] in {'cancelled', 'paused'}
+                        or current['control_state'] in {'paused', 'stopping'}):
+                    return {"ok": False, "reason": "target_stopped"}
+                if head is not None or current['status'] not in JOB_TERMINAL_STATUSES:
+                    return {"ok": False, "reason": "target_busy"}
             if agent_id:
                 prior = connection.execute("SELECT * FROM host_jobs WHERE capability_source = 'subagent' "
                     "AND profile_user_id = ? AND session_id = ? AND json_extract(payload_json, '$.child_session_id') = ? "

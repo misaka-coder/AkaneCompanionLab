@@ -8,6 +8,8 @@
  * 它有意不接收登录地址与密钥：那两个东西不该进入界面状态、日志或截图。
  */
 
+import type { QqProfileInput } from './qq-profile';
+
 export const QQ_SETUP_ACTIONS = {
   detect: "detect",
   select: "select",
@@ -16,10 +18,11 @@ export const QQ_SETUP_ACTIONS = {
 } as const;
 
 export type QqSetupAction = (typeof QQ_SETUP_ACTIONS)[keyof typeof QQ_SETUP_ACTIONS];
+export type QqProfileAction = 'profileStatus' | 'profileSave' | 'profileDisable';
 
 /** What the page is allowed to run. `openFolder` stays in the control center. */
 export interface QqSetupPort {
-  run(action: QqSetupAction): Promise<unknown>;
+  run(action: QqSetupAction | QqProfileAction, input?: QqProfileInput): Promise<unknown>;
 }
 
 export interface QqNativeState {
@@ -93,6 +96,16 @@ export function readQqNative(raw: unknown): QqNativeState {
 const REASONS: Record<string, string> = {
   local_qq_settings_only: "这个窗口不能执行本机 QQ 操作。",
   local_qq_busy: "另一项 QQ 接入操作还在进行，等它结束再试。",
+  local_qq_profile_failed: "无法读写这份便携实例的配置。请确认从原包启动、目录可写，再重新检查。",
+  portable_qq_busy: "便携实例正在处理另一项配置，稍后重新检查。",
+  portable_qq_binding_changed: "便携包和运行实例不匹配，请从原包重新打开。",
+  portable_qq_external_manifest: "这份实例使用单独维护的 QQ 配置，书桌不会改写它。",
+  portable_qq_invalid_bot: "机器人 QQ 号应为 5 至 20 位数字。",
+  portable_qq_invalid_master: "主人 QQ 号应留空或填写与机器人不同的有效账号。",
+  portable_qq_invalid_port: "请换一个有效的本机 OneBot 端口，不要占用后端端口。",
+  portable_qq_credentials_unavailable: "当前 Windows 用户读不到这份实例的 QQ 凭据，请用原用户打开，或重新保存并配置 NapCat。",
+  portable_qq_profile_invalid: "这份便携实例的 QQ 配置无法识别；请检查原包或从备份恢复。",
+  portable_qq_profile_unavailable: "无法读取便携配置，请确认原包仍完整、目录可读写。",
   local_qq_windows_only: "本机启动目前只支持 Windows 的 NapCat Shell。",
   local_qq_binding_unavailable: "读不到当前桌宠绑定，重新打开书桌再试。",
   local_qq_binding_changed: "当前 Bot 或后端地址与本地启动配置不一致，切回本地 QQ Bot 再试。",
@@ -208,7 +221,7 @@ export function qqActionNotice(action: QqSetupAction, after: QqNativeState): str
   if (action === QQ_SETUP_ACTIONS.select) return "已记下这份 NapCat 安装目录。";
   if (action === QQ_SETUP_ACTIONS.start) {
     if (after.launched) {
-      return "已经把 NapCat 拉起来了，去它弹出的命令行窗口里扫码；连接配置也写好了。";
+      return `已经把 NapCat 拉起来了，去它弹出的命令行窗口里扫码。${after.configured ? '连接配置也写好了。' : '首次登录后若配置仍未就绪，退出 NapCat，再点「只配置并启动」。'}`;
     }
     if (after.recentLaunch) {
       return "刚才已经拉起过 NapCat，去看那个命令行窗口里的二维码；这次没有重复启动。";

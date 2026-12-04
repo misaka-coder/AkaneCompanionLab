@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import secrets
@@ -15,6 +16,12 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 APP = ROOT / 'app'
 PYTHON = ROOT / 'python' / 'python.exe'
+
+# Windows starts this script with -I. Load our one bundled sibling by exact path,
+# never by adding the portable directory (or the caller's cwd) to Python's import path.
+_spec = importlib.util.spec_from_file_location('akane_portable_qq', Path(__file__).with_name('portable_qq.py'))
+qq = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(qq)
 
 
 def create_once(path: Path, content: str) -> str:
@@ -55,13 +62,16 @@ def install(env: dict[str, str], *, accept_downloads: bool = False) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=('Start', 'Status', 'Stop', 'Prepare', 'Workbench'), nargs='?', default='Start')
+    parser.add_argument('action', choices=('Start', 'Status', 'Stop', 'Prepare', 'Workbench', *qq.ACTIONS), nargs='?', default='Start')
+    parser.add_argument('--instance-id', help=argparse.SUPPRESS)
     parser.add_argument('--port', type=int, default=18638)
     parser.add_argument('--accept-downloads', action='store_true', help='Consent to fetching the locked dependencies from their upstreams')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('invalid port')
     data = ROOT / 'user-data'
+    if args.action in qq.ACTIONS:
+        return qq.native_cli(data, args.instance_id, args.port, args.action)
     # Do not inherit another running Akane instance's secrets, runtime directories,
     # plugin sources, model endpoints or Python environment on the same PC.
     allowed = {'SYSTEMROOT', 'WINDIR', 'PATH', 'PATHEXT', 'COMSPEC', 'TEMP', 'TMP', 'APPDATA',
@@ -82,7 +92,7 @@ def main() -> int:
         if not valid_id(ident):
             raise ValueError('invalid portable instance-id')
         create_once(data / 'instances' / ident / 'instance.toml', f'schema_version = 1\ninstance_id = "{ident}"\n'
-                    'character_pack_id = "akane_v1"\n[features]\ncare = true\n[channels.qq]\nenabled = false\nprofile_ref = ""\n')
+                    f'character_pack_id = "akane_v1"\n[features]\ncare = true\n{qq.ONBOARDING}\n[channels.qq]\nenabled = false\nprofile_ref = ""\n')
         target = data / 'characters' / 'akane_v1'
         if not target.exists():
             shutil.copytree(APP / 'desktop_pet_creator_kit' / 'characters' / 'akane_v1', target)
@@ -98,13 +108,25 @@ def main() -> int:
         raise ValueError('invalid portable instance-id')
     token = (data / 'config' / 'desktop-satellite-token').read_text(encoding='utf-8').strip()
     env['AKANE_DESKTOP_SATELLITE_TOKEN'] = token
+    revision = None
+    if args.action in ('Start', 'Workbench'):
+        env['AKANE_PORTABLE_ROOT'] = str(ROOT)
+        profile = qq.Profile(data, ident, args.port)
+        try:
+            revision = profile.prepare_launch(env)
+        except qq.ProfileError as error:
+            print(f'QQ setup: {error}. Stop the portable instance before restarting, or check its deployment settings.', file=sys.stderr)
+            return 1
     ps = Path(env['SYSTEMROOT']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     cmd = [str(ps), '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(APP / 'start_akane_next.ps1'),
            '-Action', 'Start' if args.action == 'Workbench' else args.action, '-DataRoot', str(data),
            '-InstanceId', ident, '-BackendPort', str(args.port), '-NoBuild', '-ReuseBackend']
     if args.action == 'Workbench':
         cmd += ['-OpenWorkbench']
-    return subprocess.run(cmd, env=env, cwd=APP).returncode
+    result = subprocess.run(cmd, env=env, cwd=APP).returncode
+    if result == 0 and revision is not None:
+        qq.atomic(profile.receipt, revision.encode('ascii'))
+    return result
 
 
 def valid_id(value: str) -> bool:

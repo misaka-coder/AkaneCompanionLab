@@ -18,6 +18,7 @@ from .contracts import MemcoreRuntimeStatus, normalize_memory_backend, normalize
 from .lifecycle import MemcoreLifecycleMixin
 from .branches import MemcoreBranchStorageMixin
 from .projection.catalog import MemcoreCatalogMixin
+from .projection.custom_prompts import MemcoreCustomPromptsMixin
 from .projection.tool_instructions import MemcoreToolInstructionsMixin
 from .projection.renderers import MemcoreRenderersMixin
 from .projection.request_observation import MemcoreRequestObservationMixin
@@ -61,6 +62,7 @@ class MemcoreManager(
     MemcoreVoiceProjectionMixin,
     MemcoreMaterialWritesMixin,
     MemcoreCatalogMixin,
+    MemcoreCustomPromptsMixin,
     MemcoreToolInstructionsMixin,
     MemcoreProjectionsMixin,
     MemcoreRetrievalMixin,

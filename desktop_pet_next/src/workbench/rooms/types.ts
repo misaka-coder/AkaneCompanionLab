@@ -130,6 +130,17 @@ export interface P2pMessage {
   in_history: boolean | null;
 }
 
+export type RoomWakePolicy = "all" | "sync";
+
+export type RoomPostBody = {
+  request_id: string;
+  body: string;
+  wake_policy?: RoomWakePolicy;
+  mentions?: string[];
+  reply_to_seq?: number;
+  artifact_handles?: string[];
+};
+
 export interface CollaborationApi {
   participants(
     query?: { include_archived?: boolean; cursor?: string; limit?: number },
@@ -180,13 +191,7 @@ export interface CollaborationApi {
   }>;
   postMessage(
     roomId: string,
-    body: {
-      request_id: string;
-      body: string;
-      mentions?: string[];
-      reply_to_seq?: number;
-      artifact_handles?: string[];
-    },
+    body: RoomPostBody,
     signal?: AbortSignal,
   ): Promise<RoomWriteReceipt>;
   wakeMembers(

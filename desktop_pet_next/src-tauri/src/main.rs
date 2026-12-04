@@ -87,6 +87,7 @@ fn main() {
             local_files::system_open::open_external_url,
             local_files::exports::export_file_to_desktop,
             workspace_files::downloads::open_workspace_item,
+            workspace_files::saved_files::reveal_saved_workbench_file,
             workspace_files::imports::import_dropped_files,
             workspace_files::imports::choose_workspace_files,
             pet_windows::geometry::apply_window_state,

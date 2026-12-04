@@ -49,7 +49,7 @@
 
 [tool_instructions](../projection/tool_instructions.py) 管独立运行期说明。加载/管理工具只提交已准入契约，[engine tool_trace](../../engine_services/tool_trace.py) 先写完完整调用/结果批次，再以结果 source 的开放 turn 为锚点 `append_tool_instructions`，交本次 followup。
 
-来源由真实压缩 generation、客户端 key 和完整契约指纹构成；只复用当前可见相同来源。anchor 缺失或 turn 非 open 明确拒绝。统一加载的 `capability_bundle` 把完整 Skill/Tool 依赖闭包作为一份文档、一条条目写入，`content` 是已预算的最终正文，不再包 JSON；成员类型、精确 ID 与版本保存为 `loaded_capabilities` 索引。包不完整时在写入前拒绝，一条包写失败不发布其中单项。旧调用方传多份文档时仍可能返回 partial/items，不伪称整体回滚。说明为独立 prompt-context、不可检索/不 semanticize；终局工具折卡不折掉它，原证据留存。
+来源由真实压缩 generation、客户端 key 和完整契约指纹构成；只复用当前可见相同来源。anchor 缺失或 turn 非 open 明确拒绝。统一加载的 `capability_bundle` 把完整 Skill/Tool 依赖闭包作为一份文档、一条条目写入，`content` 是已预算的最终正文，不再包 JSON；成员类型、精确 ID 与版本保存为 `loaded_capabilities` 索引。包不完整时在写入前拒绝，一条包写失败不发布其中单项。书桌手动指定技能时，[skill_preload](../../prompts/context/skill_preload.py) 在当前消息尾部追加一行使用指令，按选择顺序列出成功载入或已可见的技能；失败项和未点选的依赖不列入。选择标记的指纹含消息锚点：同一来源重试去重，不同来源再次点选会有新标记，但不重复整份手册。未选择的新消息不追加；标记不修改用户正文、不新增原生工具权限。旧调用方传多份文档时仍可能返回 partial/items，不伪称整体回滚。说明为独立 prompt-context、不可检索/不 semanticize；终局工具折卡不折掉它，原证据留存。
 
 同文件还维护两类跨 `client_mode` 共享、按 `(compaction_generation, bookmark_scope)` 隔离的只追加代际锚点：`prompt-context:output-protocol:<compaction_generation>:<scope_key>:<seq>`（角色对话输出协议按需切换快照）与 `prompt-context:goal:<compaction_generation>:<scope_key>:<seq>`（当前作用域目标锚点）。目标通道按正文指纹 `content_hash` 与状态三元组 `(goal_id, revision, status)` 分流：新代际（含二级压缩后）仅对未终结目标重锚一次「状态 + 完整正文」，终态直接翻篇不重锚；同代际内正文变化追加合并完整快照，仅状态变化（如外层暂停/取消/恢复）或同目标转终态仅追加 1 行极简状态更新，无变化零写入；无开放回合锚点时退回当轮 `ephemeral_snapshot` 兜底。一级工具卡压缩不递增 `compaction_generation` 也不折叠此类 `prompt-context:*` 条目，因此无需尾部重塞目标快照。
 

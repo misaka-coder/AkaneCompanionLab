@@ -10,7 +10,9 @@ from scripts.package_release_versions import expected_package_version
 
 class ReleasePermissionTests(unittest.TestCase):
     def test_reviewed_table_matches_versions_and_only_lists_owner_packages(self):
-        policy = json.loads((ROOT / "docs/package_release/v2026.11.30-alpha.1.json").read_text())
+        tag = json.loads((ROOT / "deploy/public-package-supply.json").read_text())["release_tag"]
+        policy = json.loads((ROOT / "docs/package_release" / f"{tag}.json").read_text())
+        self.assertEqual(policy["release_tag"], tag)
         self.assertEqual({p.name for p in PACKAGES}, set(policy["packages"]))
         for name, (version, commit, permission) in policy["packages"].items():
             self.assertEqual(version, expected_package_version(name))

@@ -1,8 +1,10 @@
 // Real App/SFC/transport, isolated deferred HTTP fixture; never contacts a live backend.
 import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
 import { createServer } from 'vite';
 const { chromium } = await import(process.env.AKANE_PLAYWRIGHT_MODULE || 'playwright');
-const server = await createServer({server:{host:'127.0.0.1',port:0}});
+const server = await createServer({cacheDir:'tmp/workbench-session-intents/vite-cache', optimizeDeps:{entries:['src/workbench/main.ts']},
+  server:{host:'127.0.0.1',port:0,watch:null,hmr:false}});
 let browser;
 try {
   await server.listen();
@@ -15,6 +17,12 @@ try {
       sessions:[{agent_id:'a',label:'工作A',archived:false,status:'idle'},{agent_id:'b',label:'工作B',archived:false,status:'idle'}],
       createBodies:[], created:{}, failCreate:true, goal:null, goalBodies:[], archiveDone:false,
     };
+    for (const id of ['main', 'aa111', 'bb222']) {
+      data.sessions.push({agent_id:id,label:'gemini',archived:false,status:'idle',summary:'Session registered.',
+        project_summary:{available:false,error:'project_selection_unknown'},
+        ...(id === 'main' ? {} : {branch:{branch_id:'branch_'+id, source_agent_id:'main', event_id:'event:9',
+          mode:'fork_after', status:'ready', created_at:1796083200}})});
+    }
     const json = value => new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
     window.__WORKBENCH_TEST_HOST__ = {
       load:async()=>({backendUrl:'http://fixture.invalid',instanceId:'intents',boundBotId:'one',profileUserId:'owner',sessionId:'desktop',characterPackId:'cecilia'}),
@@ -61,13 +69,25 @@ try {
       },
     };
   });
-  await page.goto(server.resolvedUrls.local[0] + 'workbench.html?test=1');
+  await page.goto(server.resolvedUrls.local[0] + 'workbench.html?test=1',{waitUntil:'domcontentloaded',timeout:60000});
   const select = async name => {
-    const unknownGroup = page.locator('.project-group-toggle[aria-expanded="false"]').filter({hasText:'项目待确认'});
-    if (await unknownGroup.count()) await unknownGroup.first().click();
+    const group = page.locator('.project-group-toggle').filter({hasText:'项目待确认'});
+    await group.waitFor();
+    if (await group.getAttribute('aria-expanded') === 'false') await group.click();
     await page.locator('.session-row').filter({hasText:name}).click();
     await page.locator('header').getByRole('heading',{name,exact:true}).waitFor();
   };
+  await select('工作A');
+  const geminiRows = page.locator('.session-row').filter({has:page.getByText('gemini',{exact:true})});
+  assert.deepEqual(await geminiRows.locator('.session-row-name').allInnerTexts(),['gemini','gemini','gemini']);
+  const subtitles = await geminiRows.locator('.session-description').allInnerTexts();
+  assert.equal(subtitles[0],'项目待确认 · #main');
+  assert.match(subtitles[1],/^分支 #aa111 · .+ · 项目待确认$/);
+  assert.match(subtitles[2],/^分支 #bb222 · .+ · 项目待确认$/);
+  await geminiRows.filter({hasText:'#bb222'}).click();
+  await page.locator('.session-row[aria-current="page"]').filter({hasText:'#bb222'}).waitFor();
+  await mkdir('tmp/workbench-session-intents',{recursive:true});
+  await page.locator('.session-sidebar').screenshot({path:'tmp/workbench-session-intents/same-name-branches.png'});
   await select('工作A');
   assert.equal(await page.locator('.workbench-header').getByRole('button',{name:/归档|恢复/}).count(),0);
   await page.getByRole('button',{name:'归档当前会话',exact:true}).click();

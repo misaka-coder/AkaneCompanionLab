@@ -2,6 +2,12 @@
 
 [模块地图](../README.md)说明唯一 Store；本篇涉及 [agent_sessions](../agent_sessions.py)、[subagents](../store/subagents.py)、[agent_views](../store/agent_views.py)、[references](../store/references.py)、[activities](../store/activities.py)及 [observations](../observations.py)。
 
+## 书桌自定义提示
+
+[custom_prompts](../store/custom_prompts.py) 在现有 Bot 的 HostJobStore 中保存小型、有数量/文本上限的有序集合。模板与启用集合在不同键内；启用键含物理父 owner、角色、渠道、Agent ID。一次 `BEGIN IMMEDIATE` 读取并校验集合修订、修改项、提交下一个修订；删除最后一项仍保留空集合与 revision，不能用过期的初始 revision 重放。模板变更不写会话，应用是独立副本，不创建 Job 或模型输入。
+
+`custom_prompt_active` 只投影实际 memory namespace 的 `compaction_generation`：未勾选的项仅在应用/修改时的代际有效，勾选项可跨入后续代际，较新项不倒灌旧代际。读取不拿写锁或追加 Jobs 事件；下一次会话写入顺带清除过期项。此代际不是工具卡压缩、时间戳、运行次数或投影序号。HTTP 从同一角色私人记忆映射或 Agent 自己的 namespace 读已提交代际，不能核验时返回 503 而非猜零。模型侧以 `custom_prompt_scope_used` 点查是否曾启用，已全部结束的会话依然可完成撤销对账。验证：[test_workbench_custom_prompts](../../../tests/test_workbench_custom_prompts.py)。
+
 ## 作用域与目标关联
 
 - 工具/命令准入以 session_payload/control_coordinates 保存真实父 owner、角色、渠道、Agent、调用 actor 与原回合 token；完成恢复核对持久 AgentSessionScope，不读取后来 QQ 选择。invocation_key/执行 owner 按稳定 Agent ID 分区，防同父会话同调用 ID串结果。停止须 Agent ID 和原回合 token 同时匹配，其他 Agent 不受影响。

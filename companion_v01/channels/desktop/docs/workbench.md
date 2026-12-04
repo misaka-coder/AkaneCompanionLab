@@ -40,6 +40,8 @@ maintenance读取原manager `compaction_recovery_snapshot`，角色沿私人映�
 
 ## 编辑分支
 
+[分支项目继承](../workbench/branch_projects.py)在创建意图时冻结目录和项目选择，重试使用原值。新 Agent 沿物理父身份校验项目，在自己的 selection 缺行时初始化；不改变父选择或授予跨 catalog 权限。旧纯分支的按需补记条件及未知状态见[项目与分支 HTTP 契约](../workbench/CONTRACT.md#编辑旧输入的历史分支)，验证 `tests.test_workbench_branch_projects`。
+
 [WorkbenchBranches](../workbench/branches.py) 用稳定request_id及内容指纹在原 [Store branches](../../../store/branches.py) 保存preparing/ready/submitted意图，同ID异内容拒绝。`event:/history:/message:`切点核对可见、持久人类输入与原namespace；[MemCore branches](../../../memcore_integration/branches.py) 导入点前原生prefix到独立Agent，原工具与作者可读，点后事实/跨切点摘要不继承，未完成调用按原生兼容规则处理而不执行历史工具。
 
 create先停止旧路线、解除旧目标续跑，取消本profile/session/角色的未执行工作台输入；其他渠道/角色不在范围。用最新准确CAS票据等待停止，10秒未结束明确失败，不启动替代路线。新Agent继承名称与目录，通过原注册/消息服务提交当前真实调用人的输入，不复制旧授权、活跃Jobs、执行锁或未来唤醒；文件和外部副作用不回滚。成功提交后旧工作路线归档且可恢复。

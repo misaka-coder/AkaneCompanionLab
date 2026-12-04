@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from "vue";
+import { branchError, forkAfterKey } from './conversation/branch-actions';
 import { createLiveState } from "./app/live-state";
 import { createWorkbenchHost } from "./transport/host";
 import type { CapabilitiesPort, DeviceControlPort, VoiceBindingPort, WorkbenchHost } from "./transport/api";
@@ -28,7 +29,7 @@ import { useWorkbenchAppearance } from "./app/appearance";
 import AppearancePanel from "./ui/AppearancePanel.vue";
 import NavigationRail from './ui/NavigationRail.vue';
 import type { DeskLivePort } from './settings/live';
-import type { QqSetupAction, QqSetupPort } from './settings/qq';
+import type { QqSetupPort } from './settings/qq';
 import type { BackendRestartAction, BackendRestartPort } from './settings/memory';
 import { createSettingsData } from './settings/data';
 import { isSettingsPageId, settingsPage as resolveSettingsPage } from './settings/pages';
@@ -101,6 +102,7 @@ const miniNowPlaying = computed(() => {
   return { title: m.title, artist: m.artist || "", playing: m.playing };
 });
 const live = createLiveState(host);
+if (!demo) provide(forkAfterKey, live.forkAfter);
 const characterAvatar = useCharacterAvatar(computed(() => demo ? '' : live.characterPackId.value));
 const portrait = useCharacterPortrait(computed(() => demo ? '' : live.characterPackId.value));
 const appearance = useWorkbenchAppearance(theme, portrait.url);
@@ -148,13 +150,13 @@ const livePort: DeskLivePort | undefined =
 const qqPort: QqSetupPort | undefined =
   !demo && host.qqSetup
     ? {
-        run: (action: QqSetupAction) => {
+        run: (action, input) => {
           const context = live.settingsContext.value;
           if (!context) throw new Error('还没连上本机实例，扫码登录暂时不可用。');
           return host.qqSetup!(action, {
             backendUrl: context.backendUrl,
             botId: context.boundBotId,
-          });
+          }, input);
         },
       }
     : undefined;
@@ -185,6 +187,7 @@ const sidebar = ref(window.innerWidth > 700);
 const detailed = ref(false);
 const panel = ref(false);
 const resourceId = ref<string | null>(null);
+const fromFileList = ref(false);
 const isImagePreview = computed(() => panel.value && resources.value.some(r => r.id === resourceId.value && r.kind === 'image'));
 const panelWidth = ref(440);
 const dialog = ref<"create" | "rename" | "project" | null>(null);
@@ -245,11 +248,12 @@ async function searchComposerMemories(params: {
   return normalizeQuickMemoryCards(payload);
 }
 const fileError = ref('');
+const savedPath = ref('');
 const filePending = reactive(new Set<string>());
 const fileScope = computed(() => JSON.stringify([live.draftScope.value, selectedId.value, resourceId.value]));
 const fileBusy = computed(() => filePending.has(fileScope.value));
 let fileTicket = 0;
-watch([selectedId, live.draftScope, resourceId, panel], () => { fileTicket++; fileError.value = ''; }, {flush:'sync'});
+watch([selectedId, live.draftScope, resourceId, panel], () => { fileTicket++; fileError.value = ''; savedPath.value = ''; }, {flush:'sync'});
 const goalControl = ref<InstanceType<typeof GoalBar>>();
 const composerControl = ref<{ focusInput(): void } | null>(null);
 
@@ -278,16 +282,8 @@ async function prepareEdit(message: import('./app/models').MessageView, done: (e
   } catch(e) { done(e instanceof Error ? e.message : String(e)); }
 }
 async function editMessage(message: import('./app/models').MessageView, text:string, done:(error?:string)=>void) {
-  try { await live.branch(message,text); done(); }
-  catch(e) {
-    const reason = e instanceof Error ? e.message : String(e);
-    done(({branch_completed_turn_required:'当前回合还在运行，请停止后重试。',
-      branch_human_turn_boundary_required:'此输入暂时无法重新开始。',
-      branch_persisted_input_unavailable:'尚未读取到这条输入的持久记录，请稍后重试。',
-      branch_prefix_not_settled:'此前还有未结束的任务，请稍后重试。',
-      branch_source_still_stopping:'原任务正在停止，请稍后再次保存。',
-      branch_memory_kernel_upgrade_required:'记忆内核需要更新后才能编辑重发。'} as Record<string,string>)[reason] || reason);
-  }
+  try { done(await live.branch(message,text) ? undefined : '会话已切换，未跳转到分支。'); }
+  catch(e) { done(branchError(e)); }
 }
 async function goalAction(action: string, changes: Record<string,unknown>, target: {goal_id:string;expected_revision:number}) {
   try { await live.collaboration.updateGoal(action,changes,target); } catch { /* scoped collaboration error remains visible */ }
@@ -342,7 +338,8 @@ function searchSession(id: string) {
   query.value = '';
   select(id);
 }
-function openResource(id: string) {
+function openResource(id: string, fromList = false) {
+  fromFileList.value = fromList;
   resourceId.value = id;
   panel.value = true;
   if (!demo) void live.openResource(id);
@@ -405,16 +402,27 @@ async function act(action: () => unknown) {
 }
 function closePanel() {
   panel.value = false;
+  resourceId.value = null;
+  fromFileList.value = false;
   if (!demo) live.releasePreviews();
 }
+function showFiles() {
+  if (!demo) live.releasePreviews();
+  resourceId.value = null;
+  fromFileList.value = false;
+  panel.value = true;
+}
+function leaveResource() {
+  if (fromFileList.value && resourceId.value) showFiles();
+  else closePanel();
+}
 function togglePanel() {
-  if (panel.value) closePanel();
-  else {
-    panel.value = true;
-    if (resourceId.value && !demo) void live.openResource(resourceId.value);
-  }
+  if (panel.value && !resourceId.value) closePanel();
+  else showFiles();
 }
 async function showDiff() {
+  fromFileList.value = false;
+  if (!demo) live.releasePreviews();
   panel.value = true;
   resourceId.value = "worktree";
   await act(() => live.diff());
@@ -425,8 +433,14 @@ async function file(resource: ResourceView, action: string) {
   filePending.add(scope);
   const ticket = ++fileTicket;
   fileError.value = '';
-  try { await live.file(resource, action); }
-  catch(e) { if(ticket===fileTicket) fileError.value = String(e); }
+  try {
+    if (action === 'reveal_saved' && savedPath.value) await live.revealSaved(savedPath.value);
+    else {
+      const result = await live.file(resource, action);
+      if (ticket === fileTicket && result?.status === 'saved') savedPath.value = result.path;
+    }
+  }
+  catch(e) { if(ticket===fileTicket) fileError.value = e instanceof Error ? e.message : '原文件操作未完成，请重试。'; }
   finally { filePending.delete(scope); }
 }
 function focus() {
@@ -600,7 +614,7 @@ function keys(event: KeyboardEvent) {
     void openDialog('create');
   }
   if (event.key === "Escape") {
-    closePanel();
+    leaveResource();
     notice.value = "";
   }
 }
@@ -732,7 +746,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keys));
       <header class="workbench-header">
         <div class="workbench-title">
           <h1>{{ selected?.name || "工作台准备中" }}</h1>
-          <button v-if="selected?.branch" class="branch-origin" @click="select(selected.branch.source_agent_id || 'character')">编辑前的对话</button>
+          <button v-if="selected?.branch" class="branch-origin" @click="select(selected.branch.source_agent_id || 'character')">{{selected.branch.mode === 'fork_after' ? '分支来源' : '编辑前的对话'}}</button>
           <button v-if="!demo && selected?.project?.available" class="project-location" aria-label="选择会话项目"
             :title="selected.project.error || selected.project.working_directory" @click="openDialog('project')">
             <Icon name="folder" :size="14" /><span>{{ selected.project.working_directory }}</span>
@@ -806,6 +820,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keys));
         <ComposerView
           ref="composerControl"
           :model-api="demo ? undefined : live.modelApi.value"
+          :prompt-api="demo ? undefined : live.promptApi.value"
           :uploading="uploadBusy"
           :session="selected"
           :demo="demo"
@@ -869,6 +884,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keys));
     </section>
     <SettingsView
       v-else
+      :key="settingsPage === 'messages' ? (live.connected.value ? live.draftScope.value : 'offline') : 'settings'"
       :page="settingsPage"
       :connected="live.connected.value"
       :data="settingsData"
@@ -903,11 +919,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keys));
         :selected-id="resourceId"
         :demo="demo"
         :file-error="fileError"
+        :saved-path="savedPath"
         :file-busy="fileBusy"
-        @select="openResource"
+        @select="id => openResource(id, true)"
+        @files="showFiles"
         @diff="showDiff"
         @file="file"
-        @close="closePanel"
+        @close="leaveResource"
     /></template>
     <SessionDialog
       :open="!!dialog"

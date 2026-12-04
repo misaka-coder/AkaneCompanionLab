@@ -661,7 +661,6 @@ onBeforeUnmount(() => {
               />
               <span v-else class="corner-vinyl__monogram">{{ titleMonogram }}</span>
             </div>
-            <span class="corner-vinyl__spindle"></span>
           </div>
         </div>
 

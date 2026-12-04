@@ -101,6 +101,12 @@ class ToolBatchOrchestrationMixin:
         dispatch_coordinates = (agent_session.parent_coordinates if agent_session is not None else
             {"profile_user_id": profile_user_id, "session_id": session_id, "character_pack_id": character_pack_id})
 
+        from ...memcore_integration.dispatch_snapshot import prepare_dispatch_snapshots
+        cuts = prepare_dispatch_snapshots(self, calls, client_mode=client_context.effective_mode if client_context else None,
+            coordinates=agent_session.memory_coordinates if agent_session else dispatch_coordinates,
+            request_context=request_context, agent_session=agent_session,
+            input_source_id=current_user_source_id, turn_id=memcore_turn_id)
+
         def execute(call: dict[str, Any]) -> ToolExecutionResult:
             return self._execute_tool_call_with_hooks(
                 call=call,
@@ -111,6 +117,7 @@ class ToolBatchOrchestrationMixin:
                 client_context=client_context,
                 memory_exclude_source_ids=memory_exclude_source_ids,
                 request_context={**request_context, "_model_execution_target": execution_target,
+                                 "_host_dispatch_snapshot": cuts.get(call.get(TOOL_INVOCATION_ID_FIELD)) if call.get("type") == "spawn_subagent" else None,
                                  "_host_visible_tool_history": [*request_context.get("_host_visible_tool_history", []), *list(tool_history_turns or [])],
                                  "_host_origin_turn_id": memcore_turn_id},
                 domain_profile_id=domain_profile_id,

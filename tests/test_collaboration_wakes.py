@@ -284,7 +284,7 @@ class CollaborationWakesTests(unittest.IsolatedAsyncioTestCase):
     async def test_mention_parallel_wake_subagent_no_qq_leak_and_posted_vs_no_post(self):
         room_id, members = self._create_room()
         # Ordinary message without mentions creates ZERO wakes.
-        plain = self.engine.collaboration.post_message(self.human, room_id, request_id="plain", body="仅记录不点名")
+        plain = self.engine.collaboration.post_message(self.human, room_id, request_id="plain", body="仅记录不点名", wake_policy="sync")
         self.assertEqual(plain["wakes"], [])
         self.assertEqual(self.engine.collaboration.list_wakes(self.human, room_id)["wakes"], [])
 
@@ -541,7 +541,7 @@ class CollaborationWakesTests(unittest.IsolatedAsyncioTestCase):
         self.engine.collaboration.wakes.stop()
         room_id, members = self._create_room(participants=[self.agent_a, self.agent_b])
         # Ordinary message + invite/announcement produce ZERO wakes even after restart!
-        self.engine.collaboration.post_message(self.human, room_id, request_id="plain-1", body="普通消息")
+        self.engine.collaboration.post_message(self.human, room_id, request_id="plain-1", body="普通消息", wake_policy="sync")
         # Mention A, then simulate crash while state='claimed' and job_or_item_id IS NULL!
         res = self.engine.collaboration.post_message(
             self.human, room_id, request_id="mention-a", body="请A接手", mentions=[members[self.agent_a]],
@@ -560,6 +560,149 @@ class CollaborationWakesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["dispatched"], 1)
         self.assertEqual(len(self.engine.subagent_runtime.submissions), 1)
         self.assertEqual(self.engine.subagent_runtime.submissions[0]["agent_id"], self.agent_a)
+
+    async def test_real_jobs_concurrent_post_admission_controls_and_replay(self):
+        from companion_v01.agent.subagents.jobs import HostSubagentJobRuntime
+        from tests.test_host_subagent_jobs import _HoldingBackgroundTasks, _providers
+
+        engine, service = self.engine, self.engine.collaboration
+        tasks = _HoldingBackgroundTasks()
+        jobs = HostSubagentJobRuntime(store=engine.job_store, background_tasks=tasks,
+            providers=_providers(lambda *_a, **_k: None), provider_name='in_process')
+        service.wakes.bind_runtime(host_subagent_jobs=jobs)
+        service.wakes.bind_loop(None)  # Explicitly interleave separate dispatcher calls.
+        room, members = self._create_room([self.agent_a])
+        def post(key):
+            return service.post_message(self.human, room, request_id=key, body=key)['wakes'][0]['wake_id']
+        def result(wake):
+            with engine.store.collaboration_store.read() as conn:
+                return tuple(conn.execute('SELECT state, reason, job_or_item_id FROM room_wakes WHERE intent_id=?',
+                                          (wake,)).fetchone())
+        first, second = post('one'), post('two')
+        candidates = service.wakes._claim_ready_batch()
+        # A worker stalled during route resolution must not create an orphan
+        # after the same intent has been reclaimed with a different lease.
+        await service.wakes._admit_claimed({**candidates[0], 'claim_owner': 'expired'})
+        self.assertEqual(tasks.calls, [])
+        self.assertEqual(result(first), ('claimed', '', None))
+        # Independent runtime locks sharing the same database: only the write
+        # transaction, not a local idle probe, can exclude the other admission.
+        from companion_v01.collaboration.wakes import RoomWakeDispatcher
+        peer = RoomWakeDispatcher(service)
+        peer_jobs = HostSubagentJobRuntime(store=HostJobStore(engine.store.db_path), background_tasks=tasks,
+            providers=_providers(lambda *_a, **_k: None), provider_name='in_process')
+        peer.bind_runtime(host_subagent_jobs=peer_jobs, job_store=peer_jobs.store, conversation_refs=engine.refs)
+        await asyncio.gather(service.wakes._admit_claimed(candidates[0]), peer._admit_claimed(candidates[1]))
+        admitted, skipped = sorted((first, second), key=lambda w: result(w)[0])
+        self.assertEqual(result(admitted)[0], 'admitted')
+        self.assertEqual(result(skipped), ('cancelled', 'target_busy', None))
+        job_id = result(admitted)[2]
+        created = jobs.store.get(job_id, owner=self.owner)
+        self.assertIn('向全群发送了消息', created.payload['task'])
+        self.assertNotIn('@', created.payload['task'])
+        claim = jobs.store.claim(job_id, worker_id='held')
+        self.assertTrue(claim['ok'])
+        for control, expected in [(None, 'target_busy'), ('pause', 'target_stopped')]:
+            if control:
+                self.assertTrue(jobs.store.control(job_id, owner=self.owner, action=control, running_pause=True)['ok'])
+            wake = post(expected)
+            await service.wakes.dispatch_due_async()
+            self.assertEqual(result(wake), ('cancelled', expected, None))
+        self.assertTrue(jobs.store.control(job_id, owner=self.owner, action='resume', running_pause=True)['ok'])
+        self.assertTrue(jobs.store.succeed(job_id, claim_token=claim['claim_token'])['ok'])
+        natural = post('natural')
+        await service.wakes.dispatch_due_async()
+        next_id = result(natural)[2]
+        self.assertTrue(jobs.store.request_cancel(next_id, owner=self.owner)['ok'])
+        stopped = post('after-stop')
+        await service.wakes.dispatch_due_async()
+        self.assertEqual(result(stopped), ('cancelled', 'target_stopped', None))
+        # Crash after durable admission but before outbox writeback: recover the
+        # original (now cancelled) run, not a new one and not a busy rejection.
+        with engine.store.collaboration_store.write() as conn:
+            conn.execute("UPDATE room_wakes SET state='claimed', job_or_item_id=NULL WHERE intent_id=?", (natural,))
+        await service.wakes.recover()
+        self.assertEqual(result(natural), ('cancelled', 'turn_stopped', next_id))
+        self.assertEqual(len(tasks.calls), 2)
+        manager = service.wake_members(self.human, room, request_id='manager', membership_ids=[members[self.agent_a]])
+        await service.wakes.dispatch_due_async()
+        self.assertEqual(result(manager['wakes'][0]['wake_id'])[0], 'admitted')
+
+    async def test_real_role_inbox_and_direct_controls(self):
+        engine, service = self.engine, self.engine.collaboration
+        service.wakes.bind_loop(None)
+        room, members = self._create_room(['parent_model'])
+        key = 'master\0desk-1'
+        async def post(key):
+            wake = service.post_message(self.human, room, request_id=key, body=key)['wakes'][0]['wake_id']
+            await service.wakes.dispatch_due_async()
+            return next(w for w in service.list_wakes(self.human, room)['wakes'] if w['wake_id']==wake)
+        async def check_skip(key, reason):
+            actual = await post(key)
+            self.assertEqual((actual['state'], actual['reason']), ('cancelled', reason))
+            self.assertIsNone(engine.inbox.item_by_source_event_id(WAKE_SOURCE, 'room-wake:'+actual['wake_id']))
+        direct = engine.turn_coordinator
+        async with direct.hold('master','desk-1') as token:
+            await check_skip('running', 'target_busy')
+            self.assertTrue(direct.control_token(token, 'pause')['ok'])
+            await check_skip('paused', 'target_stopped')
+            self.assertTrue(direct.request_stop_token(token))
+        await check_skip('stopped', 'target_stopped')
+        # Explicit turn after stop: real inbox admission is a new authority.
+        payload = {'turn_payload': {'character_pack_id': 'cecilia'}}
+        ordinary = await engine.queue.enqueue(session_key=key, profile_user_id='master', session_id='desk-1',
+                kind='turn', source='desktop_pet', payload=payload, source_event_id='manual', schedule=False)
+        await check_skip('queued', 'target_busy')
+        claimed = engine.inbox.claim_next(key, worker_id='test')
+        self.assertEqual(claimed['item'].item_id, ordinary['item_id'])
+        self.assertTrue(engine.inbox.commit(ordinary['item_id'], claim_token=claimed['claim_token'])['ok'])
+        wake = await post('natural')
+        self.assertIn(wake['state'], ('admitted', 'observed', 'settled'))
+        for _ in range(250):
+            if not engine.queue.has_work(key):
+                break
+            await asyncio.sleep(.02)
+        self.assertEqual(len(engine.role_turns), 1)
+        self.assertIn('向全群发送了消息', engine.role_turns[0]['message'])
+
+    async def test_role_claim_cannot_queue_behind_direct_turn_or_restart_past_stop(self):
+        from unittest.mock import patch
+
+        engine, service = self.engine, self.engine.collaboration
+        service.wakes.bind_loop(None)
+        room, _ = self._create_room(['parent_model'])
+        key = 'master\0desk-1'
+        real_enqueue = engine.queue.enqueue
+        async def admit_only(**fields):
+            return await real_enqueue(**{**fields, 'schedule': False})
+        seen_post = service.post_message(self.human, room, request_id='seen', body='已在运行中的请求收到')
+        candidate, = service.wakes._claim_ready_batch()
+        with engine.store.collaboration_store.write() as conn:
+            conn.execute('UPDATE room_memberships SET last_delivered_seq=? WHERE membership_id=?',
+                         (seen_post['seq'], candidate['membership_id']))
+        await service.wakes._admit_claimed(candidate)
+        self.assertEqual(service.list_wakes(self.human, room)['wakes'][0]['reason'], 'already_delivered')
+        self.assertIsNone(engine.inbox.item_by_source_event_id(WAKE_SOURCE, 'room-wake:'+candidate['intent_id']))
+        for i, expected_reason in enumerate(('target_busy', 'target_stopped')):
+            with patch.object(engine.queue, 'enqueue', new=admit_only):
+                wake = service.post_message(self.human, room, request_id=f'pending-{i}', body='发给全群')['wakes'][0]
+                await service.wakes.dispatch_due_async()
+            item = engine.inbox.claim_next(key, worker_id='test')['item']
+            async with engine.turn_coordinator.hold('master', 'desk-1') as token:
+                if i == 0:
+                    # Direct owner wins after DB admission but before runner.
+                    await asyncio.wait_for(service.wakes._run_role_wake(key, [item]), timeout=2)
+                else:
+                    self.assertTrue(engine.turn_coordinator.request_stop_token(token))
+            if i == 1:
+                # Fresh runtime objects see the same execution fence after restart.
+                service.wakes.bind_runtime(session_inbox_store=SessionInboxStore(engine.store.db_path),
+                                           turn_coordinator=TurnCoordinator())
+                await service.wakes._run_role_wake(key, [item])
+            self.assertTrue(engine.inbox.commit(item.item_id, claim_token=item.claim_token)['ok'])
+            seen = next(w for w in service.list_wakes(self.human, room)['wakes'] if w['wake_id'] == wake['wake_id'])
+            self.assertEqual((seen['state'], seen['reason']), ('cancelled', expected_reason))
+            self.assertEqual(engine.role_turns, [])
 
 
 if __name__ == "__main__":

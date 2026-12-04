@@ -2,6 +2,7 @@
 import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { ToolView } from "../app/models";
 import { statusLabel } from "../app/models";
+import { shownToolStatus as shownStatus, toolStatusLabel } from './tool-outcome';
 import Icon from "../ui/WorkbenchIcon.vue";
 import CopyButton from "../ui/CopyButton.vue";
 import CodeBlock from "../ui/CodeBlock.vue";
@@ -120,7 +121,6 @@ function toggle(tool: ToolView) {
   opened[`tool:${tool.id}`] = !isOpen(tool);
 }
 const ms = (value: number) => value < 1000 ? `${value.toFixed(0)} ms` : `${(value / 1000).toFixed(2)} s`;
-const shownStatus = (tool: ToolView) => tool.processStatus || tool.status;
 const seconds = (value: number) => value < 60 ? `${Math.floor(value)} 秒` : `${Math.floor(value / 60)} 分 ${Math.floor(value % 60)} 秒`;
 function emptyOutput(tool: ToolView) {
   if (tool.error) return '工具输出读取失败。';
@@ -143,7 +143,7 @@ function emptyOutput(tool: ToolView) {
       :data-kind="toolKind(tool.name)"
     >
       <summary @click.prevent="toggle(tool)" :aria-expanded="isOpen(tool)" :title="isOpen(tool) ? '收起调用详情' : '查看调用详情'">
-        <span class="tool-status" :class="shownStatus(tool)" :title="statusLabel[shownStatus(tool)] + (tool.error || tool.processError ? ' · 读取失败' : '')"
+        <span class="tool-status" :class="shownStatus(tool)" :title="toolStatusLabel[shownStatus(tool)] + (tool.error || tool.processError ? ' · 读取失败' : '')"
           ><Icon
             :name="
               shownStatus(tool) === 'failed'
@@ -152,9 +152,9 @@ function emptyOutput(tool: ToolView) {
                   ? 'stop'
                   : shownStatus(tool) === 'completed'
                     ? 'check'
-                    : 'more'
+                    : shownStatus(tool) === 'unchanged' || shownStatus(tool) === 'process_exit' ? 'minus' : 'more'
             "
-            :size="15" /><span class="sr-only">{{ statusLabel[shownStatus(tool)] }}{{ tool.error || tool.processError ? ' · 读取失败' : '' }}</span></span
+            :size="15" /><span class="sr-only">{{ toolStatusLabel[shownStatus(tool)] }}{{ tool.error || tool.processError ? ' · 读取失败' : '' }}</span></span
         ><span class="tool-name" :title="tool.name">{{ toolCategory(tool.name) }}</span
         ><span class="tool-target" :title="tool.target">{{ toolSummary(tool) }}</span
         ><span class="tool-duration" title="工具总耗时：包含准入、等待和执行，未报告时显示横线，详情可查看阶段计时">{{
@@ -163,7 +163,7 @@ function emptyOutput(tool: ToolView) {
       </summary>
       <div class="tool-details">
         <div class="tool-details-heading">
-          <span>{{ statusLabel[shownStatus(tool)] }}</span
+          <span>{{ toolStatusLabel[shownStatus(tool)] }}</span
           ><button
             v-if="tool.resourceId"
             class="text-button"
@@ -173,6 +173,7 @@ function emptyOutput(tool: ToolView) {
             }}<Icon name="external" :size="13" />
           </button>
         </div>
+        <p v-if="tool.failureReason" class="tool-failure-reason">调用失败原因：{{ tool.failureReason }}</p>
         <div v-if="tool.duration" class="tool-timing">
           <span>工具总耗时 {{ tool.duration }}</span>
           <span v-if="tool.timing?.admission_ms != null">准入 {{ ms(tool.timing.admission_ms) }}</span>
@@ -184,6 +185,8 @@ function emptyOutput(tool: ToolView) {
         <p v-else class="tool-input-placeholder" :role="inputState(tool) === 'error' ? 'alert' : 'status'">{{
           inputState(tool) === 'loading' ? '正在读取调用参数…' : inputState(tool) === 'error' ? '调用参数读取失败，请重试。' : inputState(tool) === 'empty' ? '本次参数记录为空。' : '没有可读取的调用参数记录。'
         }}</p>
+        <component :is="tool.status === 'unchanged' ? 'details' : 'div'" class="tool-result-body">
+        <summary v-if="tool.status === 'unchanged'">查看原始回执</summary>
         <div class="tool-section-label">输出 <CopyButton v-if="tool.output" :text="tool.output" :label="tool.outputTotal && tool.outputTotal > tool.output.length ? '复制已加载工具输出' : '复制工具输出'" /></div>
         <pre
           v-if="tool.output"
@@ -194,8 +197,6 @@ function emptyOutput(tool: ToolView) {
           {{ emptyOutput(tool) }}
           <span v-if="pending(tool) && tool.startedAt">本次调用已等待 {{ seconds(Math.max(0, now - tool.startedAt)) }}</span>
         </p>
-        <p v-if="tool.error" role="alert">{{ tool.error }}</p>
-        <button v-if="tool.error" class="text-button" @click="emit('tool', tool)">重试读取调用详情</button>
         <button
           v-if="
             tool.outputTotal &&
@@ -207,6 +208,9 @@ function emptyOutput(tool: ToolView) {
         >
           继续读取输出
         </button>
+        </component>
+        <p v-if="tool.error" role="alert">{{ tool.error }}</p>
+        <button v-if="tool.error" class="text-button" @click="emit('tool', tool)">重试读取调用详情</button>
         <button
           v-if="tool.process"
           class="text-button"
@@ -254,7 +258,8 @@ function emptyOutput(tool: ToolView) {
 .tool-entry[data-kind="command"] .tool-name { color: var(--tool-command, #8b5938); }
 .tool-entry[data-kind="generate"] .tool-name { color: var(--tool-generate, #326e6b); }
 .tool-status.running, .tool-status.queued { color: var(--tool-read, #4e668e); }
-.tool-status.stopped { color: var(--muted); }
+.tool-status.stopped, .tool-status.unchanged, .tool-status.process_exit { color: var(--muted); }
+.tool-result-body > summary { cursor: pointer; color: var(--muted); }
 .tool-earlier-alert { font-size: 12px; color: var(--err, #b45335); }
 @media (max-width: 680px) {
   .tool-entry > summary { grid-template-columns: 14px 32px minmax(0, 1fr) 58px; gap: 4px; padding: 8px 4px; font-size: 11px; }

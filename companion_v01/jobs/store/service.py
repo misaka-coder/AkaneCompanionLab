@@ -20,9 +20,10 @@ from companion_v01.jobs.store.agent_views import AgentViewRecordsMixin
 from companion_v01.jobs.store.references import ToolReferenceRecordsMixin
 from companion_v01.jobs.store.activities import RoleActivityRecordsMixin
 from companion_v01.jobs.store.agent_models import AgentModelPreferencesMixin
+from companion_v01.jobs.store.custom_prompts import CustomPromptSetsMixin
 
 
-class HostJobStore(AgentModelPreferencesMixin, RoleActivityRecordsMixin, ToolReferenceRecordsMixin, AgentViewRecordsMixin, SubagentRecordsMixin, AgentRecoveryMixin, JobAdmissionMixin, JobLifecycleMixin, JobRecoveryMixin, JobCompletionMixin):
+class HostJobStore(CustomPromptSetsMixin, AgentModelPreferencesMixin, RoleActivityRecordsMixin, ToolReferenceRecordsMixin, AgentViewRecordsMixin, SubagentRecordsMixin, AgentRecoveryMixin, JobAdmissionMixin, JobLifecycleMixin, JobRecoveryMixin, JobCompletionMixin):
     """SQLite-backed job state stored in the bot instance database."""
 
     def __init__(self, database_path: str | Path, *, clock: Callable[[], float] | None = None) -> None:
@@ -33,6 +34,7 @@ class HostJobStore(AgentModelPreferencesMixin, RoleActivityRecordsMixin, ToolRef
         self._ensure_schema()
         self._ensure_activity_schema()
         self._ensure_agent_model_schema()
+        self._ensure_custom_prompt_schema()
 
     @contextmanager
     def read_connection_scope(self) -> Iterator[None]:

@@ -340,15 +340,6 @@
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 
-.corner-vinyl__spindle {
-  position: absolute;
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 35%, #f5f2eb, #9b958b);
-  box-shadow: 0 0 0 2px rgba(14, 16, 20, 0.85);
-}
-
 @keyframes corner-vinyl-spin {
   from {
     transform: rotate(0deg);

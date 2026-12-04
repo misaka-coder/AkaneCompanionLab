@@ -18,7 +18,7 @@
 
 ## 身份与鉴权
 
-[DesktopConversationAuth](auth.py) 使用每次实例生成的签名密钥签发 600 秒受限 token，核对签名、有效期、Bot 前缀、明确路径和方法。管理员授权仍走 [AdminWriteAuth](../../host/security/README.md)；token 只允许会话/工作台声明端点，不获得设置管理或任意路径访问。默认 Bot 的无前缀 URL 按现有兼容入口处理；其他 Bot 前缀不匹配直接拒绝，重启后旧 token 失效。
+[DesktopConversationAuth](auth.py) 使用每次实例生成的签名密钥签发 600 秒受限 token，核对签名、有效期、Bot 前缀、明确路径和方法。书桌自定义提示仅开放精确的 `GET/POST /workbench/custom-prompts`，不开放任意 prompt 或系统设置端点。管理员授权仍走 [AdminWriteAuth](../../host/security/README.md)；token 只允许会话/工作台声明端点，不获得设置管理或任意路径访问。默认 Bot 的无前缀 URL 按现有兼容入口处理；其他 Bot 前缀不匹配直接拒绝，重启后旧 token 失效。
 
 签发先检查管理授权：配置 admin token 时以凭据精确匹配授权；无 admin token 的本机兼容分支才同时检查 loopback 与 Origin。该分支中 Tauri 原生无 Origin 请求、开发 Vite 1420 与打包 Tauri 来源按 host policy 准入，外站及 `null` 拒绝。合法桌面短 token 按其签名/范围访问；语音通过 `sec-websocket-protocol` 传凭据，避免放入 URL。各端点是否强制拒绝未授权仍按[路由准入](../../routes/docs/access_boundaries.md#渠道入口)执行，尤其 think/实时语音存在主人私人策略启用条件；不能由鉴权对象的存在推定全路由保护。入口见 [desktop_auth](../../routes/desktop_auth.py)、[语音路由](../../routes/voice.py)。Satellite 独立使用配置的设备凭据，见[连接与租约](docs/transport_and_delivery.md#连接与租约)。
 

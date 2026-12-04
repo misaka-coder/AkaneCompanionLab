@@ -242,6 +242,7 @@ class MemcoreProjectionsMixin:
         session_id: str,
         character_pack_id: str = "",
         tool_instruction_client_mode: str = "",
+        custom_prompts=None,
     ) -> dict[str, Any]:
         """Expose the same stable Context Contract used by external hosts."""
 
@@ -298,6 +299,11 @@ class MemcoreProjectionsMixin:
                     "diagnostics": [],
                 }
             hidden_turn_id = str(active_turn_id or "").strip() if not current_source_id else ""
+            preference_generation, preference_tail, preference_scope = None, "", ""
+            if custom_prompts is not None and tool_instruction_client_mode == "desktop_pet":
+                preference_generation, preference_tail = self._reconcile_custom_prompts(
+                    system, custom_prompts, source_id=current_source_id, active_turn_id=hidden_turn_id)
+                preference_scope = custom_prompts.scope_key
             hidden_sources = set()
             if hidden_turn_id:
                 # The focused public projection validates the open owner and
@@ -324,8 +330,13 @@ class MemcoreProjectionsMixin:
                 generation = int(get_gens(namespace=system.namespace)[0])
             else:
                 generation = int(result.get("compaction_generation") or 0)
+            if preference_generation is not None and preference_generation != generation:
+                raise ValueError("custom_prompt_generation_changed")  # projection reader retries a fresh snapshot
             result = filter_tool_instruction_surface(result, generation=generation,
-                client_mode=tool_instruction_client_mode, bookmark_scope=bookmark_scope_key(system.namespace))
+                client_mode=tool_instruction_client_mode, bookmark_scope=bookmark_scope_key(system.namespace),
+                custom_prompt_scope=preference_scope)
+            if preference_tail:
+                result["custom_prompt_tail"] = preference_tail
             result = isolate_context_surface(result)
             if result.get("history_validation"):
                 logger.warning("memcore context history isolated: issues=%s",
@@ -477,7 +488,7 @@ def split_hidden_turn_surface(surface, *, turn_id, source_ids):
     return result
 
 
-def filter_tool_instruction_surface(surface, *, generation, client_mode, bookmark_scope=""):
+def filter_tool_instruction_surface(surface, *, generation, client_mode, bookmark_scope="", custom_prompt_scope=""):
     """Keep aligned source/metadata groups while expiring only temporary instructions."""
     history = list(surface.get("history_messages") or [])
     current = surface.get("current_message")
@@ -485,7 +496,8 @@ def filter_tool_instruction_surface(surface, *, generation, client_mode, bookmar
     messages = [*history, *([current] if current is not None else []), *active]
     groups = list(surface.get("message_source_ids") or [])
     keep = [index for index, group in enumerate(groups)
-            if instructions_visible(group, generation=generation, client_mode=client_mode, bookmark_scope=bookmark_scope)]
+            if instructions_visible(group, generation=generation, client_mode=client_mode, bookmark_scope=bookmark_scope,
+                                    custom_prompt_scope=custom_prompt_scope)]
     if len(keep) == len(groups):
         return surface
     if len(groups) != len(messages):
@@ -497,10 +509,8 @@ def filter_tool_instruction_surface(surface, *, generation, client_mode, bookmar
         "current_message": current if current is not None and len(history) in keep else None,
         "active_turn_messages": [messages[i] for i in keep if i >= boundary],
         "messages": [messages[i] for i in keep]}
-    result["request_background_source_groups"] = tuple(
-        tuple(group) for group in groups if group and not instructions_visible(
-            group, generation=generation, client_mode=client_mode, bookmark_scope=bookmark_scope)
-    )
+    kept = set(keep)
+    result["request_background_source_groups"] = tuple(tuple(group) for i, group in enumerate(groups) if group and i not in kept)
     for field in ("message_source_ids", "message_projection_metadata"):
         values = list(surface.get(field) or [])
         result[field] = [values[i] for i in keep]

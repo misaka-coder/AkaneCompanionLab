@@ -11,6 +11,7 @@
 | 桌面/音乐/养成/资源/插件贡献及事实单源 | [指导与材料](docs/guidance_materials.md#业务材料与事实单源) |
 | 同工具轮材料复用、工具目录发布、项目展示坐标 | [请求生命周期](docs/request_lifecycle.md#材料与工具发布) |
 | 目标代际锚定与一级压缩边界 | [请求生命周期](docs/request_lifecycle.md#目标代际锚定与一级压缩边界) |
+| 书桌的用户级自定义偏好、变更和逐条重锚 | [工作会话与角色的请求边界](docs/request_lifecycle.md#workbench-preferences) |
 | 来源核对、隐藏恢复轮、工具说明、签名/媒体合流 | [记忆与预算](docs/memory_budget.md#权威来源与续传) |
 | token 硬预算、请求协调与临时裁剪 | [记忆与预算](docs/memory_budget.md#请求输入预算) |
 | 助手历史显示和原文恢复 | [记忆与预算](docs/memory_budget.md#历史呈现) |

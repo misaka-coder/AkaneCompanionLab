@@ -256,7 +256,7 @@ describe("消息页的扫码登录块", () => {
     expect(html).toContain("还没检查本机 NapCat。");
     expect(html).toContain("拉起脚本和打开登录页都不等于登录成功");
     expect(html).toContain("像双击一样拉起这份 NapCat 的 launcher");
-    expect(html).not.toContain("登录成功。");
+    expect(html).not.toContain("这台 QQ 真的连上了");
   });
 
   it("keeps the login button closed before an installation is confirmed", async () => {

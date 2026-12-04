@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   MAX_SAVED_WALLPAPERS,
   palettes,
+  diffPalettes,
   appearanceDefaults,
   backgroundFocusOptions,
   backgroundLayerPresets,
@@ -127,6 +128,14 @@ onBeforeUnmount(() => {
       <fieldset><legend>配色</legend><div class="appearance-choices">
         <button v-for="palette in palettes" :key="palette.id" type="button" class="appearance-choice" :data-swatch="palette.id" :aria-pressed="appearance.state.palette === palette.id" @click="appearance.state.palette = palette.id"><span class="appearance-swatch" aria-hidden="true"></span>{{ palette.name }}</button>
       </div></fieldset>
+      <label class="appearance-theme">差异配色
+        <select v-model="appearance.state.diffPalette">
+          <option v-for="choice in diffPalettes" :key="choice.id" :value="choice.id">{{ choice.name }}</option>
+        </select>
+      </label>
+      <div class="diff-preview" role="group" aria-label="差异配色预览">
+        <span class="diff-preview-add">+ 新增行</span><span class="diff-preview-del">− 删除行</span>
+      </div>
       <fieldset><legend>贯穿背景</legend><div class="appearance-choices">
         <button v-for="bg in backgrounds" :key="bg.id" type="button" class="appearance-choice" :aria-pressed="appearance.state.background === bg.id" @click="appearance.selectBackground(bg.id)">{{ bg.name }}<small>{{ bg.hint }}</small></button>
         <button type="button" class="appearance-choice" :aria-pressed="appearance.state.background === 'local'" @click="selectLocalCard">本机图片<small>{{ localButtonHint }}</small></button>

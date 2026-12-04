@@ -4,7 +4,7 @@
 
 ## 真实身份与管理资格
 
-[agent_room](../handlers/rooms.py) 将当前桌面空间的 `roomN` 复原为内部房间 ID，权限仍按当前主体与成员区间验证；列表和模型回执使用短号。`post` 只有在本次角色/工作唤醒的宿主执行绑定有效时才能省略 `room_id`，其他情况先 `list` 后显式选群。普通 post 的 `committed` 与序号只证明写入，不代表送达或唤醒结束。
+[agent_room](../handlers/rooms.py) 将当前桌面空间的 `roomN` 复原为内部房间 ID，权限仍按当前主体与成员区间验证；列表和模型回执使用短号。`post` 只有在本次角色/工作唤醒的宿主执行绑定有效时才能省略 `room_id`，其他情况先 `list` 后显式选群。模型 `post` 默认只同步；单条传 `wake_policy="all"` 可在发帖时唤醒全组，不必查询并枚举成员，也不要求房主权限。有 `mentions` 时只唤醒点名对象。`committed` 与序号只证明写入，不代表送达、已读或唤醒结束。
 
 `ToolExecutionContext.agent_session` 是宿主提供的工作身份，模型不能提供 sender、actor 或宿主 run ID。目标/问题/主动规则使用 `memory_coordinates`，工作 Agent 对应自己的 namespace；通信和工作会话集合沿父 owner/profile/session、角色与渠道寻址。原 profile/session/character 字段仍承载授权、材料与人类交付作用域，不能为了统一寻址而将这些坐标互换。
 
@@ -61,6 +61,8 @@
 固定 QQ 回复消费入口 `PluginCapabilityToolHandler.execute_reply_tts` 只接受 tts/synthesize/v1、QQ program 消费者与完整非 global 会话；它不发布给模型 schema 或插件 IPC，也不接受免审布尔参数。此专用回复路径复用 liveness、owner-only、原 schema 和 execute_admitted，并保留 Broker 的租约、预算和取消；普通 execute / 服务调用仍走原审批。不要把这一固定消费入口泛化成插件免审权。
 
 ## 项目位置与准入冻结
+
+新建工作 Agent 的可选 `inherit_context` 与项目绑定分开：它要求[宿主签名与派发前原生记忆切点](../../agent/docs/subagents.md#新建会话时复制派发前记忆)，不能续接到已有会话，不替代新任务本身的工具授权。
 
 [project_location.py](../handlers/project_location.py) 的 `project_scope` 使用真实 actor 做原 catalog 授权，仅以稳定 Agent ID 分离当前选择；`default_project_location` 只解释位置，不执行文件访问或增加权限：
 

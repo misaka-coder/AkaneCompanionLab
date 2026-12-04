@@ -51,6 +51,31 @@ class ToolObservationTests(unittest.TestCase):
         self.assertGreaterEqual(result["duration_ms"], 0)
         self.assertNotIn("internal_private_field", repr(events))
 
+    def test_workspace_rejection_and_bad_args_have_distinct_observation_facts(self):
+        from companion_v01.tools.handlers.project_workspace import WorkspacePatchToolHandler
+        from companion_v01.tools.protocol.invocation import ToolInvocation, ValidationResult
+        from companion_v01.tools.results.envelopes import validation_failure_result
+
+        handler = WorkspacePatchToolHandler(service=None)
+        events = []
+        with observation_scope(lambda *event: events.append(event)):
+            self.execute(lambda **_: handler._result({"status": "rejected", "reason": "hunk_not_applicable"}),
+                         {"type": "apply_patch", "patch": "fixture"})
+            meta, content = events[-1][1:]
+            self.assertEqual((meta["status"], meta["reason"], meta["output_source"]),
+                             ("failed", "hunk_not_applicable", "capability_result"))
+            self.assertEqual(json.loads(content)["reason"], "hunk_not_applicable")
+            for args, problem in (({}, "required_field"), ({"patch": 3}, "invalid_type")):
+                call = {"type": "apply_patch", **args}
+                validation = ValidationResult.fail("bad_args", handler.argument_error(call))
+                rejected, _ = validation_failure_result(invocation=ToolInvocation(name="apply_patch", arguments=args),
+                                                        validation=validation)
+                self.execute(lambda **_: rejected, call)
+                meta, content = events[-1][1:]
+                self.assertEqual((meta["status"], meta["reason"], meta["output_source"]),
+                                 ("rejected", "bad_args", "model_feedback"))
+                self.assertIn(problem, content)
+
     def test_sink_failure_never_repeats_or_changes_executed_action(self):
         calls = []
         expected = ToolExecutionResult(tool_type="run_command", followup_context="ok")

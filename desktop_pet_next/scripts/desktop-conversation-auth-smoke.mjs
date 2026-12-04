@@ -103,6 +103,7 @@ for (const [path,method] of [
   ['goal','GET'],['questions','GET'],['branches','GET'],['skills','GET'],
   ['memory/conversations','GET'],['memory/cards','GET'],['memory/card','GET'],['memory/sources','GET'],
   ['goal','POST'],['questions/answer','POST'],['branches','POST'],
+  ['custom-prompts','GET'], ['custom-prompts','POST'],
 ]) {
   await transport(endpoint.replace('/think', `/workbench/${path}`), {method});
   assert.ok(sent.at(-1).init.headers.get('x-akane-desktop-chat-token'), `${method} ${path} must retain desktop auth`);
@@ -122,6 +123,7 @@ for (const prefix of ['', '/api/bots/one', '/api/bots/two']) {
 for (const [path, method] of [
   ['model/options', 'GET'], ['model', 'DELETE'], ['models', 'POST'], ['model/admin', 'POST'],
   ['skills', 'POST'], ['skills/admin', 'GET'],
+  ['custom-prompts', 'DELETE'], ['custom-prompts/admin', 'POST'],
   ['memory/cards', 'POST'], ['memory/delete', 'POST'], ['memory/raw', 'GET'],
 ]) {
   assert.equal(isDesktopConversationRequest(`http://127.0.0.1:9999/api/bots/one/workbench/${path}`, {method}), false);

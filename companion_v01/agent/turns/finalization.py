@@ -222,6 +222,7 @@ def _settle_completed_memory(
         if turn.memory.turn_id:
             if engine._finalize_memcore_input_turn_for_delivery(
                 final_output=state.final_output,
+                capture_workbench_source=turn.request.client_context.effective_mode == ClientMode.DESKTOP_PET,
                 turn_id=turn.memory.turn_id,
                 assistant_record=assistant_record,
                 memory_metadata=memory_metadata,

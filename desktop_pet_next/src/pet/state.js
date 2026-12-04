@@ -94,7 +94,7 @@ export function createStateController({
       voiceInputEnabled: Boolean(incoming.voiceInputEnabled ?? DEFAULT_STATE.voiceInputEnabled),
       voiceVolume: clamp(Number(incoming.voiceVolume ?? DEFAULT_STATE.voiceVolume), 0, 1),
       musicVolume: clamp(Number(incoming.musicVolume ?? DEFAULT_STATE.musicVolume), 0, 1),
-      screenVisionEnabled: Boolean(incoming.screenVisionEnabled ?? DEFAULT_STATE.screenVisionEnabled),
+      screenVisionEnabled: incoming.screenVisionEnabled === true,
       ...normalizeScreenObservationSettings(incoming),
       proactiveWakeEnabled: Boolean(incoming.proactiveWakeEnabled ?? DEFAULT_STATE.proactiveWakeEnabled),
       proactiveWakeIntervalSec: normalizeProactiveWakeIntervalSec(

@@ -49,6 +49,27 @@ class MemcoreBranchStorageMixin:
         return store
 
     def fork_memory_before_input(self, *, source_coordinates, agent_id, source_id):
+        return self._fork_memory(source_coordinates=source_coordinates, agent_id=agent_id, source_id=source_id, inclusive=False)
+
+    def fork_memory_after_message(self, *, source_coordinates, agent_id, source_id):
+        return self._fork_memory(source_coordinates=source_coordinates, agent_id=agent_id, source_id=source_id, inclusive=True)
+
+    def verify_message_fork(self, *, agent_id, source_id):
+        """Crash retry after registration may verify, never initialize an existing agent."""
+        key = (agent_id,agent_id,'')
+        manifest,database = self._branch_paths(key)
+        with self._lock:
+            if not manifest.is_file() or not database.is_file():
+                raise ValueError('branch_checkpoint_unavailable')
+            saved = json.loads(manifest.read_text(encoding='utf-8'))
+            if saved.get('namespace')!=list(key) or saved.get('source_id')!=source_id or not saved.get('through_seq'):
+                raise ValueError('branch_checkpoint_unavailable')
+            system=self._get_system(profile_user_id=agent_id,session_id=agent_id,character_pack_id='',warm_index=False)
+            entry=system.store.get_entry(namespace=system.namespace,source_id=source_id)
+            if entry is None or entry.seq_no!=saved['through_seq']:
+                raise ValueError('branch_checkpoint_unavailable')
+
+    def _fork_memory(self, *, source_coordinates, agent_id, source_id, inclusive):
         source = self._get_system(**source_coordinates, warm_index=False)
         key = (agent_id, agent_id, "")
         manifest, database = self._branch_paths(key)
@@ -62,16 +83,17 @@ class MemcoreBranchStorageMixin:
             if fresh:
                 destination = self._memcore_module.SQLiteMemoryStore(str(database))
             try:
-                result = source.fork_before_input(destination=destination,
+                method = source.fork_after_message if inclusive else source.fork_before_input
+                result = method(destination=destination,
                     target_namespace=self._memcore_module.Namespace(user_id=agent_id, conversation_id=agent_id),
                     source_id=source_id)
-                if self.reference_store is not None and not manifest.exists():
+                if not inclusive and self.reference_store is not None and not manifest.exists():
                     from companion_v01.tools.protocol.references import memory_reference_scope
                     self.reference_store.copy_memory_references(
                         source_scope=memory_reference_scope(**source_coordinates),
                         target_scope=memory_reference_scope(profile_user_id=agent_id,session_id=agent_id,character_pack_id=''))
-                metadata = {"version":1,"namespace":list(key),"source_id":source_id,
-                    "before_seq":result["before_seq"]}
+                boundary = 'through_seq' if inclusive else 'before_seq'
+                metadata = {"version":1,"namespace":list(key),"source_id":source_id,boundary:result[boundary]}
                 temporary = manifest.with_name(manifest.name + "." + uuid.uuid4().hex + ".tmp")
                 try:
                     temporary.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")

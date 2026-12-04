@@ -2,6 +2,8 @@
 from contextlib import nullcontext
 from pathlib import Path
 
+from .branch_projects import agent_selections
+
 
 class WorkbenchProjects:
     def __init__(self, workbench):
@@ -30,9 +32,9 @@ class WorkbenchProjects:
             binding = self.workbench.store.rebind_subagent_project_state(
                 agent_id, owner=scope.owner, character_pack_id=scope.character, channel="desktop_pet")
             child_scope = project_scope.for_agent(agent_id)
+            selections = agent_selections(service, scope, project_scope, {agent_id: binding.get('working_directory')})
             record = service.current(scope=child_scope)
-            selections = service.store.get_project_workspace_selections(selection_keys=[child_scope.selection_key])
-            selection_known = child_scope.selection_key in selections
+            selection_known = agent_id in selections or record is not None
             project_id = record["workspace_id"] if record else ""
             if not selection_known:
                 error = "project_selection_unknown"

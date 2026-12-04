@@ -36,7 +36,7 @@ describe('image viewer presentation boundaries',()=>{
     const next=markRaw({naturalWidth:200,naturalHeight:100,getAttribute:()=>props.resource.url}); vm.image=next;
     vm.loaded({target:image}); vm.failed({target:image}); expect(vm.ready).toBe(false); expect(vm.decodeError).toBe('');
     vm.loaded({target:next}); expect(vm.ready).toBe(true); expect(vm.scale).toBe(1);
-    props.resource.error='preview_hash_mismatch'; expect(vm.ready).toBe(false); expect(vm.error).toBe('preview_hash_mismatch');
+    props.resource.error='preview_hash_mismatch'; expect(vm.ready).toBe(false); expect(vm.error).toContain('文件校验不一致');
   });
   it('zooms around the cursor and normalizes wheel pixels, lines and pages',()=>{
     const {vm,image}=fixture(); vm.loaded({target:image}); vm.zoom(2);

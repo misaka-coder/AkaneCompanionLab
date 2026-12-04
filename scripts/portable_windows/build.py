@@ -227,6 +227,7 @@ def main() -> None:
     shutil.copyfile(source / 'docs/package_release/akane-project-grant.txt', package / 'licenses/akane-project-grant.txt')
     template = Path(__file__).parent
     shutil.copyfile(template / 'portable.py', package / 'portable.py')
+    shutil.copyfile(template / 'portable_qq.py', package / 'portable_qq.py')
     shutil.copyfile(template / '使用说明.md', package / '使用说明.md')
     bootstrap = (template / 'bootstrap.ps1').read_text('utf-8-sig').replace('@PYTHON_URL@', PYTHON_URL).replace('@PYTHON_SHA256@', PYTHON_SHA256)
     (package / 'bootstrap.ps1').write_text(bootstrap, encoding='utf-8-sig')

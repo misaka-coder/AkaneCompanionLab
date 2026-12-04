@@ -107,6 +107,24 @@ class SessionInboxStore(InboxAdmissionMixin, InboxSettlementMixin, InboxRecovery
             ).fetchone()
         return int(row["count"] or 0) if row is not None else 0
 
+    def record_turn_stop(self, session_key: str) -> None:
+        with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            self._fence_auto_wakes(connection, session_key)
+
+    @staticmethod
+    def _fence_auto_wakes(connection, session_key: str) -> None:
+        # Include already admitted inputs. The fence survives restart; newer
+        # ordinary/explicit work can run, but a stale post cannot cross it.
+        connection.execute('INSERT OR REPLACE INTO session_auto_wake_stops(session_key, through_sequence) '
+            'VALUES (?, (SELECT COALESCE(MAX(sequence), 0) FROM session_inbox_items WHERE session_key=?))',
+            (session_key, session_key))
+
+    def auto_wake_stopped(self, item: SessionInboxItem) -> bool:
+        with self._connect() as connection:
+            return connection.execute('SELECT 1 FROM session_auto_wake_stops '
+                'WHERE session_key=? AND through_sequence>=?', (item.session_key, item.sequence)).fetchone() is not None
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.database_path, timeout=30.0)
@@ -157,6 +175,11 @@ class SessionInboxStore(InboxAdmissionMixin, InboxSettlementMixin, InboxRecovery
 
                 CREATE INDEX IF NOT EXISTS idx_session_inbox_ready
                 ON session_inbox_items(session_key, status, available_at, sequence);
+
+                CREATE INDEX IF NOT EXISTS idx_session_inbox_latest ON session_inbox_items(session_key,sequence);
+                CREATE TABLE IF NOT EXISTS session_auto_wake_stops (
+                    session_key TEXT PRIMARY KEY, through_sequence INTEGER NOT NULL
+                ) WITHOUT ROWID;
 
                 -- Global lease recovery and pending-work queries must not scan
                 -- completed payloads while holding the database write lock.

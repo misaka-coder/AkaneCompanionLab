@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { newRoomDraft, prepareRoomPost } from "./message-draft";
 import {
   activeRoomWakes,
   applyMentionInsertion,
@@ -63,11 +64,16 @@ const createBusy = ref(false);
 const createError = ref("");
 const drawerOpen = ref(true);
 const roomActionBusy = ref(false);
-const posting = ref(false);
-
-const draft = ref("");
-const selectedMentions = ref<string[]>([]);
-const replyToSeq = ref<number | null>(null);
+const drafts = shallowRef(new Map<string, ReturnType<typeof newRoomDraft>>());
+const composer = computed(() => {
+  const roomId = selectedRoomId.value;
+  let entry = drafts.value.get(roomId);
+  if (!entry) {
+    entry = reactive(newRoomDraft());
+    drafts.value.set(roomId, entry);
+  }
+  return entry;
+});
 const mentionTrigger = ref<MentionTriggerMatch | null>(null);
 const mentionIndex = ref(0);
 const composerRef = ref<HTMLTextAreaElement | null>(null);
@@ -114,7 +120,7 @@ const eventBySeq = computed(() => {
 });
 
 const replyTargetEvent = computed(() =>
-  replyToSeq.value != null ? eventBySeq.value.get(replyToSeq.value) ?? null : null,
+  composer.value.replyTo != null ? eventBySeq.value.get(composer.value.replyTo) ?? null : null,
 );
 
 const mentionCandidates = computed(() =>
@@ -147,7 +153,7 @@ function nearLatestMessage() {
 }
 
 function replyToMessage(seq: number) {
-  replyToSeq.value = seq;
+  composer.value.replyTo = seq;
   void nextTick(() => composerRef.value?.focus({ preventScroll: true }));
 }
 
@@ -238,11 +244,10 @@ async function loadSelectedRoom(roomId: string, options: { reset?: boolean; sile
   const seq = ++roomSeq;
 
   if (options.reset) {
+    activeRoom.value = null;
     events.value = [];
     highWaterSeq.value = 0;
     wakes.value = [];
-    selectedMentions.value = [];
-    replyToSeq.value = null;
     mentionTrigger.value = null;
     wakePopoverOpen.value = false;
     actionNotice.value = "";
@@ -439,18 +444,18 @@ function handleDissolveRoom() {
 // Mention handling
 function syncMentionTrigger() {
   const el = composerRef.value;
-  const cursor = el ? el.selectionStart ?? draft.value.length : draft.value.length;
-  mentionTrigger.value = matchMentionTrigger(draft.value, cursor);
+  const cursor = el?.selectionStart ?? composer.value.text.length;
+  mentionTrigger.value = matchMentionTrigger(composer.value.text, cursor);
   mentionIndex.value = 0;
 }
 
 function pickMention(member: RoomMember) {
-  if (!selectedMentions.value.includes(member.membership_id)) {
-    selectedMentions.value = [...selectedMentions.value, member.membership_id];
+  if (!composer.value.mentions.includes(member.membership_id)) {
+    composer.value.mentions.push(member.membership_id);
   }
   if (mentionTrigger.value) {
-    const result = applyMentionInsertion(draft.value, mentionTrigger.value, member.display_name);
-    draft.value = result.text;
+    const result = applyMentionInsertion(composer.value.text, mentionTrigger.value, member.display_name);
+    composer.value.text = result.text;
     mentionTrigger.value = null;
     void nextTick(() => {
       const el = composerRef.value;
@@ -463,10 +468,10 @@ function pickMention(member: RoomMember) {
 }
 
 function toggleQuickMention(membershipId: string) {
-  if (selectedMentions.value.includes(membershipId)) {
-    selectedMentions.value = selectedMentions.value.filter((id) => id !== membershipId);
+  if (composer.value.mentions.includes(membershipId)) {
+    composer.value.mentions = composer.value.mentions.filter((id) => id !== membershipId);
   } else {
-    selectedMentions.value = [...selectedMentions.value, membershipId];
+    composer.value.mentions.push(membershipId);
   }
 }
 
@@ -502,37 +507,30 @@ function handleComposerKeydown(event: KeyboardEvent) {
 }
 
 async function submitMessage() {
-  if (!props.api || !activeRoom.value || !canPost.value || posting.value) return;
-  const text = draft.value.trim();
-  if (!text) return;
-  posting.value = true;
+  const draft = composer.value;
+  if (!props.api || !activeRoom.value || activeRoom.value.room_id !== selectedRoomId.value || !canPost.value || draft.posting || !draft.text.trim()) return;
+  draft.posting = true;
+  draft.error = "";
   error.value = "";
   actionNotice.value = "";
   const roomId = activeRoom.value.room_id;
-  const mentions = selectedMentions.value.filter((id) => memberById.value.has(id));
-  const replySeq = replyToSeq.value;
+  const stillHere = () => !disposed && composer.value === draft && mode.value === "room";
   try {
-    const res = await props.api.postMessage(roomId, {
-      request_id: makeRequestId("msg"),
-      body: text,
-      ...(mentions.length ? { mentions } : {}),
-      ...(replySeq != null ? { reply_to_seq: replySeq } : {}),
-    });
-    draft.value = "";
-    selectedMentions.value = [];
-    replyToSeq.value = null;
+    const res = await props.api.postMessage(roomId, prepareRoomPost(draft));
+    if (res?.status !== "committed" || res.room_id !== roomId) throw Error("未收到本条群消息的提交回执。");
+    Object.assign(draft, newRoomDraft(), { posting: true });
+    if (!stillHere()) return;
     mentionTrigger.value = null;
     const deferredCount = (res.wakes ?? []).filter((w) => w.status === "deferred").length;
     if (deferredCount > 0) {
-      actionNotice.value = `消息已发送（当前后端尚未启用自动 @ 唤醒，${deferredCount} 条 @ 已记录）。`;
+      actionNotice.value = `消息已发送，${deferredCount} 项唤醒已暂缓。`;
     }
     await loadSelectedRoom(roomId, { reset: false, silent: true });
-    if (selectedRoomId.value === roomId) scrollToBottom();
-    schedulePoll();
+    if (stillHere()) { scrollToBottom(); schedulePoll(); }
   } catch (err) {
-    error.value = describeCollaborationError(err, "发送群消息失败。");
+    draft.error = `${describeCollaborationError(err, "发送未确认。")} 草稿已保留，可重试。`;
   } finally {
-    posting.value = false;
+    draft.posting = false;
   }
 }
 
@@ -636,6 +634,7 @@ watch(includeArchived, () => {
 watch(
   () => [props.scopeKey, props.connected, props.api] as const,
   () => {
+    drafts.value = new Map();
     unsupported.value = false;
     wakesSupported.value = true;
     selectedRoomId.value = "";
@@ -828,7 +827,7 @@ onBeforeUnmount(() => {
           <span class="ann-text">{{ activeRoom.announcement }}</span>
         </div>
 
-        <p v-if="error" class="stage-banner error" role="alert">{{ error }}</p>
+        <p v-if="composer.error || error" class="stage-banner error" role="alert">{{ composer.error || error }}</p>
         <p v-else-if="actionNotice" class="stage-banner">{{ actionNotice }}</p>
 
         <div ref="streamRef" class="message-stream">
@@ -852,6 +851,7 @@ onBeforeUnmount(() => {
                   v-if="canPost"
                   type="button"
                   class="msg-reply-btn"
+                  :disabled="composer.posting"
                   @click="replyToMessage(item.seq)"
                 >
                   回复
@@ -993,23 +993,23 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- 回复条与已选 @ 胶囊 -->
-          <div v-if="replyTargetEvent || selectedMentions.length" class="composer-chips">
+          <div v-if="replyTargetEvent || composer.mentions.length" class="composer-chips">
             <span v-if="replyTargetEvent" class="chip">
               回复 #{{ replyTargetEvent.seq }} {{ replyTargetEvent.sender_label }}
-              <button type="button" aria-label="取消回复" @click="replyToSeq = null">×</button>
+              <button type="button" aria-label="取消回复" :disabled="composer.posting" @click="composer.replyTo = null">×</button>
             </span>
-            <span v-for="mid in selectedMentions" :key="mid" class="chip accent">
+            <span v-for="mid in composer.mentions" :key="mid" class="chip accent">
               @{{ mentionLabel(mid) }}
-              <button type="button" aria-label="移除 @" @click="toggleQuickMention(mid)">×</button>
+              <button type="button" :aria-label="`取消点名 ${mentionLabel(mid)}`" :disabled="composer.posting" @click="toggleQuickMention(mid)">×</button>
             </span>
           </div>
 
           <textarea
             ref="composerRef"
-            v-model="draft"
+            v-model="composer.text"
             rows="2"
             placeholder="发群消息，输入 @ 点名成员…"
-            :disabled="posting"
+            :disabled="composer.posting"
             @input="syncMentionTrigger"
             @click="syncMentionTrigger"
             @keydown="handleComposerKeydown"
@@ -1022,7 +1022,9 @@ onBeforeUnmount(() => {
                 :key="m.membership_id"
                 type="button"
                 class="quick-chip"
-                :class="{ active: selectedMentions.includes(m.membership_id) }"
+                :class="{ active: composer.mentions.includes(m.membership_id) }"
+                :aria-pressed="composer.mentions.includes(m.membership_id)"
+                :disabled="composer.posting"
                 @click="toggleQuickMention(m.membership_id)"
               >
                 @{{ m.display_name }}
@@ -1039,12 +1041,20 @@ onBeforeUnmount(() => {
                 轮流发言
               </button>
               <button
+                type="button" class="tool-btn wake-policy"
+                :disabled="composer.posting || !!composer.mentions.length"
+                :aria-label="composer.mentions.length ? '仅唤醒 @ 点名成员' : '本条只同步（关闭时唤醒全员）'"
+                :aria-pressed="composer.mentions.length ? undefined : composer.policy === 'sync'"
+                :title="composer.mentions.length ? '点名优先，只唤醒所选成员' : composer.policy === 'sync' ? '本条只同步；点击改为唤醒全员' : '本条唤醒全员；点击改为只同步'"
+                @click="composer.policy = composer.policy === 'all' ? 'sync' : 'all'"
+              >{{ composer.mentions.length ? '仅唤醒 @' : composer.policy === 'sync' ? '只同步' : '唤醒全员' }}</button>
+              <button
                 type="button"
                 class="send-btn"
-                :disabled="posting || !draft.trim()"
+                :disabled="composer.posting || !composer.text.trim()"
                 @click="submitMessage"
               >
-                {{ posting ? "发送中…" : "发送" }}
+                {{ composer.posting ? "发送中…" : "发送" }}
               </button>
             </div>
           </div>
@@ -1668,6 +1678,7 @@ onBeforeUnmount(() => {
 }
 .toolbar-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -1682,7 +1693,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .tool-btn:hover,
-.tool-btn.active {
+.tool-btn.active,
+.wake-policy[aria-pressed="true"] {
   background: var(--accent-soft);
 }
 .send-btn {

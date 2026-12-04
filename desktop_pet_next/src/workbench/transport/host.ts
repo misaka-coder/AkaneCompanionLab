@@ -11,6 +11,7 @@ import {
 } from "../../shared/settings-events.js";
 import { createDesktopConversationFetch } from "../../desktop-conversation-transport.js";
 import { waitForActivePack } from "../settings/character";
+import { runFileAction, revealSavedFile } from './file-actions';
 import type {
   AdminResponse,
   HostState,
@@ -162,9 +163,9 @@ export function createWorkbenchHost(): WorkbenchHost {
     // Same native command the control center uses. It refuses unless this
     // process carries the local QQ launch environment, so a mismatch fails
     // loudly instead of starting some other NapCat.
-    qqSetup: (action, binding) =>
+    qqSetup: (action, binding, input) =>
       invoke<Record<string, unknown>>("local_qq_setup", {
-        request: { action, backendUrl: binding.backendUrl, botId: binding.botId },
+        request: { ...(action === 'profileSave' && input ? {botQq: input.botQq, masterQq: input.masterQq, onebotPort: input.onebotPort} : {}), action, backendUrl: binding.backendUrl, botId: binding.botId },
       }),
     backendRestart: (action, binding) =>
       invoke<Record<string, unknown>>("memory_backend_restart", {
@@ -237,22 +238,7 @@ export function createWorkbenchHost(): WorkbenchHost {
         throw Error(String(result.reason || "附件导入失败"));
       return result as { items: Record<string, any>[]; skipped?: Record<string, any>[] };
     },
-    async file(state, handle, name, action, agentId) {
-      const result = await invoke<Record<string, any>>("open_workspace_item", {
-        handle,
-        workbench: true, characterPackId: state.characterPackId, agentId,
-        fileName: name,
-        action,
-        itemType: handle.startsWith("gen_") ? "generated" : "attachments",
-        backendUrl: state.backendUrl,
-        botId: state.boundBotId,
-        userId: state.sessionId,
-        sessionId: state.sessionId,
-        realUserId: state.profileUserId,
-      });
-      if (result.ok === false)
-        throw Error(String(result.reason || "文件操作失败"));
-      return result;
-    },
+    file: (state, handle, name, action, agentId) => runFileAction(invoke, state, handle, name, action, agentId),
+    revealSaved: (path) => revealSavedFile(invoke, path),
   };
 }

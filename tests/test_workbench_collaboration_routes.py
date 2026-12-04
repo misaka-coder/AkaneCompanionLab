@@ -162,6 +162,20 @@ class WorkbenchCollaborationRoutesTests(unittest.TestCase):
         self.checked(self.post(url + "/action", request_id="no-announcement", expected_revision=created["revision"],
                                action="set_announcement"), 422, "collaboration_announcement_required")
 
+    def test_post_policy_human_defaults_to_all_and_replay_never_rewakes(self):
+        room = self.create(participants=["parent_model"])["room_id"]
+        url = f"/rooms/{room}/messages"
+        def send(key, **params):
+            return self.post(url, request_id=key, body="交接", **params)
+        post = self.checked(send("handoff"))
+        self.assertEqual([w['status'] for w in post['wakes']], ['pending'])
+        self.assertEqual(self.checked(send("handoff", wake_policy="all")), {**post, "duplicate": True})
+        self.checked(send("handoff", wake_policy="sync"), 409, "request_id_conflict")
+        self.assertEqual(self.checked(send("notes", wake_policy="sync"))["wakes"], [])
+        self.checked(send("invalid", wake_policy="everyone"), 422, "collaboration_request_invalid")
+        messages = [e for e in self.checked(self.get(url))['events'] if e['kind']=='message']
+        self.assertEqual([(e['mentions'], e['data']['wake_policy']) for e in messages], [([], 'all'), ([], 'sync')])
+
     def test_room_messages_and_management_reach_real_domain(self):
         participants = self.checked(self.get("/participants"))["participants"]
         self.assertIn("parent_model", [participant["participant_ref"] for participant in participants])

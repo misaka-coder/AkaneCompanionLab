@@ -44,8 +44,8 @@ function all(value: boolean) { groups.value.forEach((g, i) => g.files.forEach(f 
 .diff-file[open] > summary::before { content: '⌄'; }
 .diff-file-path { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px var(--mono, Consolas, monospace); }
 .diff-add-count, .diff-remove-count { font: 11.5px var(--mono, Consolas, monospace); }
-.diff-add-count { color: var(--ok, var(--success)); }
-.diff-remove-count { color: var(--err, var(--danger)); }
+.diff-add-count, .added .diff-sign { color: var(--diff-add-ink); }
+.diff-remove-count, .removed .diff-sign { color: var(--diff-del-ink); }
 .diff-file-scroll { max-height: 420px; overflow: auto; }
 .diff-lines { display: table; border-collapse: collapse; width: max-content; min-width: 100%; font: 12px/1.6 var(--mono, Consolas, monospace); color: var(--code-text, var(--text)); }
 .diff-row { display: table-row; }
@@ -53,8 +53,8 @@ function all(value: boolean) { groups.value.forEach((g, i) => g.files.forEach(f 
 .diff-row code { width: 100%; font: inherit; color: inherit; }
 .diff-line-number { width: 1%; min-width: 3.5em; padding: 0 8px; color: var(--faint, var(--dim)); text-align: right; user-select: none; border: 0; }
 .diff-sign { user-select: none; }
-.diff-content .added { color: var(--code-text, var(--text)); background: var(--add-bg); }
-.diff-content .removed { color: var(--code-text, var(--text)); background: var(--del-bg, var(--remove-bg)); }
+.diff-content .added { color: var(--code-text, var(--text)); background: var(--diff-add-bg); }
+.diff-content .removed { color: var(--code-text, var(--text)); background: var(--diff-del-bg); }
 .diff-content .hunk, .diff-row.hunk > * { color: var(--blue, var(--accent)); background: var(--blue-soft, var(--accent-soft)); }
 .diff-preamble { padding: 8px 12px; color: var(--muted); font-size: 11px; }
 .diff-preamble summary { cursor: pointer; }

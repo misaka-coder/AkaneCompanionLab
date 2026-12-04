@@ -125,7 +125,7 @@ try {
   await page.evaluate(()=>{window.oldImage.dispatchEvent(new Event('load'));window.oldImage.dispatchEvent(new Event('error'));});
   assert.equal(await page.getByRole('status').textContent(),'正在载入图片…');
   await page.evaluate(()=>window.testViewer.set({id:'failure',error:'preview_hash_mismatch'}));
-  assert.equal(await page.getByRole('alert').textContent(),'preview_hash_mismatch');
+  assert.match(await page.getByRole('alert').textContent(),/文件校验不一致/);
   assert.equal(await page.locator('.iv-image').count(),0);
   await page.evaluate(()=>window.testViewer.set({id:'unsafe',url:'https://example.invalid/unverified.png'}));
   assert.match(await page.getByRole('alert').textContent(),/未经工作台验证/);

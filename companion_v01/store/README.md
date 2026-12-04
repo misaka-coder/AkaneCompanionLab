@@ -67,7 +67,7 @@ engine 创建主 Store；MemCore / Jobs 的数据库与执行生命周期由各�
 | [music_timeline.py](music_timeline.py) | `desktop_music_timelines`：来源幂等更新、进度、分段和 JSON；不加载 ASR 或播放音乐。 |
 | [vision.py](vision.py) | `vision_observations`：观察类型、资源指纹与 prompt_version 联合查询/upsert；不执行识图。 |
 
-工作台侧栏用 `workspaces.get_project_workspace_selections` 一次读取至多 50 个显式 selection key；只返回 ID 元数据，不访问目录或扩大项目归属，调用方以真实 owner catalog 限定可展示名称。`clear_project_workspace_selection` 保留空 ID 行：与历史缺行区分，带 workspace_id 时仅条件清理对应旧选择，不覆盖并发新选择。无需 schema 迁移；单项读取仍对缺行/空行返回空串。验证 `test_workbench_projects` 的未打开会话分组、工具关闭、历史未知与无目录探针断言。
+工作台侧栏用 `workspaces.get_project_workspace_selections` 一次读取至多 50 个显式 selection key；只返回 ID 元数据，不访问目录或扩大项目归属，调用方以真实 owner catalog 限定可展示名称。`clear_project_workspace_selection` 保留空 ID 行：与历史缺行区分，带 workspace_id 时仅条件清理对应旧选择，不覆盖并发新选择。无需 schema 迁移；单项读取仍对缺行/空行返回空串。旧工作台纯分支的补记仅查询本页缺行 Agent 在同一身份、角色中的 ready `fork_after` 目录快照（`branches.legacy_fork_directories`），不读取历史正文。`initialize_project_workspace_selections` 只在缺行时插入，不能覆盖并发关闭或改绑。验证 `test_workbench_projects`、`test_workbench_branch_projects`。
 
 同库的业务自管表仍归原 owner，例如[私人镜像回执](../conversation/private/README.md#mirror)。新增字段需同步 schema、必要旧库补列、依赖索引和记录转换；不增加第二套业务 Store 或让数据库层接管调度。
 

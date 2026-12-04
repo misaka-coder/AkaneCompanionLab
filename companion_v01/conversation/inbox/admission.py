@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from typing import Any, Callable
 
@@ -23,6 +24,8 @@ class InboxAdmissionMixin:
         source_event_id: Any = "",
         available_at: float | None = None,
         input_fingerprint: str = "",
+        idle_guard: Callable[[sqlite3.Connection], str] | None = None,
+        idle_resume_sources: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         normalized_key = str(session_key or "").strip()
         normalized_profile = str(profile_user_id or "").strip()
@@ -89,6 +92,26 @@ class InboxAdmissionMixin:
                         "item_id": item.item_id,
                         "sequence": item.sequence,
                     }
+            if idle_guard is not None:
+                # Probe inside the same write transaction as the insert, after
+                # duplicate resolution. No separate has_work()/enqueue window.
+                reason = idle_guard(connection)
+                if not reason and connection.execute("SELECT 1 FROM session_inbox_items WHERE session_key=? "
+                        "AND status IN ('queued','claimed') LIMIT 1", (normalized_key,)).fetchone():
+                    reason = 'target_busy'
+                if not reason:
+                    fence = connection.execute('SELECT through_sequence FROM session_auto_wake_stops WHERE session_key=?',
+                                               (normalized_key,)).fetchone()
+                    if fence is not None:
+                        # Unrelated background work, failed/cancelled input and
+                        # mere time passing cannot undo a user's explicit stop.
+                        sources = ','.join('?' for _ in idle_resume_sources)
+                        if not sources or not connection.execute(f"SELECT 1 FROM session_inbox_items WHERE session_key=? "
+                                f"AND sequence>? AND status='committed' AND source IN ({sources}) LIMIT 1",
+                                (normalized_key, fence[0], *idle_resume_sources)).fetchone():
+                            reason = 'target_stopped'
+                if reason:
+                    return {'ok': False, 'status': 'skipped', 'reason': reason}
             cursor = connection.execute(
                 """
                 INSERT INTO session_inbox_items (

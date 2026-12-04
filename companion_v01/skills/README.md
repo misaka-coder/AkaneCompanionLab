@@ -28,6 +28,8 @@
 
 `ContributedSkillRoot` 携带来源、根和挂载名。[插件登记](../plugins/host/registrar.py)验证包并将 `SkillError` 转为注册失败；[进程 Skill 协议](../plugins/process/skills.py)把验证后的包复制到 generation 私有目录，复核名称与正文哈希，跨进程仅导出名称和不透明挂载名。父进程从自己的工作目录重建路径，再验证范围、包内容、重复项和声明名称集合。generation bindings/snapshot、host snapshots、process 和 runtime 逐层提供当前贡献，激活与同名冲突由[插件模块](../plugins/README.md)负责。
 
+书桌的协作入口复用内置手册 [子代理](../../skills/subagent-delegation/SKILL.md) 与[协作群](../../skills/agent-room/SKILL.md)，可单独或组合选择。和其他手动指定的技能一样，首个模型请求在当前消息之后明确列出本次要使用的技能；依赖工具与选择标记由 `tests.test_workbench_skill_preload` 验证。
+
 物理路径用于宿主扫描；模型读取结果使用执行别名和相对位置。根配置、插件部署/激活与执行挂载分别沿所属服务更新，Skill 内容读取本身不安装插件或运行脚本。
 
 ## 发现、回退与版本

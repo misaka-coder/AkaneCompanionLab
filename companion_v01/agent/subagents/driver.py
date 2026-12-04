@@ -130,6 +130,14 @@ class EngineSubagentDriver:
         owner = HostJobOwner(request.parent_profile_user_id, request.parent_session_id)
         try:
             store = self.engine.host_subagent_jobs.store if request.run_id else None
+            if store:
+                snapshot_id = store.registration_snapshot_id(request.child_session_id, owner=owner)
+                if snapshot_id.startswith('dispatch:'):
+                    from ...memcore_integration.dispatch_snapshot import verify_dispatch_snapshot
+                    try:
+                        verify_dispatch_snapshot(manager, request.child_session_id, snapshot_id)
+                    except Exception:
+                        return failed('subagent_snapshot_unavailable')
             rules = store.subagent_project_instructions(request.run_id, owner=owner) if store else None
             if rules is None:
                 rules = read_project_instructions(request.working_directory)
@@ -251,7 +259,7 @@ class EngineSubagentDriver:
                             from companion_v01.collaboration.models import room_wake_final_text
                             speech = room_wake_final_text(output)
                             if speech:
-                                observe("room_wake_final", {}, speech)
+                                observe("room_wake_final", {"fork_after_source_id": output.get('_workbench_final_source')}, speech)
                         observe("run_end", {"model_status": "recovery_staged" if stage_receipt else
                             "stopped" if output.get("status") == "stopped" else
                             "failed" if output.get("_transient_final_failure") else "completed"})

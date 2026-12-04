@@ -793,6 +793,12 @@ class SubagentEngineTests(unittest.TestCase):
                 self.assertEqual(result.status, "failed")
 
     def test_parent_native_spawn_uses_current_project_and_returns_before_child(self):
+        self._check_parent_spawn(inherit=False)
+
+    def test_native_snapshot_child_first_sdk_request_is_frozen_before_batch(self):
+        self._check_parent_spawn(inherit=True)
+
+    def _check_parent_spawn(self, *, inherit):
         import threading
         from companion_v01.tools.handlers.mcp_management import InvokeMcpToolHandler
         from tests.test_capability_adapter_mcp_orchestration import write_profile_config
@@ -816,6 +822,23 @@ class SubagentEngineTests(unittest.TestCase):
         registry.register(InProcessSubagentProvider(self.driver))
         runtime = HostSubagentJobRuntime(store=jobs, providers=registry, provider_name="in_process", background_tasks=background)
         authority = ConversationReferenceAuthority(self.root / "conversation.key", instance_id="test")
+        requests = []
+        if inherit:
+            from openai import OpenAI
+            from companion_v01.conversation.private.scope import OwnerPrivateSessionPolicy
+            self.engine.owner_private_policy = OwnerPrivateSessionPolicy(enabled=False, master_qq="", references=authority,
+                manager=self.engine.memcore_manager)
+            def respond(req):
+                payload = json.loads(req.content)
+                requests.append(payload)
+                return http_completion(payload, {"role": "assistant", "content": "child-only-answer"})
+            sdk = OpenAI(api_key="test-only", base_url="http://test.invalid/v1", http_client=httpx.Client(transport=httpx.MockTransport(respond)))
+            self.addCleanup(sdk.close)
+            sdk._akane_protocol = "openai"
+            bundle = ModelBundle(sdk, "test-chat")
+            with patch.object(LLMRuntime, "_build_chat_bundle", return_value=bundle), patch.object(LLMRuntime, "_build_aux_bundle", return_value=bundle), patch.object(LLMRuntime, "_build_memcore_summary_bundle", return_value=bundle), patch.object(LLMRuntime, "_build_vision_bundle", return_value=None):
+                self.engine.llm = LLMRuntime(settings=BotSettingsView(), log_dir=self.root / "logs")
+        target = self.engine.llm.resolve_turn_execution_target(has_real_images=False)
         from companion_v01.conversation.agent_messages import AgentMessageService
         self.engine.host_subagent_jobs = runtime
         self.engine.agent_messages = AgentMessageService(engine=self.engine, subagent_jobs=runtime,
@@ -825,23 +848,36 @@ class SubagentEngineTests(unittest.TestCase):
         client = self.engine._resolve_client_protocol_context({"client_mode": "desktop_pet"})
         selection = self.engine._resolve_capability_selection(client_context=client, profile_user_id="alice", session_id="parent")
         self.assertIn("spawn_subagent", selection.schema_tool_names)
+        spawn = {"type": "spawn_subagent", "task": "Summarize the task scope.",
+                 **({"inherit_context": True} if inherit else {}),
+                 TOOL_SOURCE_FIELD: NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD: "parent_spawn"}
+        native = ({NATIVE_TOOL_CALLS_FIELD: [spawn, {"type": "spawn_subagent", "label": "sibling-only-label",
+                  TOOL_SOURCE_FIELD: NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD: "sibling-spawn"}]}
+                  if inherit else {NATIVE_TOOL_CALL_FIELD: spawn})
         output, calls, rejected = self.engine._prepare_tool_round_decisions(
-            final_output={NATIVE_TOOL_CALL_FIELD: {"type": "spawn_subagent", "task": "Summarize the task scope.",
-                TOOL_SOURCE_FIELD: NATIVE_OPENAI, TOOL_INVOCATION_ID_FIELD: "parent_spawn"},
+            final_output={**native,
                 TOOL_CAPABILITY_SELECTION_FIELD: selection},
             user_message="delegate", client_context=client, profile_user_id="alice", session_id="parent")
         self.assertEqual(rejected, [])
-        record = {"source_id": "parent-input", "role": "user", "content": "delegate", "timestamp": 1}
+        record = {"source_id": "parent-input", "role": "user", "content": "parent-fenced-content", "timestamp": 1}
         opened = self.engine.memcore_manager.begin_input_turn(record, profile_user_id="alice", session_id="parent",
                                                               character_pack_id="reimu")
-        self.engine.llm.responses = [response({"status": "succeeded", "summary": "Task scope reviewed."})]
+        if inherit:
+            stored = self.engine.memcore_manager.record_tool_batch(turn_id=opened['turn_id'], profile_user_id='alice',
+                session_id='parent', character_pack_id='reimu', exchanges=[{'tool_name':'parent_only_archived_tool',
+                'tool_input':{'query':'historical'}, 'tool_call_id':'prior-call', 'result':'verified-before-dispatch',
+                'timestamp':1, 'source_id_prefix':'prior-trace', 'result_status':'success'}])
+            self.assertTrue(stored['ok'], stored)
+        if not inherit:
+            self.engine.llm.responses = [response({"status": "succeeded", "summary": "Task scope reviewed."})]
         latest = service.create(scope=project_scope, display_name="Selected after parent started")
         results, _events = self.engine._execute_and_record_tool_batch(
             tool_calls=calls, final_output=output, tool_results=[], tool_events=[], tool_followups=[], tool_turns=[],
             recent_raw_for_turn=[], profile_user_id="alice", session_id="parent", character_pack_id="reimu", now_ts=1,
             current_user_source_id="parent-input", client_context=client, memory_exclude_source_ids=[],
-            request_context={"_turn_working_directory": project["working_directory"]},
-            tool_history_turns=[], memcore_turn_id=opened["turn_id"], execution_target=self.engine.llm.target)
+            request_context={"_turn_working_directory": project["working_directory"],
+                "_memory_desktop_ref": authority.issue_desktop(profile_user_id="alice", session_id="parent", character_pack_id="reimu")},
+            tool_history_turns=[], memcore_turn_id=opened["turn_id"], execution_target=target)
         accepted = results[0].stream_events[0]
         self.assertEqual(accepted["status"], "accepted", results[0])
         job = jobs.get(accepted["job_id"], owner=HostJobOwner("alice", "parent"))
@@ -852,11 +888,31 @@ class SubagentEngineTests(unittest.TestCase):
         self.assertIn("manage_project_workspace", job.payload["allowed_tools"])
         self.assertIn("mcp.demo.echo", job.payload["allowed_tools"])
         self.assertNotIn("mcp.demo.echo", selection.schema_tool_names)
-        self.assertEqual(job.payload["execution_context"]["route_fingerprint"], model_route_fingerprint(self.engine.llm.target))
-        self.assertEqual(self.engine.llm.requests, [])
+        self.assertEqual(job.payload["execution_context"]["route_fingerprint"], model_route_fingerprint(target))
+        self.assertEqual(requests if inherit else self.engine.llm.requests, [])
+        if inherit:
+            self.assertEqual(results[1].capability_result.value['status'], 'registered')
+            parent = self.engine.memcore_manager._get_system(profile_user_id='alice', session_id='parent', character_pack_id='reimu')
+            from memcore import EntryOrigin, TimelineEntryInput, TurnRole
+            parent.append_entry(TimelineEntryInput(source_id='late-input', kind='message.user', origin=EntryOrigin.USER,
+                turn_role=TurnRole.INTERMEDIATE, semantic_text='late-parent-text', payload={'text':'late-parent-text'}),
+                turn_id=opened['turn_id'])
         release.set()
         self.assertTrue(background.wait_idle(lane="subagents", timeout=5))
         self.assertEqual(jobs.get(job.job_id, owner=job.owner).status, "succeeded")
+        if inherit:
+            self.assertEqual(len(requests), 1)
+            history = requests[0]['messages']
+            self.assertIn('parent-fenced-content', str(history))
+            self.assertIn('Summarize the task scope.', str(history))
+            self.assertIn('verified-before-dispatch', str(history))
+            self.assertNotIn('parent_only_archived_tool', {t['function']['name'] for t in requests[0]['tools']})
+            self.assertNotIn('parent_spawn', str(history))
+            self.assertNotIn('sibling-only-label', str(history))
+            self.assertNotIn('late-parent-text', str(history))
+            self.assertNotIn(job.delivery_target, str(history))
+            self.assertNotIn('child-only-answer', str(self.engine.memcore_manager.build_context_projection(
+                provider_profile='openai_chat', profile_user_id='alice', session_id='parent', character_pack_id='reimu')))
 
     def test_slow_agent_and_its_stop_do_not_block_or_cancel_another_agent(self):
         from concurrent.futures import ThreadPoolExecutor

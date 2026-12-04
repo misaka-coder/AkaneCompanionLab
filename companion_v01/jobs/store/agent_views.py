@@ -135,14 +135,15 @@ class AgentViewRecordsMixin:
         return row["run"] if row else ""
 
     def agent_view_events(self, *, owner, character_pack_id, channel, agent_id, after=0, limit=100, before=None, latest=False,
-                          through=None):
+                          through=None, dialogue_only=False):
         limit = max(1, min(200, int(limit)))
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT sequence,run,kind,data_json,created_at,length(content) AS content_length "
                 "FROM agent_view_events WHERE profile=? AND session=? AND character=? AND channel=? "
                 "AND agent=? AND sequence>? AND (? IS NULL OR sequence<?) "
-                "AND (? IS NULL OR sequence<=?) ORDER BY sequence "
+                "AND (? IS NULL OR sequence<=?) "
+                + ("AND kind IN ('input','final') " if dialogue_only else "") + "ORDER BY sequence "
                 + ("DESC" if latest or before is not None else "ASC") + " LIMIT ?",
                 (owner.profile_user_id, owner.session_id, character_pack_id, channel, agent_id, after,
                  before, before, through, through, limit + 1)).fetchall()

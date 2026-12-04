@@ -116,6 +116,31 @@ describe('sidebar collapse state ownership', () => {
 });
 
 describe('sidebar session subtitles', () => {
+  const branch = { branch_id: 'branch_abc', source_agent_id: 'main', event_id: 'event:9',
+    mode: 'fork_after', status: 'ready', created_at: new Date(2026, 11, 1, 13, 50).getTime() / 1000 };
+
+  it('keeps same-name branches distinguishable at the same instant, even without their siblings', () => {
+    const main = { ...session('main'), name: 'gemini', summary: 'Session registered.' };
+    const old = { ...main, id: 'subagent_aaa11111', branch };
+    const fresh = { ...main, id: 'subagent_bbb22222', branch: { ...branch, branch_id: 'branch_def' } };
+    const siblings = [main, old, fresh];
+    expect(sessionSubtitle(old, siblings)).toMatch(/^分支 #11111 · .*13:50$/);
+    expect(sessionSubtitle(fresh, siblings)).toMatch(/^分支 #22222 · .*13:50$/);
+    expect(sessionSubtitle(old, [old])).toBe(sessionSubtitle(old, siblings));
+    expect(sessionSubtitle(main, siblings)).toBe('#main');
+    expect(sessionSubtitle(main)).toBe('工作会话');
+  });
+
+  it('leads with the branch identity before summary/model or project flags, including older DTOs', () => {
+    const { created_at, ...legacy } = branch;
+    const item = { ...session('subagent_33333', { available: false, error: 'project_selection_unknown' }),
+      name: '我的命名', branch: legacy, summary: 'Session registered. 后续是有用的说明' };
+    expect(sessionSubtitle(item)).toBe('分支 #33333 · 项目待确认 · Session registered. 后续是有用的说明');
+    expect(sessionSubtitle({ ...item, model: 'gemini', summary: 'Session registered.',
+      projectSummary: { available: false, project_id: 'gone', error: 'project_catalog_unavailable' } }))
+      .toBe('分支 #33333 · 项目不可用 · gemini');
+  });
+
   it('prefers cleaned backend summary or model instead of repeating the project group name', () => {
     const withSummary: SessionView = {
       ...session('subagent_aaaa11111', bound('p1', 'AkaneCompanionLab')),

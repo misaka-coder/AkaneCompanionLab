@@ -1,6 +1,6 @@
 {
   "schema": "akane.public-package-supply.v1",
-  "release_tag": "v2026.11.30-alpha.1",
+  "release_tag": "v2026.12.04-alpha.2",
   "package_versions": {
     "capcore": "0.1.3",
     "capcore-adapter-mcp": "0.1.1",
@@ -13,15 +13,15 @@
     "capcore-provider-native-tools": "0.1.0",
     "capcore-provider-openai": "0.1.0",
     "capcore-provider-anthropic": "0.1.0",
-    "memcore-kernel": "0.1.38",
+    "memcore-kernel": "0.1.39",
     "voicecore": "0.1.1"
   },
   "internal_wheel_bundle": {
-    "url": "https://github.com/misaka-coder/AkaneCompanionLab/releases/download/v2026.11.30-alpha.1/akane-internal-packages-py3-any.zip",
-    "sha256": "2f6bc2371035494810b3b8c760a84289e0ac628dfc5f743bbea3fd0211d8b447"
+    "url": "https://github.com/misaka-coder/AkaneCompanionLab/releases/download/v2026.12.04-alpha.2/akane-internal-packages-py3-any.zip",
+    "sha256": "5c5325d762cb48f24e7c7c4a9c94a5e59cf849c5b8092a605647a44f7db45901"
   },
   "source_bundle": {
-    "url": "https://github.com/misaka-coder/AkaneCompanionLab/releases/download/v2026.11.30-alpha.1/akane-package-sources.zip",
-    "sha256": "397192fe70577f563e4d1fb08fb63669a630553f34b8430e5139a328486fc3f2"
+    "url": "https://github.com/misaka-coder/AkaneCompanionLab/releases/download/v2026.12.04-alpha.2/akane-package-sources.zip",
+    "sha256": "20fc68355651e39ea9879c50bb25e6080de41d6b0e148b8596f2f2415df4f7c8"
   }
 }

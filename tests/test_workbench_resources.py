@@ -157,6 +157,34 @@ class WorkbenchResourceTests(unittest.IsolatedAsyncioTestCase):
         data = (await self.get("/resources/"+item["handle"])).json()
         self.assertEqual(data["preview_unavailable"], "non_utf8_or_binary")
 
+    async def test_table_preview_is_bounded_and_binary_formats_do_not_emit_pseudo_source(self):
+        self.materials()
+        async def preview(name, mime, data):
+            result = await self.client.post("/api/bots/one/workbench/attachments", data=self.identity,
+                files=[("files", (name, data, mime))], headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            handle = result.json()["items"][0]["handle"]
+            return (await self.get("/resources/" + handle)).json()
+
+        table = await preview("sheet.csv", "text/csv", b'\xef\xbb\xbf"a,b","one\r\ntwo",=3\r\n' + (b'x' * 640 + b',v' * 30 + b'\r\n') * 105)
+        self.assertTrue(table["truncated"])
+        self.assertEqual(len(table["table_rows"]), 100)
+        self.assertEqual(table["table_rows"][0], ["a,b", "one\r\ntwo", "=3"])
+        self.assertEqual(len(table["table_rows"][1]), 24)
+        self.assertEqual(len(table["table_rows"][1][0]), 512)
+        self.assertNotIn("text", table)
+        pdf = await preview("example.pdf", "application/pdf", b"%PDF-1.4\n%%EOF")
+        self.assertNotIn("text", pdf)
+        # Unknown formats can be generated artifacts even when upload policy rejects them.
+        from companion_v01.channels.desktop.workbench.file_preview import inline_preview
+        unknown_path = self.root / 'unknown.blob'
+        unknown_path.write_bytes(b'ASCII but not code')
+        unknown = inline_preview(unknown_path, unknown_path.name, 'application/octet-stream')
+        self.assertEqual(unknown["preview_unavailable"], "unsupported_format")
+        self.assertNotIn("text", unknown)
+        binary = await preview("bad.csv", "text/csv", b"1,2\x00secret")
+        self.assertEqual(binary["preview_unavailable"], "non_utf8_or_binary")
+
     async def test_history_boundary_keeps_legacy_readable_without_repeating_new_replies(self):
         self.materials()
         attachment = (await self.upload()).json()["items"][0]

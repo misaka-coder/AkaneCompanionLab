@@ -28,6 +28,15 @@
 - 按正文指纹 `content_hash`（`objective / completion_criteria / progress / next_step / blocker / checklist`）与状态三元组 `(goal_id, revision, status)` 分流：跨压缩代际（二级压缩后新代际首轮）仅对未终结目标（`active / blocked / paused`）重锚 1 份「状态 + 完整正文」，已终结目标（`complete / cancelled`）不重锚；同代际内正文变更追加合并后的完整快照，仅状态变化（如外层暂停/取消/恢复）或同目标转终态仅追加 1 行 `GOAL_STATUS_MARKER` 状态更新，无变化零写入以保护前缀缓存。
 - 一级工具卡压缩（仅递增 `projection_generation`）只折叠 `tool_use` / `tool_result`，不改前文普通用户原话，也不折叠 `prompt-context:*` 条目；因此不再在尾部重塞目标快照，也不再执行过时的 `turn_requirements_replay` 用户原话重放。领域和资格见 [goals](../../goals/README.md)；非阻塞问题的工具结果正常配对，真实答案由 [questions](../../questions/README.md) 接入原会话。
 
+<a id="workbench-preferences"></a>
+## 书桌自定义偏好
+
+[请求选择](../context/custom_prompts.py)使用真实桌面客户端、物理父会话与工作 Agent 身份读取[书桌选择账本](../../jobs/store/custom_prompts.py)。模板不参与请求；只查当前作用域是否设置过偏好，未设置时跳过正文读取与 MemCore 对账。无当前选择且无待结束标记时不添加占位文本。QQ 不读取书桌设置，工作 Agent 不继承父会话选择。
+
+每次构建和预算刷新权威 surface 时，[持久投影](../../memcore_integration/projection/custom_prompts.py)按本次 L2 代际读取生效条目，比较上一份修订与顺序。只在发生变化时往开放回合的末尾追加 `prompt-context:workbench-preferences:<代际>:<namespace键>:<物理选择键>:<序号>`。内容为注明来源的用户级变更，不仿作人类发言、不进入 system、不接入输出协议、工具授权或检索。使用内核已识别的 `material.runtime_context.tool_instructions` 环境封套，让退役条目能按来源组通过压缩验证；这不是一次工具调用或工具加载。无可写回合时仅在这次请求的尾块显示变更，不写入虚构回合。
+
+同代际修改只追加替换或结束的条目，重复请求/一级工具压缩不重锚。新代际、不同物理桌面、其他 namespace（包括复制了原始来源的 fork）和其他客户端的旧块在投影前过滤。新代际只重锚同一书桌选择账本判定仍生效的条目；UI 按同一代际读存储。写入只说明请求材料已准备，不表示真实提供商已收到或遵守。`tests.test_custom_prompt_projection` 覆盖来源、重启、代际、原生分支和无锚点。
+
 ## 验证
 
 `tests.test_tool_turn_prompt_snapshot`、`tests.test_tool_cabinet_projection`、`tests.test_tool_exposure_wire` 覆盖同轮前缀、发布与父准入/自身记忆域；`tests.test_goal_prompt_snapshot` 覆盖 `prompt-context:goal` 跨代际重锚、正文/状态分流、一级压缩零重塞与故障安全提示，`tests.test_goal_runtime_integration` 与 `tests.test_goal_continuation_integration` 覆盖真实工具回合与自动续跑。来源绑定与生命周期另见 `tests.test_context_lifecycle_chain`、`tests.test_memcore_chat_prefix`、`tests.test_model_object_references`；工作身份策略见 `tests.test_subagent_policy`、`tests.test_agent_session_runtime`。

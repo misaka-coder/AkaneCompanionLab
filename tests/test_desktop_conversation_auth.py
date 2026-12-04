@@ -49,6 +49,16 @@ class DesktopConversationAuthTests(unittest.TestCase):
         self.assertFalse(self.auth.authorize(self.request(method="DELETE", token=token)).ok)
         self.assertTrue(self.auth.authorize(self.request("/think", token=token)).ok)
 
+    def test_custom_prompts_accepts_only_bound_bot_and_exact_chat_route(self):
+        token = self.auth.issue()["token"]
+        path = "/api/bots/one/workbench/custom-prompts"
+        for method in ("GET", "POST"):
+            self.assertTrue(self.auth.authorize(self.request(path, method=method, token=token)).ok)
+        for target, method in ((path, "DELETE"), (path + "/admin", "POST"),
+                               (path.replace("/one/", "/two/"), "GET")):
+            self.assertFalse(self.auth.authorize(self.request(target, method=method, token=token)).ok)
+        self.assertFalse(self.auth.authorize(self.request(path, method="POST")).ok)
+
     def test_expiry_tampering_restart_and_invalid_unicode_fail_closed(self):
         token = self.auth.issue()["token"]
         restarted = DesktopConversationAuth(self.admin, route_prefix="/api/bots/one", now=lambda: self.clock)

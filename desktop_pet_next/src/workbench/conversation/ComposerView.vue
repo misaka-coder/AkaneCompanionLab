@@ -4,6 +4,8 @@ import type { RequestedMemoryRef, SessionView } from "../app/models";
 import Icon from "../ui/WorkbenchIcon.vue";
 import UsageSummary from "../trace/UsageSummary.vue";
 import ModelSelector from './ModelSelector.vue';
+import CustomPromptPanel from './CustomPromptPanel.vue';
+import type { PromptApi } from '../app/custom-prompts';
 import type { ModelSelectionApi } from '../app/model-selection';
 import { draftKey, readDraft, writeDraft } from "../app/drafts";
 import { exactRun } from '../app/recovery';
@@ -11,6 +13,7 @@ import {
   MAX_SELECTED_SKILLS,
   detectSlashSkillQuery,
   filterWorkbenchSkills,
+  skillLabel,
   removeSlashSkillToken,
   type SlashSkillTrigger,
   type WorkbenchSkillItem,
@@ -49,6 +52,7 @@ const props = defineProps<{
   draftScope: string;
   uploading?: boolean;
   modelApi?: ModelSelectionApi;
+  promptApi?: PromptApi;
 }>();
 const emit = defineEmits<{
   send: [text: string, accepted: (ok: boolean, error?: string, clearDraft?: boolean) => void];
@@ -105,7 +109,11 @@ const selectedMemoryList = computed(() => props.selectedMemories ?? []);
 const selectedMemoryKeys = computed(() => new Set(selectedMemoryList.value.map(memoryRefKey)));
 const memoryLimitReached = computed(() => selectedMemoryList.value.length >= MAX_SELECTED_MEMORIES);
 const activeQuery = computed(() => (menuMode.value === "slash" ? slashTrigger.value?.query ?? "" : ""));
-const filteredSkills = computed(() => filterWorkbenchSkills(props.skills ?? [], activeQuery.value));
+const filteredSkills = computed(() => filterWorkbenchSkills(props.skills ?? [], activeQuery.value).map(item => {
+  const label = skillLabel(item.name);
+  const title = label === item.name ? label : `${label} · ${item.name}`;
+  return { ...item, titleParts: splitMatch(title, activeQuery.value) };
+}));
 const menuOpen = computed(() => menuMode.value !== "closed" && !props.session.archived);
 const activeMemoryQuery = computed(() => (memoryMenuMode.value === "at" ? atTrigger.value?.query ?? "" : ""));
 const memoryMenuOpen = computed(() => memoryMenuMode.value !== "closed" && !props.session.archived);
@@ -586,10 +594,7 @@ defineExpose({ focusInput });
             <Icon name="sparkles" :size="13" class="composer-skill-option-icon" />
             <span class="composer-skill-option-main">
               <span class="composer-skill-option-name">
-                <template v-if="activeQuery">
-                  {{ splitMatch(item.name, activeQuery).before }}<mark v-if="splitMatch(item.name, activeQuery).match" class="composer-skill-match">{{ splitMatch(item.name, activeQuery).match }}</mark>{{ splitMatch(item.name, activeQuery).after }}
-                </template>
-                <template v-else>{{ item.name }}</template>
+                {{ item.titleParts.before }}<mark v-if="item.titleParts.match" class="composer-skill-match">{{ item.titleParts.match }}</mark>{{ item.titleParts.after }}
               </span>
               <span v-if="item.description" class="composer-skill-option-desc" :title="item.description">{{ item.description }}</span>
             </span>
@@ -691,11 +696,11 @@ defineExpose({ focusInput });
           :title="`随本条消息预载技能：${name}（行首按退格可移除）`"
         >
           <Icon name="sparkles" :size="12" class="composer-skill-tag-icon" />
-          <span class="composer-skill-tag-name">{{ name }}</span>
+          <span class="composer-skill-tag-name">{{ skillLabel(name) }}</span>
           <button
             type="button"
             class="composer-skill-tag-remove"
-            :aria-label="`移除技能 ${name}`"
+            :aria-label="`移除技能 ${skillLabel(name)}`"
             @click="emit('removeSkill', name)"
           ><Icon name="close" :size="11" /></button>
         </span>
@@ -780,6 +785,7 @@ defineExpose({ focusInput });
           <Icon name="book" :size="15" />
         </button>
         <button v-if="!demo" type="button" class="icon-button" aria-label="目标" title="目标" @click="emit('goal')"><Icon name="target" :size="18" /></button>
+        <CustomPromptPanel v-if="!demo" :scope-key="currentKey" :api="promptApi" :archived="session.archived" @open="closeMenu(true); closeMemoryMenu(true)" />
         <span v-if="session.archived || pending" class="composer-note">{{ session.archived ? '已归档' : '正在提交' }}</span>
         <span v-else-if="attachmentOnly" class="composer-inline-hint" role="status">{{ attachments?.length ? '请填写消息后发送附件。' : '请填写消息内容后发送。' }}</span
         ><span class="composer-spacer"></span>

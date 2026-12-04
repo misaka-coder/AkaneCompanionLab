@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { createEventProjection, projectEvents, runStatus } from "./projection";
 import type { ViewEvent } from "../transport/api";
 import type { SessionView } from "./models";
+import { toolNeedsAttention } from '../conversation/run-disclosure';
+import { shownToolStatus } from '../trace/tool-outcome';
 
 const session: SessionView = { id: "a", name: "伙伴", speaker: "伙伴", kind: "agent", status: "idle", archived: false, model: "test" };
 const event = (sequence: number, type: string, data = {}, run_id = "one"): ViewEvent =>
@@ -109,6 +111,46 @@ describe("durable workbench projection", () => {
     expect(result.messages[1]).toMatchObject({role:"event",text:"本轮静默结束"});
     expect(projectEvents([event(1,"final",{status:"failed",text:""})],session).messages[0].text).toBe("本轮执行失败");
   });
+  it('uses structured receipt facts, not error words or an undifferentiated rejected status', () => {
+    const receipt = (data: Record<string, unknown>) => projectEvents([
+      event(1, 'tool_result', {call_ref:'t', tool_type:'apply_patch', status:'failed', output_source:'capability_result', ...data}),
+    ], session).messages[0].tools![0];
+    const unchanged = receipt({reason:'hunk_not_applicable'});
+    expect(unchanged).toMatchObject({target:'', status:'unchanged'});
+    expect(toolNeedsAttention(unchanged)).toBe(false);
+    const read = receipt({tool_type:'project_inspect', status:'succeeded'});
+    read.output = '{"error":"错误","reason":"invalid_arguments"}';
+    expect(shownToolStatus(read)).toBe('completed');
+    expect(toolNeedsAttention(read)).toBe(false);
+    const validation = receipt({reason:'bad_args', status:'rejected', output_source:'model_feedback',
+      execution:{status:'rejected', reason:'bad_args'}});
+    expect(validation).toMatchObject({status:'failed', failureReason:'bad_args'});
+    expect(toolNeedsAttention(validation)).toBe(true);
+    for (const reason of ['invalid_arguments', 'required_field', 'project_workspace_internal_error', 'rollback_failed']) {
+      const bad = receipt({reason, status:'rejected'});
+      expect(bad).toMatchObject({status:'failed', target:'', failureReason:reason});
+      expect(toolNeedsAttention(bad)).toBe(true);
+    }
+    // A token from another producer, or merely quoted in text, proves nothing.
+    expect(receipt({tool_type:'custom', reason:'hunk_not_applicable'}).status).toBe('failed');
+    expect(receipt({reason:'hunk_not_applicable', output_source:'model_feedback'}).status).toBe('failed');
+  });
+  it('keeps a child process exit visible without treating it as a failed invocation', () => {
+    const project = (reason: string) => projectEvents([event(1, 'tool_result', {
+      call_ref:'t', tool_type:'run_command', status:'failed', reason,
+      execution:{run_id:'exec1', status:'failed', exit_code:3, reason:'process_exited_nonzero'},
+    })], session).messages[0].tools![0];
+    const exit = project('process_exited_nonzero');
+    expect(exit).toMatchObject({status:'process_exit', exitCode:3, process:true});
+    expect(toolNeedsAttention(exit)).toBe(false);
+    const live = {...exit, status:'running' as const, processStatus:'failed' as const, processExitCode:3};
+    expect(shownToolStatus(live)).toBe('process_exit');
+    expect(toolNeedsAttention(live)).toBe(false);
+    const broken = {...project('tool_exception:RuntimeError'), processStatus:'completed' as const};
+    expect(shownToolStatus(broken)).toBe('failed');
+    expect(toolNeedsAttention(broken)).toBe(true);
+    expect(toolNeedsAttention({...exit, processError:'detail unavailable'})).toBe(true);
+  });
   it("places a fast run's first input before its output without moving later interjections", () => {
     const result=projectEvents([event(1,"speech_segment",{text:"已处理。"}),
       event(2,"input",{text:"检查",initial_input:true}),event(3,"input",{text:"再查一下",initial_input:false})],session);
@@ -136,19 +178,18 @@ describe("durable workbench projection", () => {
       event(3,"model_end",{request_id:"m",status:"completed",elapsed_ms:1000}),event(4,"speech_segment",{text:"完成。"}),event(5,"final",{text:"完成。"})],session);
     expect(done.messages).toHaveLength(1);expect(done.messages[0].text).toBe("完成。");
   });
-  it('only a timestamped nonempty public delta advances the request output clock', () => {
+  it('only public nonempty deltas change visible output, and late deltas do not reopen a request', () => {
     const fold = createEventProjection(session);
     const delta = (n:number, kind:string, text:string, at:number) => ({...event(n, 'model_delta', {request_id:'m', kind, text}), at});
     const [request] = fold.append([event(1,'model_start',{request_id:'m'})]).messages;
-    expect(request.lastVisibleDeltaAt).toBeUndefined();
     fold.append([delta(2,'reasoning','片段',11), delta(3,'text','',12), delta(4,'tool_arguments','{}',13)]);
-    expect(request).toMatchObject({phase:'thinking', lastVisibleDeltaAt:11, reasoning:'片段', text:''});
+    expect(request).toMatchObject({phase:'thinking', reasoning:'片段', text:''});
     fold.append([delta(5,'text','部分正文',21)]);
-    expect(request).toMatchObject({phase:'streaming', lastVisibleDeltaAt:21});
+    expect(request).toMatchObject({phase:'streaming', text:'部分正文'});
     fold.append([delta(6,'text','旧记录没有时间',0)]);
-    expect(request.lastVisibleDeltaAt).toBeUndefined();
+    expect(request.text).toBe('部分正文旧记录没有时间');
     const next = fold.append([event(7,'model_start',{request_id:'retry'})]).messages[1];
-    expect(request.phase).toBe('inactive'); expect(next.lastVisibleDeltaAt).toBeUndefined();
+    expect(request.phase).toBe('inactive');
     fold.append([event(8,'run_end',{status:'failed'})]);
     expect(next.phase).toBe('inactive');
     fold.append([delta(9,'reasoning','迟到数据',30)]);

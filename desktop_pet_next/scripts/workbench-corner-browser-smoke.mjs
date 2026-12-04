@@ -53,6 +53,9 @@ try {
   assert.match((await page.locator('.her-corner__subtitle-secondary').textContent()) || '', /清风轻拂/);
   assert.equal(await page.locator('.corner-vinyl').count(), 1);
 
+  assert.equal(await corner.locator('.corner-vinyl__label').count(), 1);
+  assert.equal(await corner.locator('.corner-vinyl__spindle').count(), 0, 'album center stays unobstructed');
+
   // Toggle vinyl off -> pure PV canvas
   await page.locator('[data-corner-action="vinyl"]').click();
   assert.equal(await page.locator('.corner-vinyl').count(), 0);

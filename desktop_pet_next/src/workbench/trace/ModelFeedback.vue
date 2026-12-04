@@ -19,12 +19,6 @@ const seconds=computed(()=>{
   const elapsed=props.message.timing?.elapsed_ms ?? (active.value && props.message.startedAt ? Math.max(0,now.value-props.message.startedAt*1000) : null);
   return elapsed == null ? null : (elapsed/1000).toFixed(1);
 });
-const quietSeconds = computed(() => {
-  const at = props.message.lastVisibleDeltaAt;
-  if (!active.value || !at) return null;
-  const quiet = Math.floor(now.value / 1000 - at);
-  return quiet >= 10 ? quiet : null;
-});
 const label=computed(()=>({waiting:"等待模型",thinking:"思考中",streaming:"正在输出",completed:"已思考",inactive:"",failed:props.message.failureKind === 'read_timeout' ? "请求失败：读取超时" : props.message.failureKind === 'stream_interrupted' ? "请求失败：响应流中断" : "请求失败",stopped:"已停止"})[props.message.phase || "completed"]);
 const reasoningPreview = computed(() => {
   const source = props.message.streamReasoning ?? props.message.reasoning ?? '';
@@ -44,7 +38,6 @@ const reasoningPreview = computed(() => {
     <div v-if="(active && (!message.reasoning || message.phase === 'streaming')) || message.phase === 'failed' || message.phase === 'stopped'" class="model-phase" role="status">
       <span v-if="active" class="activity-dot"></span>{{ label }}<span v-if="seconds !== null" class="feedback-time">{{ seconds }}s</span>
     </div>
-    <p v-if="quietSeconds !== null" class="request-quiet muted" title="按后端最近一次可显示的思考或正文增量计时；不代表请求已经超时。">已 {{ quietSeconds }} 秒无新增可见输出</p>
     <details v-if="detailed && (message.timing || message.usage) && !active" class="request-details" :open="requestOpen">
       <summary aria-label="查看模型请求详情" title="模型请求详情，与单条工具详情分开" @click.prevent="requestOpen = !requestOpen"><span>模型请求</span><span v-if="seconds !== null">{{ seconds }} s</span><span class="request-info-icon" aria-hidden="true">ⓘ</span></summary>
       <div class="request-popover">
@@ -60,7 +53,6 @@ const reasoningPreview = computed(() => {
 <style scoped>
 /* V10 thinking-demo.css: plain 13px neutral text, bounded local scroll. */
 .model-feedback { display: contents; }
-.request-quiet { margin: 2px 0 6px; font-size: 12px; }
 .reasoning-block { margin: 12px 0; min-width: 0; border: 0; background: transparent; color: var(--muted); }
 .reasoning-block > summary { padding: 9px 0; font-size: 13px; line-height: 1.6; }
 .reasoning-content { max-height: 260px; overflow: auto; overscroll-behavior: contain; padding: 14px 18px; scrollbar-gutter: stable; font: 13px/1.7 var(--sans, sans-serif); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); background: var(--surface); border-left: 2px solid var(--line-strong, var(--line)); border-radius: 0 6px 6px 0; opacity: 1; }

@@ -15,6 +15,8 @@
 | `GET /workbench/model` | 身份及非空工作 `agent_id`；返回 `{ok,agent_id,revision,override_model,default_model,effective_model,route_mode,applies_to:'new_runs'}`。空覆盖表示动态跟随默认，不是复制默认快照；最近实际运行模型仍以观察事件为准。 |
 | `POST /workbench/model/options` | 同一身份及工作 `agent_id`；只探测该会话当前有效服务的供应商列表，返回 `{ok,models,candidate_ref}`，不接受客户端供应商URL/密钥。列表不是连通或能力测试。 |
 | `POST /workbench/model` | 身份、工作 `agent_id`、`model`、`expected_revision`、非空选择所需 `candidate_ref`；CAS保存显式模型ID，空字符串清除覆盖且不要求供应商连通。候选票据绑定完整scope及服务配置、600秒过期，刷新使旧票据失效；失败不改原选择。 |
+| `GET /workbench/custom-prompts` | 桌面主人身份、可选 `agent_id`（空为角色）；返回 `{ok,templates_revision,templates,active_revision,active}`。每项为 `{id,title,text,keep_on_compaction,revision}`，启用项按应用顺序。 |
+| `POST /workbench/custom-prompts` | 身份、`action/expected_revision`；`save_template` 新增或按 `id` 修改；`delete_template` 按 `id` 删除；`apply` 从草稿新建独立副本；`update` 按 `id` 替换；`end` 按 `id` 结束。保存/应用/修改传 `title/text/keep_on_compaction`，删除/结束不传正文。返回 `{ok:true}` 后重读；不发聊天输入、不唤醒模型。 |
 | `POST /workbench/messages` | 身份、`agent_id`、`message`、稳定 `request_id`、可选 `attachment_ids`；核对附件后进入角色原持久队列或原 `AgentMessageService.send`。返回 202 只代表受理事实。 |
 | `GET /workbench/memory/cards` | 身份、可选 `agent_id/conversation/node_type/date_from/date_to/q/page_size/cursor/match_scope`。默认 `match_scope=full` 保留手账原文匹配；输入框使用 `summary`，在已授权会话的摘要表中规范化子串匹配最多 6 个词（任一命中），最近优先并返回 `matched_terms`，不读取原文表。续页保留相同 `match_scope`，只传 `cursor` 而不重传 `q` 或日期。使用响应顶层 `conversation` 和卡片的 `memory_id` 提交 `requested_memories`；挂签时再次检查授权。 |
 | `GET /workbench/goal` | 身份、`agent_id`；返回 `{ok,goal,execution:{available,armed,status,reason}}`，使用 engine 同一目标实例。 |
@@ -30,12 +32,14 @@
 | `POST /workbench/stop` | 身份、`agent_id`、准确 `run_id/expected_execution_epoch/expected_revision`；角色 CAS 原 inbox 或私有 active-turn token，工作 Agent 调用原 Jobs 控制。角色 revision 为原 inbox 状态指纹字符串，Agent revision 为原恢复计数整数；旧运行的停止不能落到后继运行。无 run_id 仅解除原目标执行资格。 |
 | `POST /workbench/continue` | 身份、`agent_id/run_id/expected_execution_epoch/expected_revision/request_id`；必须工作 Agent 原运行，稳定 request_id 仅确认同一恢复意图。原 Jobs 核对 head、冷却、目标授权与当前路线；重复不产生第二任务，不重发人类输入。 |
 | `POST /workbench/attachments` | multipart：身份、可选 `agent_id` 与 `files`；复用本地材料接入，返回原附件 ID/句柄，不返回磁盘绝对路径。最多 24 文件、单个 300 MiB、总计 600 MiB。 |
-| `GET /workbench/resources/{handle}` | 身份、`agent_id` 与精确材料句柄；元数据和最多 256 KiB UTF-8 文本预览。非 UTF-8/二进制说明不可内嵌预览。 |
-| `GET /workbench/resources/{handle}/content` | 同上；沿原 artifact broker 返回文件与实例/hash/size/mime 完整性头。前端图片与受信下载桥接均须核对，不能仅凭 HTTP 成功展示。 |
+| `GET /workbench/resources/{handle}` | 身份、`agent_id` 与精确材料句柄；文本最多 256 KiB UTF-8。CSV/TSV 返回 `table_rows`（最多 100 行 × 24 列、每格 512 字），`truncated` 指示截取。媒体和 PDF 不返回伪文本；未知格式/编码给出 `preview_unavailable`。 |
+| `GET /workbench/resources/{handle}/content` | 同上；沿原 artifact broker 返回文件与实例/hash/size/mime 完整性头。前端图片、音视频、PDF 与受信下载桥接均须核对，不能仅凭 HTTP 成功展示。 |
 | `GET /workbench/activity/{sequence}` | 身份、`agent_id` 与可选原 `cursor`；必须引用当前会话实际保存的 `run_command/read_task_output` 结果，按原执行 owner 查询真实状态与增量输出。`progress` 可含 `elapsed_seconds/output_bytes/output_idle_seconds`，仅投影 provider 已知的捕获事实；未知值省略，终态时间固定。 |
 | `GET /workbench/diff` | 身份、`agent_id`；读取其原项目选择下的 Git status/未暂存/已暂存 diff，`source=current_worktree`，`sections` 分开未暂存/已暂存/状态，`text` 保留兼容合并值。无有效 Git 工作区或读取失败明确不可用。 |
 
 归档偏好与 `manage_subagents(action=archive/restore)` 工具共享：工作台 sessions 显式读取含归档全集以保留归档分组/恢复入口，工具默认列表则隐藏归档。两端归档都不停止任务、不删除历史、不标报告已消费；刷新后读取同一状态。
+
+**自定义提示。** [桌面适配](custom_prompts.py)固定 Bot 凭据所代表的主人 `master`；物理会话、角色仅为选择器，不接受调用方提供的私有记忆域、通道、代际或授权身份。绑定角色冲突和跨作用域 Agent 返回 404。模板集合在同 Bot/主人/角色间复用；`active` 归精确物理书桌及工作 Agent，不从模板、父角色或分支自动同步。修改一个集合用相应集合修订（初始 `0`），不是条目修订；CAS 冲突、过期条目或陈旧代际为 409，未知写结果先 GET，不以重复 apply 确认。标题 1–80、正文 1–4000 个 Unicode 字符，保留字段为严格布尔值；最多 32 个模板、每会话最多 8 个启用项且正文总计不超过 8000 个字符，无效输入或超限为 400。存储/压缩代际约束见 [Jobs 记录](../../../jobs/docs/records_scope.md#书桌自定义提示)。
 
 角色 `run_id` 引用原 inbox item；工作 Agent `run_id` 引用原 job。它们是原执行来源，不代表彼此可当作 `read_task_output` 参数。展示事件的 `sequence` 仅排序/回读，不是任务 ID。
 
@@ -63,7 +67,7 @@
 
 `tool_result.duration_ms` 是工具边界总耗时。`timing` 只携带原执行结果已记录的 `admission_ms/business_execution_ms/foreground_wait_ms`，没有的字段不补值；前台等待包含业务执行，三项不作为互斥阶段累加。它们均不声称是纯文件 I/O；工具计时与独立模型请求计时分别显示。
 
-源码服务 `workspace_write/workspace_patch` 仅在提交成功后从已有前后字节发布 `file_change`：`path/operation/source_path/text/truncated/preview_unavailable`，完整统一差异单独存 content。失败、准备失败或回滚不发布成功差异；展示不重新读磁盘，不改写模型工具结果。大于 1MiB 源码、非 UTF-8 或 `.env` 配置省略预览，差异最多 128Ki 字符、列表预览 2500 字。Shell 任意写入不伪装为已捕获的当次补丁。
+源码服务 `workspace_write/workspace_patch` 仅在提交成功后从已有前后字节发布 `file_change`：`path/operation/source_path/text/truncated/preview_unavailable`，可统计的文本另带 `added_lines/removed_lines`（单次实际增删，不受展示截断影响），统一差异单独存 content。失败、准备失败或回滚不发布成功差异；展示不重新读磁盘，不改写模型工具结果。大于 1MiB 源码、非 UTF-8 或 `.env` 配置省略预览，差异最多 128Ki 字符、列表预览 2500 字。Shell 任意写入不伪装为已捕获的当次补丁。
 
 MemCore 压缩与展示存储独立，压缩后旧工具全文仍可回读。
 
@@ -81,9 +85,24 @@ MemCore 压缩与展示存储独立，压缩后旧工具全文仍可回读。
 
 项目 catalog 与实际执行身份对齐：工作 Agent（包括新建前的项目列表）沿物理父身份，角色沿原私人共享映射。服务通过 scope_for 的 working_agent 标识处理，不让角色当前 alias 污染 Agent 自己的选择。
 
-侧栏 `project_summary` 独立于选中会话 `/state.project_context`：只返回 `available/selection_known/project_id/name/working_directory/bound/pending/error`。`available` 仅表示选择与 catalog 元数据可读，不是目录存在性或执行可用性证明。工作台在原 Jobs 最新头记录 opt-in 读取最小项目绑定（`next_project_binding` 优先），再按物理父 `working_agent=True` scope 批量读取本页 Agent 选择和可见 catalog；当前选择决定项目 ID，原绑定仅作目录后备。显式空选择不会被 Jobs ID 复活；历史缺行标未知并返回 `available=false`，新建无项目的工作台会话写明确空选择。不读取每会话完整运行历史、不逐目录访问磁盘、不改变选择。QQ/工具的普通 Jobs 列表不增加路径。尚未被 catalog 清理的失效选择保留所选 ID 并返回明确 error；清理后保留目录后备而非旧项目选择。服务不可用不补 `bound=false`。前端以项目 ID 分组、目录后备，未知显示“项目待确认”；运行中默认切换只改变分组及下次生效标记，原运行不迁移。
+侧栏 `project_summary` 独立于选中会话 `/state.project_context`：只返回 `available/selection_known/project_id/name/working_directory/bound/pending/error`。`available` 仅表示选择与 catalog 元数据可读，不是目录存在性或执行可用性证明。工作台在原 Jobs 最新头记录 opt-in 读取最小项目绑定（`next_project_binding` 优先），再按物理父 `working_agent=True` scope 批量读取本页 Agent 选择和可见 catalog；当前选择决定项目 ID，原绑定仅作目录后备。显式空选择不会被 Jobs ID 复活；除下述旧分支定向补记外，历史缺行标未知并返回 `available=false`。新建无项目的工作台会话写明确空选择。不读取每会话完整运行历史、不逐目录访问磁盘、不改写已有选择。QQ/工具的普通 Jobs 列表不增加路径。尚未被 catalog 清理的失效选择保留所选 ID 并返回明确 error；清理后保留目录后备而非旧项目选择。服务不可用不补 `bound=false`。前端以项目 ID 分组、目录后备，未知显示“项目待确认”；运行中默认切换只改变分组及下次生效标记，原运行不迁移。
 
 ## 编辑旧输入的历史分支
+
+**展示纯分支**：仅当服务器在选中分支的 `branch` 上返回 `prefix_history_available:true` 时，将同一作用域、同一 `agent_id` 的两个只读视图合并展示，不查询父会话：
+
+- `/events?view=local` 返回本路线自己的展示事件，`latest/after/before` 与默认事件游标不变，不含祖先。
+- `/history?view=fork_prefix` 返回已发布子快照中截至选中节点（含）的桌面对话。消息仅含 `seq_no/role/content/timestamp`，按原文顺序返回；`has_more` 时用 `next_before_seq` 取更早的页，`before` 排他。响应 `source:"fork_prefix"`。原生序号不属于事件或旧聊天的编号空间，前端用 `fork-prefix:<seq_no>` 作只读展示 ID；不可拿去加载事件正文、编辑、重发或再次分支。不展示工具、材料回执、提供方原包或不能证实来自桌面对话的消息。`branch_prefix_unavailable` 表示未发布或快照凭据失配，不回退到读取实时父正文。
+
+首屏可并行读两页，先排前缀再排本地事件。本地旧事件和前缀各用自己的游标；不要与默认 lineage 事件或 preceding 历史重复叠加。旧客户端省略 `view` 的契约不变。投影见 [fork_dialogue.py](../../../memcore_integration/fork_dialogue.py)，隔离验证见 [wire 测试](../../../../tests/test_workbench_node_fork_wire.py)。
+
+两种分支都在首次准备时保存项目 ID（空表示明确未选，`null` 表示未知）与显式绑定目录；默认执行根不转为绑定。重试不再查父会话今天的项目。新工作 Agent 只能在自己的授权 catalog 中继承原 ID，目录须仍一致；不能验证时不登记项目或借用父权限。
+
+历史兼容仅限缺少选择记录的旧 `fork_after`：访问 `/sessions` 或 `/state` 时，按同一 profile/session/角色读取 ready 分支创建时保存的目录。仅当它仍等于子会话的 Jobs 默认目录、且精确匹配物理父 catalog 内唯一 active 项目根时，才条件插入子会话的真实选择。并发或已有关闭、改绑始终优先；父会话后续选择、近似路径、普通会话的 Jobs 目录均不构成证据。无法证实时保留未知，不改目录。专项验证：`tests.test_workbench_branch_projects`。
+
+可用标记由 [checkpoints.py](checkpoints.py) 在当前路线的命名空间中读取，不因查看会话而初始化运行时。最终回复依据持久化成功的原文回执，不靠显示文本匹配。继承的历史列表不沿用父路线当前的标签或附件授权。[跨层测试](../../../../tests/test_workbench_node_fork_wire.py)覆盖书桌可见节点到子会话首个模型请求。
+
+**只建路线，不重发**：同一鉴权 `POST /workbench/branches` 显式传 `mode:"fork_after"`、`agent_id`（角色为空串）、`event_id`、非空 `request_id`，禁止传 `text`。仅对已证实有锚的 `event:<input/final sequence>`、`history:<seq_no>` 开放。成功 200：`{ok:true,duplicate,agent_id,branch:{mode:"fork_after",status:"ready",...}}`，无 run_id。重复相同意图返回同一会话；同 key 不同模式/节点冲突。没有可验证历史版本、遇无法恢复的改写或未配对动作返回 409 `branch_checkpoint_unavailable`，不停止、归档、重发或唤醒旧路线。分支仅继承截至并包含该原文的独立 MemCore，不复制活跃目标、权限、短引用凭证或外部副作用；首次继续聊天由用户另行发送。旧客户端省略 mode 仍是下方编辑重发契约。纯分支祖先的展示顺序不是记忆提交顺序：事件列表、逐条正文仅保留能在每个经过的原生快照中复核身份的人类输入和助手 final，未绑定的历史过程轨迹不展示；新路线自己的过程照常显示。可见的继承原文不自动获得本路线历史锚，再次建纯分支不能借更宽祖先库的锚。
 
 `branch.mode=native_prefix` 使用 MemCore 0.1.16 的 `resolve_human_input/fork_before_input`。任意已持久人类输入都可编辑，包含开放回合的追加消息。点前消息、作者、原始 source/tool ID、冻结 provider 表示及来源完整的压缩保留在独立 SQLite 存储和索引中，原工具正文仍可回查；不是一个环境文本快照，没有旧 4 MiB 序列化上限。跨过切点的摘要不继承，关联回合恢复原始可见记录。部分回合只在新存储中中止，缺少结果的调用显式标记结果未知，不重放外部操作。
 

@@ -137,6 +137,7 @@ def _build_memcore_provider_history(
     active_turn_id: str = "",
     allow_history_only: bool = False,
     tool_instruction_client_mode: str = "",
+    preference_request: ContextRequest | None = None,
     chat_model_override: str,
     execution_target: Any = None,
     exclude_source_ids: list[str] | None = None,
@@ -164,6 +165,8 @@ def _build_memcore_provider_history(
             .lower()
         )
         surface: dict[str, Any] = {}
+        from .custom_prompts import requested_preferences
+        preferences = requested_preferences(engine, preference_request) if preference_request is not None else None
         for _attempt in range(2):
             candidate = build_surface(
                 provider_profile=protocol,
@@ -171,6 +174,7 @@ def _build_memcore_provider_history(
                 **({"active_turn_id": active_turn_id} if active_turn_id else {}),
                 active_turn_messages=[],
                 tool_instruction_client_mode=tool_instruction_client_mode,
+                **({"custom_prompts": preferences} if preferences else {}),
                 profile_user_id=profile_user_id,
                 session_id=session_id,
                 character_pack_id=character_pack_id,
@@ -310,6 +314,7 @@ def _build_memcore_provider_history(
             "tool_card_handoff_after_source_ids": tuple(surface.get("tool_card_handoff_after_source_ids") or ()),
             "retired_tool_reasoning_slots": retired_tool_reasoning_slots,
             "request_background_source_groups": tuple(surface.get("request_background_source_groups") or ()),
+            **({"custom_prompt_tail": surface["custom_prompt_tail"]} if surface.get("custom_prompt_tail") else {}),
             "current_turn_id": str(surface.get("current_turn_id") or ""),
             "current_turn_messages": current_turn_messages,
             "current_message": dict(current_payload) if isinstance(current_payload, dict) else None,
@@ -435,6 +440,7 @@ def _read_provider_history(
         ),
         allow_history_only=request.current_input_transient or request.prompt_scope == "qq_attention",
         tool_instruction_client_mode=(request.client_context.effective_mode.value if request.client_context else ""),
+        preference_request=request,
         chat_model_override=request.chat_model_override,
         execution_target=request.execution_target,
         exclude_source_ids=list(excluded_prompt_sources),

@@ -69,6 +69,21 @@ function shortIdSuffix(id: string): string {
   return clean.length > 5 ? clean.slice(-5) : clean;
 }
 
+const branchClock = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+function branchMarker(session: SessionView): string {
+  const branch = session.branch;
+  if (!branch) return '';
+  // Never number by list position: search, refresh and archive change the visible siblings.
+  const identity = `分支 #${shortIdSuffix(session.id)}`;
+  const seconds = 'created_at' in branch ? branch.created_at : undefined;
+  if (typeof seconds !== 'number' || seconds <= 0) return identity;
+  const created = new Date(seconds * 1000);
+  return Number.isFinite(created.getTime()) ? `${identity} · ${branchClock.format(created)}` : identity;
+}
+
 /**
  * Informative secondary line inside a project group: avoids repeating the group
  * heading and prefers real backend summary/model hints so same-named sessions
@@ -79,15 +94,19 @@ export function sessionSubtitle(session: SessionView, siblings: readonly Session
   const duplicateName = siblings.filter(item => item.name === session.name).length > 1;
   const parts: string[] = [];
 
-  if (project?.error) parts.push('项目不可用');
+  const marker = branchMarker(session);
+  if (marker) parts.push(marker);
+
+  if (project?.error === 'project_selection_unknown') parts.push('项目待确认');
+  else if (project?.error) parts.push('项目不可用');
   else if (project?.pending) parts.push('项目切换下次生效');
 
-  const summary = compactPreview(session.summary ?? '');
+  const raw = session.summary?.trim() ?? '';
+  const summary = raw === 'Session registered.' ? '' : compactPreview(raw);
   if (summary) parts.push(summary);
   else if (session.model) parts.push(session.model);
-  else if (session.branch) parts.push('分支会话');
 
-  if (duplicateName && !summary) {
+  if (duplicateName && !summary && !marker) {
     const suffix = shortIdSuffix(session.id);
     if (suffix) parts.push(`#${suffix}`);
   }

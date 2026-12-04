@@ -1388,6 +1388,10 @@ textarea:focus {
 .answer-context { color:var(--muted); font-size:12px; margin:0 0 7px; padding-bottom:7px; border-bottom:1px solid var(--accent-line); max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .message-actions { display:flex; align-items:center; gap:5px; height:27px; margin-top:4px; opacity:0; visibility:hidden; transition:opacity .12s; }
 .message-actions time { font-size:11px; color:var(--dim); margin-right:6px; }
+.message-actions:has(.fork-action) { visibility:visible; flex-wrap:wrap; height:auto; min-height:27px; }
+.message-actions:has(.fork-feedback) { opacity:1; }
+.fork-action { display:inline-flex; align-items:center; gap:4px; font-size:11px; }
+.fork-feedback { font-size:12px; overflow-wrap:anywhere; }
 .assistant-step:hover > .message-actions, .assistant-step:focus-within > .message-actions, .user-message-shell:hover .message-actions, .user-message-shell:focus-within .message-actions { opacity:1; visibility:visible; }
 .run-work-summary { margin:4px 0 12px; border:0; background:transparent; }
 .run-work-summary > summary { display:inline-flex; align-items:center; flex-wrap:wrap; gap:7px; list-style:none; cursor:pointer; color:var(--muted); font-size:12px; padding:5px 10px; border-radius:10px; border:1px solid transparent; transition:background .15s ease, border-color .15s ease, color .15s ease; }
@@ -1395,7 +1399,6 @@ textarea:focus {
 .run-work-summary > summary .trace-count { color:var(--dim); margin-left:2px; font-size:11px; }
 .run-work-summary > summary .trace-duration { color:var(--secondary); font-size:11px; font-variant-numeric:tabular-nums; padding:1px 7px; border-radius:999px; background:var(--desk-pill-bg, rgba(var(--panel-rgb), .58)); border:1px solid color-mix(in srgb, var(--line) 72%, transparent); }
 .run-work-summary > summary .trace-attention { font-size:11px; font-weight:500; line-height:1.4; padding:1px 8px; border-radius:999px; color:var(--danger); border:1px solid color-mix(in srgb, var(--danger) 32%, transparent); background:color-mix(in srgb, var(--danger) 10%, var(--desk-pill-bg, rgba(var(--panel-rgb), .72))); }
-.run-work-summary > summary .trace-attention.is-past { color:var(--warning); border-color:color-mix(in srgb, var(--warning) 36%, transparent); background:color-mix(in srgb, var(--warning) 10%, var(--desk-pill-bg, rgba(var(--panel-rgb), .72))); }
 .run-work-summary:not([open]) > summary svg { transform:rotate(-90deg); }
 .run-work-summary[open] > summary { margin-bottom:6px; }
 .run-work-timeline { margin:2px 0 6px 10px; padding:2px 0 2px 14px; border-left:1.5px solid color-mix(in srgb, var(--accent-line) 72%, var(--line)); }
@@ -1422,8 +1425,8 @@ textarea:focus {
 .run-edits-icon { flex:none; color:var(--accent); opacity:.85; }
 .run-edits-title { color:var(--text); font-weight:500; }
 .run-edits-totals { display:inline-flex; align-items:center; gap:6px; font-family:var(--mono, Consolas, monospace); font-size:11.5px; font-variant-numeric:tabular-nums; }
-.diff-stat-add { color:var(--success); }
-.diff-stat-del { color:var(--danger); }
+.diff-stat-add, .run-edit-op.op-create { color:var(--diff-add-ink); }
+.diff-stat-del, .run-edit-op.op-delete { color:var(--diff-del-ink); }
 .run-edits-spacer { flex:1; }
 .run-edits-toggle { display:inline-flex; align-items:center; gap:4px; font-size:11.5px; color:var(--muted); }
 .run-edits-note:not([open]) > summary .run-edits-toggle svg { transform:rotate(-90deg); }
@@ -1434,8 +1437,6 @@ textarea:focus {
 .run-edit-row > summary::-webkit-details-marker { display:none; }
 .run-edit-row > summary:hover { background:color-mix(in srgb, var(--accent-soft) 52%, transparent); }
 .run-edit-op { flex:none; font-size:10.5px; padding:1px 6px; border-radius:999px; background:var(--desk-pill-bg, var(--soft)); color:var(--muted); }
-.run-edit-op.op-create { color:var(--success); }
-.run-edit-op.op-delete { color:var(--danger); }
 .run-edit-path { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--mono, Consolas, monospace); font-size:11.5px; }
 .run-edit-dir { color:var(--dim); }
 .run-edit-name { color:var(--text); font-weight:500; }

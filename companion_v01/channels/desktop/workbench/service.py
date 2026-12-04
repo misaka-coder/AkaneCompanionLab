@@ -88,7 +88,7 @@ class DesktopWorkbench:
                 if job is None or job.attempts != execution_epoch:
                     return  # A replaced worker cannot publish as the new claim.
             if kind == "room_wake_final":
-                self.record_room_wake_final(scope, agent_id, run_id, content)
+                self.record_room_wake_final(scope, agent_id, run_id, content, source_id=data.get('fork_after_source_id'))
                 return
             with lock:
                 index, counter = counter, counter + 1
@@ -104,11 +104,11 @@ class DesktopWorkbench:
                 expected_job_attempt=execution_epoch if guarded_delta else None)
         return sink
 
-    def record_room_wake_final(self, scope, agent_id, run_id, speech):
+    def record_room_wake_final(self, scope, agent_id, run_id, speech, *, source_id=None):
         # One natural answer per original run, independent of model deltas,
         # delivery sequence, wake retries and whether a window is connected.
         self.record(scope, agent_id, run_id, "room_wake:final", "final",
-            {"status": "completed", "text": speech[:1000]}, speech)
+            {"status": "completed", "text": speech[:1000], **({'fork_after_source_id':source_id} if source_id else {})}, speech)
 
     def agent_observer(self, request, agent_scope):
         if request.execution_context["client_mode"] != "desktop_pet" or not request.run_id:
@@ -124,11 +124,20 @@ class DesktopWorkbench:
         return self.observer(scope, agent_scope.agent_id, request.run_id, epoch=epoch,
             execution_epoch=job.attempts)
 
-    def events(self, scope, agent_id, *, after=0, limit=100, before=None, latest=False):
-        page = self.branches.events(scope, agent_id, after=after, limit=limit, before=before, latest=latest)
+    def events(self, scope, agent_id, *, after=0, limit=100, before=None, latest=False, view='lineage'):
+        if view == 'local':
+            self.sessions.require(scope, agent_id)
+            page = self.store.agent_view_events(**scope.view_coordinates(agent_id), after=after, limit=limit,
+                                                before=before, latest=latest)
+        elif view == 'lineage':
+            page = self.branches.events(scope, agent_id, after=after, limit=limit, before=before, latest=latest)
+        else:
+            raise ValueError('workbench_events_view_invalid')
         # Historical rows may still contain an old private coordinator token.
         page["events"] = [{**event, "data": {key: value for key, value in event["data"].items()
             if key != "control_id"}} if event["type"] == "run_start" else event for event in page["events"]]
+        from .checkpoints import attest_events
+        attest_events(self, scope, agent_id, page['events'])
         return page
 
     def content(self, scope, agent_id, sequence, *, offset=0, limit=8000):
@@ -188,7 +197,8 @@ class DesktopWorkbench:
                 if handle and not any(ref.get("handle") == handle for ref in refs):
                     refs.append({"handle": handle})
         return {"text": content[:1000], "status": "stopped" if final.get("status") == "stopped" else
-                "failed" if final.get("_transient_final_failure") else "completed", "artifacts": refs}
+                "failed" if final.get("_transient_final_failure") else "completed", "artifacts": refs,
+                **({'fork_after_source_id': final['_workbench_final_source']} if content and final.get('_workbench_final_source') else {})}
 
     def role_delivery(self, scope, run_id, epoch):
         def deliver(frame):
@@ -254,6 +264,9 @@ class DesktopWorkbench:
 
     def history(self, scope, agent_id, *, before=None, limit=60, view="preceding"):
         self.sessions.require(scope, agent_id)
+        if view == 'fork_prefix':
+            return self.branches.fork_prefix(scope, agent_id, before=before, limit=limit)
+        selected = agent_id
         if view not in {"preceding", "conversation"} or (view == "conversation" and agent_id):
             raise ValueError("workbench_history_view_invalid")
         if view == "preceding":
@@ -264,14 +277,28 @@ class DesktopWorkbench:
             before = min(before, boundary + 1) if before else boundary + 1
         profile, session = (agent_id, agent_id) if agent_id else self.material_identity(scope)
         character = "" if agent_id else scope.character
-        rows = self.engine.store.get_session_messages(profile_user_id=profile, session_id=session,
-            character_pack_id=character, limit=limit + 1, before_seq=before)
+        from .checkpoints import attest_history
+        # Inherited host rows must pass membership before counting a page: a block of
+        # invisible rows is neither an empty transcript nor proof of a next page.
+        rows = []
+        while len(rows) <= limit:
+            page = self.engine.store.get_session_messages(profile_user_id=profile, session_id=session,
+                character_pack_id=character, limit=limit + 1, before_seq=before)
+            if not page:
+                break
+            before = int(page[0]['seq_no'])
+            exhausted = len(page) <= limit
+            attest_history(self, scope, selected, page, inherited=selected != agent_id)
+            rows[:0] = page
+            if exhausted:
+                break
         more = len(rows) > limit
         rows = rows[-limit:]
+        cursor = int(rows[0]['seq_no']) if more else None
         from ..inbound.attachments import desktop_message_attachment_cards
-        material_profile, material_session = self.material_identity(scope, agent_id)
+        material_profile, material_session = self.material_identity(scope, selected)
         for row in rows:
-            row["attachments"] = desktop_message_attachment_cards(self.engine, message=row,
+            row["attachments"] = [] if selected != agent_id else desktop_message_attachment_cards(self.engine, message=row,
                 profile_user_id=material_profile, session_id=material_session, character_pack_id=scope.character)
             if row["role"] == "user":
                 metadata = dict(row.get("memory_metadata") or {})
@@ -281,7 +308,7 @@ class DesktopWorkbench:
                 metadata.pop(WORKBENCH_REQUESTED_MEMORIES, None)
                 row["memory_metadata"] = metadata
         return {"ok": True, "messages": rows, "source": "conversation_store", "has_more": more,
-                "next_before_seq": int(rows[0]["seq_no"]) if more and rows else None}
+                "next_before_seq": cursor}
 
     async def submit(self, scope, *, agent_id, text, request_id, attachment_ids=None, input_content=None, prefer_steer=False,
                      input_display=None, requested_skills=None, requested_memories=None,

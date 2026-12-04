@@ -205,6 +205,15 @@ class SubagentRecordsMixin:
                 "ORDER BY sequence DESC LIMIT 1", (owner.profile_user_id, owner.session_id, agent_id)).fetchone()
         return json.loads(row[0]) if row else []
 
+    def registration_snapshot_id(self, agent_id: str, *, owner: HostJobOwner) -> str:
+        """Durable bootstrap requirement, independent of the current run head."""
+        with self._read_connect() as connection:
+            row = connection.execute("SELECT json_extract(payload_json, '$.dispatch_snapshot_id') FROM host_jobs "
+                "WHERE profile_user_id=? AND session_id=? AND capability_source='subagent_session' "
+                "AND capability_id='register_subagent' AND json_extract(payload_json, '$.child_session_id')=?",
+                (owner.profile_user_id, owner.session_id, agent_id)).fetchone()
+        return str(row[0] or '') if row else ''
+
     def subagent_record(self, agent_id: str, *, owner: HostJobOwner, character_pack_id: str = "",
                         channel: str = "") -> dict[str, Any] | None:
         with self._connect() as connection:

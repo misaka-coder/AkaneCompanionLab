@@ -11,7 +11,7 @@ async function response(body = bytes, mime = metadata.mime_type) {
 }
 function fixture(fetch: WorkbenchHost["fetch"]) {
   const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:verified-fixture");
-  const host: WorkbenchHost = { fetch, load: async () => state, settings: async () => {}, choose: async () => ({ items: [] }), file: async () => {} };
+  const host: WorkbenchHost = { fetch, load: async () => state, settings: async () => {}, choose: async () => ({ items: [] }), file: async () => { throw Error('unexpected file action'); } };
   return { api: createWorkbenchApi(host, state), createUrl };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });

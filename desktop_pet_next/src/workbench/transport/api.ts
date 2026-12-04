@@ -1,4 +1,7 @@
 import { readArtifactBlob } from "../../artifact-blob.js";
+import { binaryKind, binaryLimits } from '../resources/preview-policy';
+import type { RoomPostBody } from "../rooms/types";
+import type { QqProfileInput } from "../settings/qq-profile";
 
 const MAX_IMAGE_PREVIEW_BYTES = 24 * 1024 * 1024;
 
@@ -124,6 +127,7 @@ export interface WorkbenchHost {
   qqSetup?(
     action: string,
     binding: { backendUrl: string; botId: string },
+    input?: QqProfileInput,
   ): Promise<Record<string, unknown>>;
   backendRestart?(
     action: "detect" | "restart",
@@ -141,9 +145,10 @@ export interface WorkbenchHost {
     state: HostState,
     handle: string,
     name: string,
-    action: string,
+    action: import('./file-actions').FileAction,
     agentId: string,
-  ): Promise<unknown>;
+  ): Promise<import('./file-actions').FileResult>;
+  revealSaved?(path: string): Promise<void>;
 }
 
 export function createWorkbenchApi(host: WorkbenchHost, state: HostState) {
@@ -260,7 +265,7 @@ export function createWorkbenchApi(host: WorkbenchHost, state: HostState) {
       if (signal?.aborted) { onAbort(); return; }
       signal?.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(() => {
-        reject(Error("工作台读取超时，正在重新连接。"));
+        reject(Error("工作台读取超时，正在重试刷新；这不代表已提交的操作失败。"));
         controller.abort();
       }, 10_000);
     });
@@ -355,13 +360,7 @@ export function createWorkbenchApi(host: WorkbenchHost, state: HostState) {
     ) => collaborationRequest(`/rooms/${encodeURIComponent(roomId)}/messages`, undefined, query, signal),
     collaborationPostMessage: (
       roomId: string,
-      body: {
-        request_id: string;
-        body: string;
-        mentions?: string[];
-        reply_to_seq?: number;
-        artifact_handles?: string[];
-      },
+      body: RoomPostBody,
       signal?: AbortSignal,
     ) => collaborationRequest(`/rooms/${encodeURIComponent(roomId)}/messages`, body, {}, signal),
     collaborationWakeMembers: (
@@ -419,6 +418,19 @@ export function createWorkbenchApi(host: WorkbenchHost, state: HostState) {
         offset,
         limit: 16000,
       }),
+    async binaryPreview(agent: string, handle: string, metadata: {size: number; mime_type: string}, signal: AbortSignal) {
+      const kind = binaryKind(metadata.mime_type);
+      if (!kind) throw Error('此格式不支持内嵌预览。');
+      const maxBytes = binaryLimits[kind];
+      if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0) throw Error('文件为空或大小无效。');
+      if (metadata.size > maxBytes) throw Error(`超过 ${maxBytes / (1024 * 1024)} MiB 预览上限，请打开原文件。`);
+      const blob = await readArtifactBlob({fetchImpl: (input, init) => host.fetch(input, init),
+        url: url(`/resources/${encodeURIComponent(handle)}/content`, agent), instanceId: state.instanceId,
+        maxBytes, acceptsMime: mime => binaryKind(mime) === kind, expectedSize: metadata.size, expectedMime: metadata.mime_type, signal});
+      if (kind === 'pdf' && (await blob.slice(0,5).text()) !== '%PDF-') throw Error('未找到有效 PDF 文件头。');
+      signal.throwIfAborted();
+      return blob;
+    },
     async image(agent: string, handle: string, metadata: { size: number; mime_type: string }, signal?: AbortSignal) {
       if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0) throw Error("preview_size_mismatch");
       if (metadata.size > MAX_IMAGE_PREVIEW_BYTES) throw Error("图片超过预览上限，请打开或保存原文件。");

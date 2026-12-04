@@ -5,6 +5,7 @@ import {
   filterWorkbenchSkills,
   normalizeSkillNames,
   removeSlashSkillToken,
+  skillLabel,
 } from "./composer-skills";
 
 describe("composer-skills", () => {
@@ -61,5 +62,17 @@ describe("composer-skills", () => {
       "a",
     ]);
     expect(normalizeSkillNames(null)).toEqual([]);
+  });
+
+  it("searches Chinese aliases only among supplied catalog entries, returning canonical items", () => {
+    const skill = { name: "subagent-delegation", description: "Delegate a task" };
+    const other = { name: "another-skill", description: "可用子代理" };
+    for (const query of ["子代理", "代理", "subagent-delegation"]) {
+      expect(filterWorkbenchSkills([other, skill], query)[0]).toBe(skill);
+    }
+    expect(filterWorkbenchSkills([skill], "协作群")).toEqual([]);
+    expect(filterWorkbenchSkills([], "")).toEqual([]);
+    expect(skillLabel("agent-room")).toBe("协作群");
+    expect(skillLabel(other.name)).toBe(other.name);
   });
 });

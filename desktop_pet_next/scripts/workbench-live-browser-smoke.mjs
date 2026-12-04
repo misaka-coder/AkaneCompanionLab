@@ -39,7 +39,10 @@ try {
       load:async()=>({backendUrl:"http://fixture.invalid",instanceId:"test",boundBotId:"one",profileUserId:"owner",sessionId:"desktop",characterPackId:"cecilia"}),
       settings:async()=>{data.settings=true;},
       choose:async()=>({items:[{attachment_id:"attachment-extra",handle:"file_extra",title:"临时.txt"},{attachment_id:"attachment-real",handle:"file_001",title:"需求.md"}]}),
-      file:async(_state,handle,name,action,agent)=>{data.files.push({handle,name,action,agent});},
+      file:async(_state,handle,name,action,agent)=>{data.files.push({handle,name,action,agent});
+        if(action==='save_as' && !data.confirmSave) return {status:'cancelled'};
+        return action==='open' ? {status:'opened'} : {status:'saved',path:'D:/fixture/saved/'+name};},
+      revealSaved:async path=>{data.revealed=path;},
       fetch:async(input,init)=>{
         const url = new URL(input), path = url.pathname.split("/workbench")[1], agent=url.searchParams.get("agent_id")||"";
         const body=init?.body?JSON.parse(init.body):null;
@@ -88,7 +91,9 @@ try {
           data.projectBindings[id]=body.project_id || '';
           return json({ok:true,agent_id:id});
         }
-        if(path==="/sessions")return json({ok:true,character:{name:"塞西莉亚"},sessions:data.sessions,next_cursor:0});
+        if(path==="/sessions")return json({ok:true,character:{name:"塞西莉亚"},sessions:data.sessions.map(row=>{
+          const id=data.projectBindings[row.agent_id]; return {...row,project_summary:{available:true,bound:!!id,project_id:id || '',name:projects.find(p=>p.workspace_id===id)?.display_name || '',working_directory:directory(id)}};
+        }),next_cursor:0});
         if(path==='/projects' && body){data.projectBindings[agent]=body.project_id || '';return json({ok:true,status:data.running[agent]?'deferred':'bound'});}
         if(path==='/projects')return json({ok:true,workspaces:projects});
         if(path.startsWith("/sessions/")) {
@@ -243,8 +248,8 @@ try {
   assert.equal(await page.getByText('Enter 发送 · Shift Enter 换行',{exact:true}).count(),0);
   await page.locator('.usage-summary summary').filter({hasText:'2.1k tokens'}).waitFor();
   await page.locator('.usage-summary summary').click();
-  await page.getByText('缓存命中 850 / 1,000 输入 token',{exact:true}).waitFor();
-  await page.getByText('缓存统计覆盖 1 / 2 次；缺失字段不算零命中。',{exact:true}).waitFor();
+  await page.getByTitle('850 / 1,000 输入 token',{exact:true}).waitFor();
+  await page.locator('.usage-note').filter({hasText:'缓存覆盖 1/2 次'}).waitFor();
   await page.locator('.usage-summary summary').click();
   await page.getByRole('tab',{name:'轨迹',exact:true}).click();
   await page.getByText('answer = 42',{exact:true}).waitFor();
@@ -305,6 +310,14 @@ try {
   assert.ok(Math.abs(afterDrag.x-afterPan.x-60)<1 && Math.abs(afterDrag.y-afterPan.y-35)<1,'App pointer drag moves rendered image');
   assert.equal(await page.evaluate(()=>document.documentElement.scrollLeft),0,'Image input does not move document horizontally');
   await page.getByRole('combobox',{name:'图片缩放'}).selectOption('fit');
+  await page.getByRole('button',{name:'另存为…'}).click();
+  assert.equal(await page.getByRole('button',{name:'打开所在位置'}).count(),0);
+  assert.equal(await page.getByRole('alert').count(),0);
+  await page.evaluate(()=>window.__WB_FIXTURE__.confirmSave=true);
+  await page.getByRole('button',{name:'另存为…'}).click();
+  await page.getByRole('button',{name:'打开所在位置'}).waitFor();
+  await page.getByRole('button',{name:'打开所在位置'}).click();
+  assert.equal(await page.evaluate(()=>window.__WB_FIXTURE__.revealed),'D:/fixture/saved/预览.svg');
   await page.getByRole("button",{name:"保存到桌面"}).click();
   assert.equal((await page.evaluate(()=>window.__WB_FIXTURE__.files))[0].agent,"working-1");
   await page.getByRole("button",{name:"关闭图片预览"}).click();
@@ -314,7 +327,7 @@ try {
   await page.evaluate(()=>{window.__WB_FIXTURE__.previewMode='bad-hash';});
   await page.getByRole('button',{name:/^开发伙伴/}).click();
   await page.getByRole("button",{name:"查看图片 预览.svg",exact:true}).click();
-  await page.getByRole('alert').filter({hasText:'preview_integrity_mismatch'}).waitFor();
+  await page.getByRole('alert').filter({hasText:'文件校验不一致'}).waitFor();
   assert.equal(await page.locator('.iv-image').count(),0,'Unverified bytes are not published as a URL');
   assert.equal(await page.evaluate(()=>window.__WB_FIXTURE__.previewUrls.length),1);
   await page.getByRole("button",{name:"关闭图片预览"}).click();
@@ -344,7 +357,7 @@ try {
   assert.equal(await page.locator("iframe").getAttribute("sandbox"),"allow-scripts");
   assert.equal(await page.evaluate(()=>document.body.dataset.leaked),undefined);
   await page.getByRole("tab",{name:/文件/}).click();
-  await page.getByRole("tab",{name:"预览",exact:true}).click();
+  await page.locator('.resource-file-list').getByRole('button',{name:/作品.html/}).click();
   assert.equal(await page.locator("iframe").count(),0);
   await page.getByRole("tab",{name:"改动",exact:true}).click();
   await page.getByText("工作区当前改动 · 不代表本任务独占",{exact:true}).waitFor();
@@ -539,7 +552,7 @@ try {
   await page.getByRole('button',{name:'保存并发送',exact:true}).click();
   await page.getByText('此输入暂时无法重新开始。',{exact:true}).waitFor();
   await page.getByRole('button',{name:'保存并发送',exact:true}).click();
-  await page.getByRole('heading',{name:'输入分支',exact:true}).waitFor();
+  await page.locator('header').getByRole('heading',{name:'输入分支',exact:true}).waitFor();
   await page.getByRole('button',{name:'编辑前的对话',exact:true}).waitFor();
   assert.equal(await page.locator('.user-plain-text').textContent(),'从新输入路线继续');
   await page.getByRole('button',{name:/^开发讨论/}).click();

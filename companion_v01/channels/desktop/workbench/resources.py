@@ -1,6 +1,5 @@
 """Read existing material and execution owners; never accept native file paths."""
 from dataclasses import asdict
-import codecs
 import mimetypes
 from pathlib import Path
 import subprocess
@@ -10,6 +9,8 @@ import time
 from companion_v01.execution.runs.models import ExecutionRunOwner
 from companion_v01.execution.runs.feedback import execution_progress
 from companion_v01.materials.references.transfer import CANONICAL_ARTIFACT_PREFIXES, LEGACY_ATTACHMENT_PREFIXES
+
+from .file_preview import inline_preview
 
 
 class WorkbenchResources:
@@ -46,15 +47,7 @@ class WorkbenchResources:
             name += path.suffix
         size = path.stat().st_size
         data = {"ok": True, "handle": handle, "item_type": kind, "name": name, "mime_type": mime, "size": size}
-        if not mime.startswith(("image/", "audio/", "video/")):
-            with path.open("rb") as stream:
-                raw = stream.read(256 * 1024 + 1)
-            try:
-                truncated = len(raw) > 256 * 1024
-                decoder = codecs.getincrementaldecoder("utf-8-sig")()
-                data.update(text=decoder.decode(raw[:256 * 1024], final=not truncated), truncated=truncated)
-            except UnicodeDecodeError:
-                data.update(preview_unavailable="non_utf8_or_binary")
+        data.update(inline_preview(path, str(name), mime))
         return data
 
     def activity(self, scope, agent_id, sequence, *, cursor=""):
